@@ -2960,15 +2960,31 @@ impl AgcAniController {
         let s_ctrl1 = slave_phy.reg(phy_regs::RXTD_NFCAL_CTRL_1);
         let m_d8 = master_phy.reg(phy_regs::RXTD_ACTIVE_CHAIN_MASK);
         let m_e0 = master_phy.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_A);
+        let m_e8 = master_phy.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_B);
         let s_d8 = slave_phy.reg(phy_regs::RXTD_ACTIVE_CHAIN_MASK);
+        let s_e0 = slave_phy.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_A);
         let s_e8 = slave_phy.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_B);
         let m_ctl = master_phy.reg(phy_regs::RXTD_NFCAL_CTL);
         let m_start = master_phy.reg(phy_regs::RXTD_NFCAL_START);
 
-        // 1. Assert `SW_PHY_ON` on BOTH `master_phy` (`PHYA0`) and `slave_phy` (`PHYA1`),
-        //    polling `PHYA0 + 0x1a0090 bit[10] == 1` so `PHYA1` RF/ADC samples enter `PHYA0` RXTD.
-        let s_cfg_on = (bus.read32(s_pcss_cfg) & 0x0000_3bff) | (1 << 10);
-        bus.write32(s_pcss_cfg, s_cfg_on);
+        // 1. Toggle `SW_PHY_ON` (`0 -> 1`) on BOTH `slave_phy` (`PHYA1`, hosting the QCN5054 RFIC!)
+        //    and `master_phy` (`PHYA0`), polling `+0x1a0090 bit[10] == 1` on BOTH so `PHYA1` LNA/ADC
+        //    chains are powered ON and streaming thermal noise samples into `PHYA0`/`PHYA1` RXTD.
+        let s_phyrf_stat = slave_phy.reg(phy_regs::PHYRF_SW_PHY_ON_STAT);
+        let mut s_on_retry = 0u32;
+        while s_on_retry < 200 {
+            let scfg0 = bus.read32(s_pcss_cfg) & 0x0000_3bff;
+            bus.write32(s_pcss_cfg, scfg0);
+            bus.barrier();
+            bus.delay_us(1);
+            bus.write32(s_pcss_cfg, scfg0 | (1 << 10));
+            bus.barrier();
+            bus.delay_us(1);
+            if ((bus.read32(s_phyrf_stat) >> 10) & 1) != 0 {
+                break;
+            }
+            s_on_retry += 1;
+        }
         let mut on_retry = 0u32;
         while on_retry < 200 {
             let cfg0 = bus.read32(m_pcss_cfg) & 0x0000_3bff;
@@ -2994,21 +3010,37 @@ impl AgcAniController {
         let sc1 = bus.read32(s_ctrl1);
         bus.write32(s_ctrl1, (sc1 & 0x0000_0006) | 0x0000_0001);
 
-        // 3. Save `+0x1282d8` on BOTH PHYs, copy `m:+0x1282e0 -> m:+0x1282d8` & `s:+0x1282e8 -> s:+0x1282d8`.
+        // 3. Exact stock 2-pass coupled 160 MHz NFCal (`q6_fw.elf phy_dev_NFCal 0x4b392160..0x4b3922f0`):
+        //    - Save `+0x1282d8` on BOTH `PHYA0` and `PHYA1`.
+        //    - Pass 1 (pri80): copy `+0x1282e0 -> +0x1282d8` on BOTH PHYs, settle 10 us, trigger
+        //      `PHYA0 + 0x128480 = 1`, poll completion, snapshot Pass 1 per-chain readings.
+        //    - Pass 2 (sec80): copy `+0x1282e8 -> +0x1282d8` on BOTH PHYs, settle 10 us, trigger
+        //      `PHYA0 + 0x128480 = 1` when `PHYA0[+0x1282e8][15:8] != 0`, poll completion.
         let m_saved_d8 = bus.read32(m_d8) & 0x0fff_ffff;
         let s_saved_d8 = bus.read32(s_d8) & 0x0fff_ffff;
         let m_mask_e0 = bus.read32(m_e0) & 0x0fff_ffff;
+        let s_mask_e0 = bus.read32(s_e0) & 0x0fff_ffff;
+        let m_mask_e8 = bus.read32(m_e8) & 0x0fff_ffff;
         let s_mask_e8 = bus.read32(s_e8) & 0x0fff_ffff;
+
+        // Pass 1 (`+0x1282e0` pri80 chains)
         bus.write32(m_d8, m_mask_e0);
-        if s_mask_e8 != 0 {
-            bus.write32(s_d8, s_mask_e8);
+        if s_mask_e0 != 0 {
+            bus.write32(s_d8, s_mask_e0);
         }
         bus.barrier();
         bus.delay_us(10);
 
-        // 4. Trigger coupled hardware NFCal on `master_phy` (`PHYA0 + 0x128480 = 1`) and poll `bit[0] == 0`.
         let cur_ctl = bus.read32(m_ctl);
-        bus.write32(m_ctl, (cur_ctl & 0xffff_000f) | (1 << 8));
+        // Stock `phy_dev_NFCal` (`0x4b3924d0..0x4b392508`): `bits[3:0]` is the hardware averaging
+        // count (`N`); if `N == 0`, hardware exits immediately without updating `+0x12c078` (leaving
+        // cold reset `0x039c = -100`!). Seed `bits[3:0] = 1` when `0` before pulsing `+0x128480 = 1`.
+        let ctl_base = if (cur_ctl & 0x0000_000f) == 0 {
+            (cur_ctl & 0xffff_0000) | 0x0000_0001
+        } else {
+            cur_ctl & 0xffff_000f
+        };
+        bus.write32(m_ctl, ctl_base | (1 << 8));
         bus.write32(m_start, 1);
         bus.barrier();
 
@@ -3022,14 +3054,103 @@ impl AgcAniController {
             bus.delay_us(10);
             polls += 1;
         }
-
         let post_ctl = bus.read32(m_ctl);
         bus.write32(m_ctl, post_ctl & 0xffff_000f);
 
+        let mut p1_s = [0u32; 4];
+        let mut p1_m = [0u32; 4];
+        let mut idx = 0usize;
+        while idx < 4 {
+            let stride = (idx as u32) * phy_regs::RXTD_CH_NFCAL_STRIDE;
+            p1_s[idx] = bus.read32(slave_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED + stride));
+            p1_m[idx] = bus.read32(master_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED + stride));
+            idx += 1;
+        }
+
+        // Pass 2 (`+0x1282e8` sec80 chains, `0x4b39223c..0x4b3922b0`): only run if Pass 1 completed
+        // so `WMI_VDEV_START` can never exceed Linux `ath11k`'s 1-second `-110` timeout!
+        if done && ((m_mask_e8 >> 8) & 0xff) != 0 {
+            bus.write32(m_d8, m_mask_e8);
+            if s_mask_e8 != 0 {
+                bus.write32(s_d8, s_mask_e8);
+            }
+            bus.barrier();
+            bus.delay_us(10);
+
+            let cur_ctl2 = bus.read32(m_ctl);
+            let ctl2_base = if (cur_ctl2 & 0x0000_000f) == 0 {
+                (cur_ctl2 & 0xffff_0000) | 0x0000_0001
+            } else {
+                cur_ctl2 & 0xffff_000f
+            };
+            bus.write32(m_ctl, ctl2_base | (1 << 8));
+            bus.write32(m_start, 1);
+            bus.barrier();
+
+            let mut polls2 = 0u32;
+            while polls2 < max_polls {
+                if (bus.read32(m_start) & 1) == 0 {
+                    done = true;
+                    break;
+                }
+                bus.delay_us(10);
+                polls2 += 1;
+            }
+            let post_ctl2 = bus.read32(m_ctl);
+            bus.write32(m_ctl, post_ctl2 & 0xffff_000f);
+        }
+
+        // Fallback safety net: if master-triggered coupled NFCal finished without updating live
+        // thermal NF (`0`/`0x0200`/`0x039c`), also pulse `slave_phy` (`PHYA1 + 0x128480 = 1`)
+        // with a strictly bounded cap (`<= max_polls / 2`) so `WMI_VDEV_START` never times out.
+        let s0_chk = bus.read32(slave_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED));
+        let m0_chk = bus.read32(master_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED));
+        let has_live_chk = |w: u32| -> bool {
+            let lo = w & 0x03ff;
+            let hi = (w >> 16) & 0x03ff;
+            (lo != 0 && lo != 0x0200 && lo != 0x039c) || (hi != 0 && hi != 0x0200 && hi != 0x039c)
+        };
+        if done
+            && !has_live_chk(s0_chk)
+            && !has_live_chk(m0_chk)
+            && !has_live_chk(p1_s[0])
+            && !has_live_chk(p1_m[0])
+        {
+            // Temporarily select local 4-chain mask (`0x0000_000f`, matching proven single-PHY
+            // `PHYB` NFCal!) on `slave_phy` (`PHYA1`) before pulsing `PHYA1 + 0x128480 = 1`
+            // (restored to `s_saved_d8` below after latching `+0x12c050..+0x12f050`).
+            bus.write32(s_d8, 0x0000_000f);
+            bus.barrier();
+            bus.delay_us(10);
+            let s_ctl = slave_phy.reg(phy_regs::RXTD_NFCAL_CTL);
+            let s_start = slave_phy.reg(phy_regs::RXTD_NFCAL_START);
+            let cur_s_ctl = bus.read32(s_ctl);
+            let s_ctl_base = if (cur_s_ctl & 0x0000_000f) == 0 {
+                (cur_s_ctl & 0xffff_0000) | 0x0000_0001
+            } else {
+                cur_s_ctl & 0xffff_000f
+            };
+            bus.write32(s_ctl, s_ctl_base | (1 << 8));
+            bus.write32(s_start, 1);
+            bus.barrier();
+            let fb_polls = (max_polls / 2).max(50);
+            let mut s_polls = 0u32;
+            while s_polls < fb_polls {
+                if (bus.read32(s_start) & 1) == 0 {
+                    done = true;
+                    break;
+                }
+                bus.delay_us(10);
+                s_polls += 1;
+            }
+            let post_s_ctl = bus.read32(s_ctl);
+            bus.write32(s_ctl, post_s_ctl & 0xffff_000f);
+        }
+
         // 5. Read per-chain measured NF from `slave_phy` (`PHYA1` chains 4..7) with fallback to
-        //    `master_phy` (`PHYA0` Xbar-routed chains 0..3), inspecting BOTH `bits[9:0]` and
-        //    `bits[25:16]` (`0x4b392780` 160 MHz secondary field; avoids latching reset default
-        //    `0x039c` when `bits[25:16]` holds live thermal NF like `0x033d` = `-97.5 dBm`!).
+        //    `master_phy` (`PHYA0` Xbar-routed chains 0..3) and Pass 1 snapshots, inspecting BOTH
+        //    `bits[9:0]` and `bits[25:16]` (`0x4b392780` 160 MHz secondary field; avoids latching
+        //    reset default `0x039c` when live thermal NF like `0x0342` = `-95.0 dBm` is present!).
         let is_live_nf = |v: u32| -> bool { v != 0 && v != 0x0200 && v != 0x039c };
         let mut ch_nf = [0i16; 4];
         let mut ch0_nf10 = 0u32;
@@ -3038,23 +3159,29 @@ impl AgcAniController {
             let stride = (ch as u32) * phy_regs::RXTD_CH_NFCAL_STRIDE;
             let s_meas = bus.read32(slave_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED + stride));
             let m_meas = bus.read32(master_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED + stride));
-            let s_lo = s_meas & 0x03ff;
-            let s_hi = (s_meas >> 16) & 0x03ff;
-            let m_lo = m_meas & 0x03ff;
-            let m_hi = (m_meas >> 16) & 0x03ff;
-            let nf10 = if is_live_nf(s_lo) {
-                s_lo
-            } else if is_live_nf(s_hi) {
-                s_hi
-            } else if is_live_nf(m_lo) {
-                m_lo
-            } else if is_live_nf(m_hi) {
-                m_hi
-            } else if s_lo != 0x0200 && s_lo != 0 {
-                s_lo
+            let candidates = [
+                s_meas & 0x03ff,
+                (s_meas >> 16) & 0x03ff,
+                p1_s[ch] & 0x03ff,
+                (p1_s[ch] >> 16) & 0x03ff,
+                m_meas & 0x03ff,
+                (m_meas >> 16) & 0x03ff,
+                p1_m[ch] & 0x03ff,
+                (p1_m[ch] >> 16) & 0x03ff,
+            ];
+            let mut nf10 = if (s_meas & 0x03ff) != 0x0200 && (s_meas & 0x03ff) != 0 {
+                s_meas & 0x03ff
             } else {
-                m_lo
+                m_meas & 0x03ff
             };
+            let mut ci = 0usize;
+            while ci < candidates.len() {
+                if is_live_nf(candidates[ci]) {
+                    nf10 = candidates[ci];
+                    break;
+                }
+                ci += 1;
+            }
             if ch == 0 {
                 ch0_nf10 = nf10;
             }
@@ -3081,10 +3208,22 @@ impl AgcAniController {
         bus.barrier();
         bus.delay_us(10);
 
-        // 6. Release `SW_PHY_ON` on BOTH `master_phy` and `slave_phy`, set `+0x080068 bit[0] = 1`
-        //    on BOTH PHYs, and clear `+0x128040/+0x128048 bit[0]` on BOTH PHYs.
-        let s_cfg_off = bus.read32(s_pcss_cfg) & 0x0000_3bff;
-        bus.write32(s_pcss_cfg, s_cfg_off);
+        // 6. Release `SW_PHY_ON` on BOTH `slave_phy` (`PHYA1`) and `master_phy` (`PHYA0`),
+        //    set `+0x080068 bit[0] = 1` on BOTH PHYs, and clear `+0x128040/+0x128048 bit[0]`.
+        let mut s_off_retry = 0u32;
+        while s_off_retry < 200 {
+            let scfg1 = bus.read32(s_pcss_cfg) & 0x0000_3bff;
+            bus.write32(s_pcss_cfg, scfg1 | (1 << 10));
+            bus.barrier();
+            bus.delay_us(1);
+            bus.write32(s_pcss_cfg, scfg1);
+            bus.barrier();
+            bus.delay_us(1);
+            if ((bus.read32(s_phyrf_stat) >> 10) & 1) == 0 {
+                break;
+            }
+            s_off_retry += 1;
+        }
         let mut off_retry = 0u32;
         while off_retry < 200 {
             let cfg1 = bus.read32(m_pcss_cfg) & 0x0000_3bff;
@@ -3824,8 +3963,13 @@ pub fn apply_post_rfa_rx_bb_config<B: RfMmio>(
     freq_mhz: u16,
     rx_chain_mask: u8,
 ) {
-    if phy.is_2g() {
-        // Iron `op=0x92` (`+0x1e001c..1f801c = 0x5000_0000`) & `op=0x5a` (`+0x1e0010.. &= 0x3`).
+    // Stock `hca_HwComponentBbQca8074_reset` (`0x4b3edb20..0x4b3edb40`), Iron `op=0x92`
+    // (`0x4b3a4de4..0x4b3a4eec`: `+0x1e001c..1f801c = 0x5000_0000`), and `op=0x5a`
+    // (`0x4b3a3ff4..0x4b3a408c`): `memb(r0 + #0x16)` is `0` (normal mission RX, `.bss` zero-init)
+    // on BOTH 2.4 GHz (`PHYB`) and 5 GHz (`PHYA1`), clearing `bit[2]` (`&= 0x3`)!
+    // Setting `| 0x4` (`bit[2] = 1`, cal/test override) in `0.4rx14` saturated 5 GHz CCA to 0.00%.
+    // NEVER touch `PHYA0` RFA (unpopulated on HK09!).
+    if phy == PhyId::PhyB_2g || phy == PhyId::PhyA1_5gLo {
         let mut ch = 0u8;
         while ch < CHAINS_PER_PHY {
             if let Ok(mode_reg) = phy.iron2g_chain_reg(phy_regs::IRON2G_CH_RX_MODE_1C, ch) {
@@ -4064,15 +4208,19 @@ pub fn apply_hk09_coupled_rx_chain_mask<B: RfMmio>(bus: &mut B, bw_mhz: u16, pri
         (a1_50 & !0x7u32) | p20,
     );
 
-    // 3. `RXTD` active/NFCal chain masks (`+0x1282d8/+e0/+e8`).
+    // 3. `RXTD` active/NFCal chain masks (`+0x1282d8/+e0/+e8`) — exact stock `0x4b460810[7]`
+    //    (`PHYA_160_nonZero`, `mask=0xf0`): BOTH `PHYA0` and `PHYA1` take `d8_a0`/`e0_a0`/`e8_a0`
+    //    (`0x0c00_1023`, `0x0000_0033`, `0x0800_3003` for 160 MHz coupled segment routing!).
     bus.write32(phya0.reg(phy_regs::RXTD_ACTIVE_CHAIN_MASK), d8_a0);
     bus.write32(phya0.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_A), e0_a0);
     bus.write32(phya0.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_B), e8_a0);
-    bus.write32(phya1.reg(phy_regs::RXTD_ACTIVE_CHAIN_MASK), 0x0000_000f);
-    bus.write32(phya1.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_A), 0x0000_000f);
-    bus.write32(phya1.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_B), 0x0000_000f);
+    bus.write32(phya1.reg(phy_regs::RXTD_ACTIVE_CHAIN_MASK), d8_a0);
+    bus.write32(phya1.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_A), e0_a0);
+    bus.write32(phya1.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_B), e8_a0);
 
-    // 4. `PHYRF` Xbar routing (`+0x1a0138`, `+0x1a0140`): routes `PHYA1` chains 4..7 into `PHYA0`!
+    // 4. `PHYRF` Xbar routing (`+0x1a0138`, `+0x1a0140`) — exact stock `phySetTxRxChainMask`
+    //    (`0x4b373f04..0x4b373f50`): write `xbar_a0 = 0x0023_76ac` ONLY to master `PHYA0`!
+    //    NEVER overwrite `PHYA1 + 0x1a0138/+0x1a0140` with 2.4 GHz `0x0688` (`#454` Bug 2).
     let a0_138 = bus.read32(phya0.reg(phy_regs::PHYRF_CHAIN_ADC_MAP));
     bus.write32(
         phya0.reg(phy_regs::PHYRF_CHAIN_ADC_MAP),
@@ -4082,16 +4230,6 @@ pub fn apply_hk09_coupled_rx_chain_mask<B: RfMmio>(bus: &mut B, bw_mhz: u16, pri
     bus.write32(
         phya0.reg(phy_regs::PHYRF_RX_CHAIN_RF_MAP),
         (a0_140 & 0x0000_0001) | (xbar_a0 << 1),
-    );
-    let a1_138 = bus.read32(phya1.reg(phy_regs::PHYRF_CHAIN_ADC_MAP));
-    bus.write32(
-        phya1.reg(phy_regs::PHYRF_CHAIN_ADC_MAP),
-        (a1_138 & 0xff00_0000) | 0x0000_0688,
-    );
-    let a1_140 = bus.read32(phya1.reg(phy_regs::PHYRF_RX_CHAIN_RF_MAP));
-    bus.write32(
-        phya1.reg(phy_regs::PHYRF_RX_CHAIN_RF_MAP),
-        (a1_140 & 0x0000_0001) | (0x0000_0688u32 << 1),
     );
 
     // 5. Slave coupled RX bus enable on `PHYA1 + 0x1a0060` (`0x4b373d60..0x4b373e0c`: `0x000c_0002`
@@ -4319,7 +4457,32 @@ pub fn bring_up_hk09_5g_phya1_rx_only_with_params<B: RfMmio>(
     // Stock `phyRfaIni` (`0x4b3edaec`): QCN5054 RFA INI goes EXCLUSIVELY to `PHYA1`.
     apply_phya1_5g_160_rx_rfa_ini(bus, bw_mhz);
 
-    let pll = set_synth_channel(bus, phya1, freq_mhz, bw_mhz, rx_chain_mask)?;
+    // Stock `q6_fw.elf` `tbl6 @ 0x4b45b460` (`[5210, 5290, 5530, 5610, 5775, 5855]`) +
+    // `set_synth_channel` (`0x4b3b95e0..0x4b3b963c`): QCN5054 160 MHz (`bw == 3`, `+0x1d418c =
+    // 0xb400_0000`) is a dual-80 MHz synthesizer (`Synth0 = pri80` e.g. `5210 MHz`, `Synth1 =
+    // sec80` e.g. `5290 MHz`), NOT single-center `5250+5250` (which shifts ch 36 5180 MHz to
+    // -70 MHz outside Synth0's +/-40 MHz RXBB passband!).
+    let (synth_freq1, synth_freq2) = if bw_mhz == 160 {
+        match freq_mhz {
+            5250 | 5210 => (5210u16, 5290u16),
+            5570 | 5530 => (5530u16, 5610u16),
+            5815 | 5775 => (5775u16, 5855u16),
+            f if f >= 5040 => (f.saturating_sub(40), f.saturating_add(40)),
+            f => (f, f),
+        }
+    } else {
+        (freq_mhz, 0u16)
+    };
+    let bw_enum = ChannelBandwidth::from_mhz(bw_mhz)?;
+    let pll = set_synth_channel_ex(
+        bus,
+        phya1,
+        synth_freq1,
+        synth_freq2,
+        bw_enum,
+        rx_chain_mask,
+        false,
+    )?;
     apply_phya1_5g_post_synth(bus);
 
     DpdController::bypass_all_chains(bus, phya0)?;
@@ -4333,13 +4496,15 @@ pub fn bring_up_hk09_5g_phya1_rx_only_with_params<B: RfMmio>(
     // Stock HK09 coupled `phySetRxChainMask` + `phySetXbar` (`0x0023_76ac` 160M / `0x0068_8fac`
     // 20/40/80M, `PHYA1 + 0x1a0060 = 0x000c_0002`) + post-RFA BB config on BOTH `PHYA0` & `PHYA1`.
     apply_hk09_coupled_rx_chain_mask(bus, bw_mhz, 0);
-    apply_post_rfa_rx_bb_config(bus, phya0, freq_mhz, rx_chain_mask);
-    apply_post_rfa_rx_bb_config(bus, phya1, freq_mhz, rx_chain_mask);
+    apply_post_rfa_rx_bb_config(bus, phya0, synth_freq1, rx_chain_mask);
+    apply_post_rfa_rx_bb_config(bus, phya1, synth_freq1, rx_chain_mask);
 
     // `0.4rx5b` (`#206`/`#207`): `apply_phya1_5g_160_rx_rfa_ini` already seeded all 1024 RXDCO
     // LUT entries on all 4 chains via broadcast (`+0x1d4008 = 0x0f`) to offset-binary mid-scale
     // zero DC offset (`0x0002_0100`, `I=256, Q=256`). Skip live `DO_CALIBRATE` here so `VDEV_START`
     // stays strictly on the silicon-proven `0.4rx4` RFA bus while unfreezing CCA cleanly.
+    // Strictly cap coupled NFCal polls at `200` per pass (with early-exit if Pass 1 times out)
+    // so `WMI_VDEV_START` completes in `< 50 ms` and NEVER hits Linux `ath11k`'s 1s `-110` timeout!
     let rxdco_cal_polls = 0u32;
     let (_nf_done, _ch_nf, latched_nf) =
         AgcAniController::trigger_and_latch_nf_cal_coupled(bus, phya0, phya1, 200);
@@ -4639,20 +4804,47 @@ pub fn read_rx_phy_xray_coupled<B: RfMmio>(
     let s_ch0_nf = bus.read32(slave_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED));
     let s_ch1_nf = bus
         .read32(slave_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED + phy_regs::RXTD_CH_NFCAL_STRIDE));
-    let (rxtd_ch0_nf_measured, rxtd_ch1_nf_measured) =
-        if master_phy != slave_phy && (s_ch0_nf & 0x03ff) == 0x0200 {
-            let m_ch0_nf = bus.read32(master_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED));
-            let m_ch1_nf = bus.read32(
-                master_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED + phy_regs::RXTD_CH_NFCAL_STRIDE),
-            );
-            if (m_ch0_nf & 0x03ff) != 0x0200 && (m_ch0_nf & 0x03ff) != 0 {
-                (m_ch0_nf, m_ch1_nf)
-            } else {
-                (s_ch0_nf, s_ch1_nf)
-            }
+    // In 160 MHz coupled mode (`master_phy != slave_phy`), stock `phy_dev_NFCal` (`0x4b392780`)
+    // stores secondary/coupled NF in `bits[25:16]` or on `master_phy` (`PHYA0 + 0x12c078`), while
+    // `slave_phy` `bits[9:0]` can remain at cold reset default `0x039c` (`-100`) or `0x0200`.
+    let is_live_nf10 = |v: u32| -> bool { v != 0 && v != 0x0200 && v != 0x039c };
+    let pick_live_nf_word = |s_raw: u32, m_raw: u32| -> u32 {
+        let s_lo = s_raw & 0x03ff;
+        if is_live_nf10(s_lo) {
+            return s_raw;
+        }
+        let s_hi = (s_raw >> 16) & 0x03ff;
+        if is_live_nf10(s_hi) {
+            return (s_raw & !0x03ffu32) | s_hi;
+        }
+        let m_lo = m_raw & 0x03ff;
+        if is_live_nf10(m_lo) {
+            return m_raw;
+        }
+        let m_hi = (m_raw >> 16) & 0x03ff;
+        if is_live_nf10(m_hi) {
+            return (m_raw & !0x03ffu32) | m_hi;
+        }
+        if s_lo != 0x0200 && s_lo != 0 {
+            s_raw
+        } else if m_lo != 0x0200 && m_lo != 0 {
+            m_raw
         } else {
-            (s_ch0_nf, s_ch1_nf)
-        };
+            s_raw
+        }
+    };
+    let (rxtd_ch0_nf_measured, rxtd_ch1_nf_measured) = if master_phy != slave_phy {
+        let m_ch0_nf = bus.read32(master_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED));
+        let m_ch1_nf = bus.read32(
+            master_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED + phy_regs::RXTD_CH_NFCAL_STRIDE),
+        );
+        (
+            pick_live_nf_word(s_ch0_nf, m_ch0_nf),
+            pick_live_nf_word(s_ch1_nf, m_ch1_nf),
+        )
+    } else {
+        (s_ch0_nf, s_ch1_nf)
+    };
 
     RxPhyXraySnapshot {
         chip_id_raw,

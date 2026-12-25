@@ -1415,13 +1415,28 @@ fn hk09_5g_phya1_wake_and_160mhz_zero_pa_rx_bringup_with_strict_clock_gate() {
     // Record write_log index right before 5 GHz 160 MHz bring-up so we can audit every BB/RFA write.
     let log_start = sim.bus.write_log().len();
 
-    // 4. Run full HK09 5 GHz 160 MHz (`ch 36 / center1 = 5250 MHz`) Zero-PA RX bring-up!
+    // 4. Run full HK09 5 GHz 160 MHz (`ch 36 / full-span center = 5250 MHz` -> dual-80 LO
+    //    `Synth0 = 5210 MHz (0x2a)` + `Synth1 = 5290 MHz (0x3a)`, stock `tbl6 @ 0x4b45b460`)!
     let rep = bring_up_hk09_5g_phya1_rx_only(&mut sim.bus, 5250, 160, 0x0f, Some(&bdf))
         .expect("HK09 PHYA1 5 GHz 160 MHz Zero-PA RX bring-up must succeed");
     assert_eq!(rep.chip_id.raw, DEFAULT_PHYA1_CHIP_ID);
-    assert_eq!(rep.pll.center_freq1_mhz, 5250);
+    assert_eq!(rep.pll.center_freq1_mhz, 5210);
+    assert_eq!(rep.pll.center_freq2_mhz, 5290);
+    assert_eq!(rep.pll.reg_synth_chan_cfg, 0xf0f0_2a3a);
     assert_eq!(rep.pll.bw, ChannelBandwidth::Bw160);
     assert_eq!(rep.latched_nf & 0x03ff, 0x0342);
+    assert_eq!(
+        sim.bus
+            .peek_reg(PhyId::PhyA1_5gLo.reg(phy_regs::IRON2G_CH_RX_MODE_1C)),
+        0x5000_0000
+    );
+    assert_eq!(
+        sim.bus
+            .peek_reg(PhyId::PhyA1_5gLo.reg(phy_regs::IRON2G_CH_RX_OVERRIDE_10))
+            & 0x0000_0004,
+        0,
+        "5 GHz QCN5054 normal mission RX op=0x5a must clear bit[2]=0 on +0x1e0010 (q6_fw.elf 0x4b3a401c)"
+    );
 
     // 5. Verify live X-ray on `PHYA1` (QCN5054) AND coupled `PHYA0` baseband (`+0x080000 = 0x0bdc`).
     let xray_a1 = read_rx_phy_xray(&sim.bus, PhyId::PhyA1_5gLo);

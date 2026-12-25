@@ -1805,7 +1805,7 @@ mod ipq8074_impl {
         #[cfg(feature = "experimental_ota_tx_1chain")]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.3tx1 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx10h m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")
@@ -2213,20 +2213,20 @@ mod ipq8074_impl {
             }
         }
 
-        // `0.4rx9g` (`#269`): arm 2.4 GHz 802.11b CCK RX (`IRQ 32` + `PCSS_DMAC1`) via Ring 0
-        // `opcode 4` strictly AFTER `SFM` + `RXDMA0` + `enable_nss_safe_fw_mgmt_rx` are live!
+        // `0.4rx9g` + `0.4rx11`: arm dual-band M3 RX (5 GHz 160 MHz OFDM on `PHYA0` for `pdev_id == 1`,
+        // 2.4 GHz CCK+OFDM on `PHYB` for `pdev_id == 2`) via Ring 0 `opcode 4` strictly AFTER `SFM` +
+        // `RXDMA0` + `enable_nss_safe_fw_mgmt_rx` are live!
         #[cfg(feature = "hk09_5g_phya1")]
-        if pdev_id == 2 {
+        if pdev_id == 1 || pdev_id == 2 {
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             let chan_freq = unsafe { (*RADIO_STATE.0.get()).macs[mac_idx].chan_freq_mhz };
-            let chan_num = if chan_freq == 2484 {
-                14u32
-            } else if chan_freq >= 2412 && chan_freq <= 2472 {
-                u32::from((chan_freq - 2407) / 5)
+            let chan_num = freq_mhz_to_ieee_channel(chan_freq);
+            let phy_base = if pdev_id == 2 {
+                PhyId::PhyB_2g.phys_base()
             } else {
-                1u32
+                PhyId::PhyA0_5gHi.phys_base()
             };
-            let arm_status = m3_loader::arm_cck_rx_2g(PhyId::PhyB_2g.phys_base(), chan_num);
+            let arm_status = m3_loader::arm_cck_rx_2g(phy_base, chan_num);
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             unsafe {
                 let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
@@ -2250,11 +2250,16 @@ mod ipq8074_impl {
     pub fn on_vdev_stop(pdev_id: u32, _vdev_id: u32) {
         let mac_idx = pdev_to_mac_idx(pdev_id);
         #[cfg(feature = "hk09_5g_phya1")]
-        if pdev_id == 2 {
+        if pdev_id == 1 || pdev_id == 2 {
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             let was_cck_armed = unsafe { (*RADIO_STATE.0.get()).macs[mac_idx].cck_armed };
             if was_cck_armed {
-                let _ = m3_loader::disarm_cck_rx_2g(PhyId::PhyB_2g.phys_base());
+                let phy_base = if pdev_id == 2 {
+                    PhyId::PhyB_2g.phys_base()
+                } else {
+                    PhyId::PhyA0_5gHi.phys_base()
+                };
+                let _ = m3_loader::disarm_cck_rx_2g(phy_base);
                 // SAFETY: Single-threaded bare-metal Q6 T0 execution.
                 unsafe {
                     (*RADIO_STATE.0.get()).macs[mac_idx].cck_armed = false;
@@ -2687,9 +2692,14 @@ mod ipq8074_impl {
         let mut rx_mac = 0usize;
         while rx_mac < 2 {
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-            let (rx_armed, tp_dw, chan_freq) = unsafe {
+            let (rx_armed, tp_dw, chan_freq, chan_bw) = unsafe {
                 let st = &(*RADIO_STATE.0.get()).macs[rx_mac];
-                (st.rx_armed && st.vdev_up, st.rx_fw_dest_tp_dw, st.chan_freq_mhz)
+                (
+                    st.rx_armed && st.vdev_up,
+                    st.rx_fw_dest_tp_dw,
+                    st.chan_freq_mhz,
+                    st.chan_bw_mhz,
+                )
             };
 
             if rx_armed {
@@ -2894,10 +2904,22 @@ mod ipq8074_impl {
                                 if new_pkts == 1 || (new_pkts & 0x3f) == 0 {
                                     publish_smem_telemetry();
                                 }
+                                // Map 80/160 MHz center frequency (e.g. 5250 MHz) to a valid
+                                // primary 20 MHz IEEE channel (e.g. 5180 MHz / ch 36) so Linux
+                                // `cfg80211_get_channel` accepts 5 GHz Management RX frames!
+                                let mgmt_freq = match (chan_freq, chan_bw) {
+                                    (5250, 160) | (5210, 80) => 5180,
+                                    (5290, 80) => 5260,
+                                    (5570, 160) | (5530, 80) => 5500,
+                                    (5610, 80) => 5580,
+                                    (5690, 80) => 5660,
+                                    (5775, 80) => 5745,
+                                    _ => chan_freq,
+                                };
                                 result_meta = Some(OtaRxMgmtMeta {
                                     pdev_id: (rx_mac as u32) + 1,
-                                    channel: freq_mhz_to_ieee_channel(chan_freq),
-                                    freq_mhz: u32::from(chan_freq),
+                                    channel: freq_mhz_to_ieee_channel(mgmt_freq),
+                                    freq_mhz: u32::from(mgmt_freq),
                                     rssi_dbm: info.rssi_dbm,
                                     snr_db: info.snr_db,
                                     rate_kbps: if is_5g { 6000 } else { 1000 },
@@ -3086,29 +3108,40 @@ mod ipq8074_impl {
         write_u32_le_slice(pdev_stats_buf, 0x28, phy_xray.phyrf_phy_on_stat); // mpdu_enqued: PHY +0x1a0090 (bit[10]=PHY_ON!)
         #[cfg(feature = "hk09_5g_phya1")]
         let (slot_2c, slot_38) = if pdev_id == 2 {
-            // `0.4rx9r` (`#318`): mirror `WMAC2 + 0x0D0D8` (`startPcuReceive` RXPCU_R1 counter)
-            // into `mac1 +0x2c` and `PHYB + 0x1200C4` (`ROBE_CNT1`) into `mac1 +0x38`.
+            // `0.4rx16`: mirror `PHYB + 0x09DC` (2.4 GHz OFDM stage breakdown: `robe_sig<<24 |
+            // demf_cnt<<16 | max_sym<<8 | irq_seen_mask`) into `mac1 +0x2c` and `PHYB + 0x09EC`
+            // (raw `((DEMF_130018 & 0xFFFF) << 16) | (ROBE2_122018 & 0xFFFF)`) into `mac1 +0x38`.
             (
-                io.read32(wmac.phys_base() + 0x0d0d8),
-                rf_bus.read32(phy.phys_base() + 0x1200c4),
+                rf_bus.read32(phy.phys_base() + 0x09dc),
+                rf_bus.read32(phy.phys_base() + 0x09ec),
             )
         } else {
-            (phy_xray.phyrf_rx_chain_mask, phy_xray.rxtd_rssi_thr)
+            // `0.4rx13`: mirror `PHYA0 + 0x09DC` (OFDM IRQ stage breakdown: `robe_sig<<24 |
+            // demf_cnt<<16 | max_sym<<8 | irq_seen_mask`) into `mac0 +0x2c` and live `PHYA1 +
+            // 0x1d4188` (`IRON2G_SYNTH_CHAN_CFG`: expect `0xf0f0_2a3a` = 5210+5290 MHz!) into
+            // `mac0 +0x38`.
+            (
+                rf_bus.read32(PhyId::PhyA0_5gHi.phys_base() + 0x09dc),
+                phy_xray.synth_chan_cfg,
+            )
         };
         #[cfg(not(feature = "hk09_5g_phya1"))]
         let (slot_2c, slot_38) = (phy_xray.phyrf_rx_chain_mask, phy_xray.rxtd_rssi_thr);
-        write_u32_le_slice(pdev_stats_buf, 0x2c, slot_2c); // wmm_drop: PHY+0x1a007c (5G) / WMAC2+0x0d0d8 (2.4G)
+        write_u32_le_slice(pdev_stats_buf, 0x2c, slot_2c); // wmm_drop: PHYA0+0x09DC (5G) / WMAC2+0x0d0d8 (2.4G)
         write_u32_le_slice(pdev_stats_buf, 0x30, phy_xray.m3_rxtd_abort_xray); // local_enqued: PHY +0x09D4 M3 IRQ24 (128018<<16|128028)
         write_u32_le_slice(pdev_stats_buf, 0x34, phy_xray.phyrf_pa_abort_ctrl); // local_freed: PHY +0x1a1b4c (non-zero=PA muted)
-        write_u32_le_slice(pdev_stats_buf, 0x38, slot_38); // hw_queued: PHY+0x1280d0 (5G) / PHYB+0x1200c4 ROBE_CNT1 (2.4G)
+        write_u32_le_slice(pdev_stats_buf, 0x38, slot_38); // hw_queued: PHYA1+0x1d4188 synth_cfg (5G) / PHYB+0x1200c4 ROBE_CNT1 (2.4G)
         #[cfg(feature = "hk09_5g_phya1")]
         let slot_3c = if pdev_id == 2 {
-            // `0.4rx10e`/`0.4rx10f`: mirror live `WMAC2 + 0x06434` (RO `RXDMA0` error/status
-            // `bits[26:22] = 0x07c0_0000` from stock `q6_fw.elf 0x4b19dc20`; `0` = zero RXDMA0
-            // errors; writable `+0x434` TLV cfg in `0x4b1fcda4` lives on `REO`), keeping `mac0` 5G untouched!
-            io.read32(wmac.phys_base() + 0x06434)
+            // `0.4rx13`: mirror `PHYB + 0x09D8` (`(ofdm_pkts << 16) | ofdm_irqs`) into `mac1 +0x3c`
+            // (replacing always-0 `WMAC2 + 0x06434`) to expose 2.4 GHz OFDM activity separately
+            // from pure CCK at `+0x84`!
+            rf_bus.read32(phy.phys_base() + 0x09d8)
         } else {
-            phy_xray.rxtd_rx_disable_ctrl
+            // `0.4rx14`: mirror `PHYA0 + 0x09EC` (M3-latched raw `((DEMF_130018 & 0xFFFF) << 16) |
+            // (ROBE2_122018 & 0xFFFF)`) into `mac0 +0x3c` (`128178` already verified `0x0000_0000`
+            // on both `PHYA0` and `PHYA1` in `0.4rx13`).
+            rf_bus.read32(PhyId::PhyA0_5gHi.phys_base() + 0x09ec)
         };
         #[cfg(not(feature = "hk09_5g_phya1"))]
         let slot_3c = phy_xray.rxtd_rx_disable_ctrl;
@@ -3118,16 +3151,18 @@ mod ipq8074_impl {
         write_u32_le_slice(pdev_stats_buf, 0x48, phy_xray.rxtd_live_cca_stat); // tx_abort: PHY +0x128470 live RXTD AGC/CCA/RSSI
         write_u32_le_slice(pdev_stats_buf, 0x4c, phy_xray.rxtd_irq_ev_stat); // mpdus_requeued: PHY +0x1284a0 live RXTD event/CCA stat
         #[cfg(feature = "hk09_5g_phya1")]
-        let (slot_50, slot_54) = if pdev_id == 2 {
-            // `0.4rx9m` (`#296`): mirror M3 `PDMEM + 0x09E4` (latest CCK MAC header `w0`) and
-            // `PDMEM + 0x09E8` (`((ROBE + 0x00C0)[31:16] << 16) | (psdu_len & 0xFFFF)`) into
-            // `mac1` `+0x50` (`tx_ko`) and `+0x54` (`tx_xretry`), keeping `mac0` 5G untouched!
+        let (slot_50, slot_54) = {
+            // `0.4rx12`: mirror M3 `PDMEM + 0x09E4` and `+0x09E8` from `PHYA0` (`0x0c40_0000`)
+            // for `mac0` (5 GHz coupled master) and `PHYB` for `mac1` (2.4 GHz).
+            let xray_phy_base = if pdev_id == 1 {
+                PhyId::PhyA0_5gHi.phys_base()
+            } else {
+                phy.phys_base()
+            };
             (
-                rf_bus.read32(phy.phys_base() + 0x09e4),
-                rf_bus.read32(phy.phys_base() + 0x09e8),
+                rf_bus.read32(xray_phy_base + 0x09e4),
+                rf_bus.read32(xray_phy_base + 0x09e8),
             )
-        } else {
-            (lmac_xray.rxpcu_tlv_en1, lmac_xray.rxpcu_fw_mgmt_filter0)
         };
         #[cfg(not(feature = "hk09_5g_phya1"))]
         let (slot_50, slot_54) = (lmac_xray.rxpcu_tlv_en1, lmac_xray.rxpcu_fw_mgmt_filter0);
@@ -3139,10 +3174,11 @@ mod ipq8074_impl {
         #[cfg(feature = "hk09_5g_phya1")]
         let slot_64 = if pdev_id == 2 {
             // `0.4rx9t` (`#327`): expose `WMAC2 + 0x0D194` (`RXPCU_R1_PMI_ERROR_STATUS`) in `mac1 +0x64`
-            // (replacing always-0 `WMAC2 + 0x1107C`), keeping ALL `#319` X-rays & `mac0` 5G untouched!
+            // (replacing always-0 `WMAC2 + 0x1107C`), keeping ALL `#319` X-rays untouched!
             io.read32(wmac.phys_base() + RxPcuController::WMAC_RXPCU_PMI_ERR_STAT_OFF)
         } else {
-            lmac_xray.rxpcu_fsm_status2
+            // `0.4rx12`: mirror `PHYA0 + 0x09D8` (`(ofdm_pkts << 16) | ofdm_irqs`) in `mac0 +0x64`.
+            rf_bus.read32(PhyId::PhyA0_5gHi.phys_base() + 0x09d8)
         };
         #[cfg(not(feature = "hk09_5g_phya1"))]
         let slot_64 = lmac_xray.rxpcu_fsm_status2;
@@ -3152,18 +3188,16 @@ mod ipq8074_impl {
         write_u32_le_slice(pdev_stats_buf, 0x70, vdev_masks); // pdev_resets: (vdev_start_mask<<8)|vdev_up_armed_mask
         write_u32_le_slice(pdev_stats_buf, 0x74, freq_bw); // stateless_tid_alloc_failure: (freq<<16)|bw
         #[cfg(feature = "hk09_5g_phya1")]
-        let slot_78 = if pdev_id == 2 {
-            // `0.4rx9z`: mirror `WMAC2` FW aux ring HP/TP bytes
+        let slot_78 = {
+            // `0.4rx9z` + `0.4rx11`: mirror FW aux ring HP/TP bytes
             // `(link_hp<<24 | link_tp<<16 | stat_hp<<8 | stat_tp)` (`+0x2028/+0x2018`) into
-            // `mac1 +0x78` (replacing proven-zero `+0x0C508/+0x0C50C`), keeping `mac0` untouched!
+            // `+0x78` on BOTH `mac0` (5G) and `mac1` (2.4G)!
             let rxdma = RxdmaController::new(wmac);
             let l_hp = u32::from(rxdma.read_ring_hp(&io, RxdmaRingKind::ReoDest)) & 0xff;
             let l_tp = u32::from(rxdma.read_ring_tp(&io, RxdmaRingKind::ReoDest)) & 0xff;
             let s_hp = u32::from(rxdma.read_ring_hp(&io, RxdmaRingKind::LocalDesc)) & 0xff;
             let s_tp = u32::from(rxdma.read_ring_tp(&io, RxdmaRingKind::LocalDesc)) & 0xff;
             (l_hp << 24) | (l_tp << 16) | (s_hp << 8) | s_tp
-        } else {
-            phy_xray.phyrf_chain_adc_map
         };
         #[cfg(not(feature = "hk09_5g_phya1"))]
         let slot_78 = phy_xray.phyrf_chain_adc_map;
@@ -3188,9 +3222,10 @@ mod ipq8074_impl {
         write_u32_le_slice(pdev_stats_buf, 0x94, phy_xray.rxtd_ch0_nf_measured); // mpdus_sw_flush: PHY +0x12c078
         write_u32_le_slice(pdev_stats_buf, 0x98, phy_xray.rxtd_ch1_nf_measured); // mpdus_hw_filter: PHY +0x12d078
         #[cfg(feature = "hk09_5g_phya1")]
-        let slot_9c = if pdev_id == 2 {
-            // `0.4rx10e`: mirror live Q6 RX poll ticks + `vdev_up`/`rx_armed`/`CE2` free/drops
-            // `(poll_ticks<<16) | (vdev_up<<15) | (rx_armed<<14) | ce2_rx_diag` into `mac1 +0x9c`.
+        let slot_9c = {
+            // `0.4rx10e` + `0.4rx11`: mirror live Q6 RX poll ticks + `vdev_up`/`rx_armed`/`CE2`
+            // free/drops `(poll_ticks<<16) | (vdev_up<<15) | (rx_armed<<14) | ce2_rx_diag` into
+            // `+0x9c` on BOTH `mac0` (5G) and `mac1` (2.4G)!
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             unsafe {
                 let st = &(*RADIO_STATE.0.get()).macs[mac_idx];
@@ -3199,8 +3234,6 @@ mod ipq8074_impl {
                     | if st.rx_armed { 1u32 << 14 } else { 0 }
                     | u32::from(st.ce2_rx_diag & 0x3fff)
             }
-        } else {
-            phy_xray.rxtd_nfcal_start
         };
         #[cfg(not(feature = "hk09_5g_phya1"))]
         let slot_9c = phy_xray.rxtd_nfcal_start;
@@ -3214,16 +3247,14 @@ mod ipq8074_impl {
         write_u32_le_slice(pdev_stats_buf, 0xa8, local_hptp); // mid_ppdu_route_change: LOCAL_PKT HP/TP
         write_u32_le_slice(pdev_stats_buf, 0xac, fw_hptp); // status_rcvd: FW_DEST HP/TP
         #[cfg(feature = "hk09_5g_phya1")]
-        let slot_b0 = if pdev_id == 2 {
-            // `0.4rx10g`: strictly read-only mirror of `WMAC2` `RXDMA2REO` (`+0x08030/34`)
-            // and `RXDMA2HOST` (`+0x08038/3c`) low HP/TP bytes into `mac1 +0xb0` (`mac0` untouched!).
+        let slot_b0 = {
+            // `0.4rx10g` + `0.4rx11`: strictly read-only mirror of `RXDMA2REO` (`+0x08030/34`)
+            // and `RXDMA2HOST` (`+0x08038/3c`) low HP/TP bytes into `+0xb0` on BOTH `mac0` & `mac1`!
             let reo_hp = io.read32(wmac.phys_base() + 0x08030) & 0xff;
             let reo_tp = io.read32(wmac.phys_base() + 0x08034) & 0xff;
             let host_hp = io.read32(wmac.phys_base() + 0x08038) & 0xff;
             let host_tp = io.read32(wmac.phys_base() + 0x0803c) & 0xff;
             (reo_hp << 24) | (reo_tp << 16) | (host_hp << 8) | host_tp
-        } else {
-            phy_xray.ch0_synth_en
         };
         #[cfg(not(feature = "hk09_5g_phya1"))]
         let slot_b0 = phy_xray.ch0_synth_en;
@@ -3234,11 +3265,9 @@ mod ipq8074_impl {
         write_u32_le_slice(pdev_stats_buf, 0xc8, rx_pkts); // loc_msdus: FW captured rx_pkts
         write_u32_le_slice(pdev_stats_buf, 0xcc, rx_bytes); // loc_mpdus: FW captured rx_bytes
         #[cfg(feature = "hk09_5g_phya1")]
-        let (slot_d4, slot_dc) = if pdev_id == 2 {
-            // `0.4rx10a`: mirror `WMAC2` `((+0x0D160 << 16) | +0x0D15C)` (`u16` FCS-err / MPDU cnts)
-            // into `mac1 +0xd4`, and into `mac1 +0xdc` latch `(last_fc << 16) | last_len` once
-            // `loc_msdus > 0`, else the first `LOCAL_PKT` reject diagnostic word (`reason<<28 |
-            // len<<16 | w_0114`), falling back to `WMAC2 + 0x0D0B4` before any `FW_DEST` pop.
+        let (slot_d4, slot_dc) = {
+            // `0.4rx10a` + `0.4rx11`: mirror `((+0x0D160 << 16) | +0x0D15C)` (`u16` FCS-err / MPDU cnts)
+            // into `+0xd4` and `(last_fc << 16) | last_len` into `+0xdc` on BOTH `mac0` (5G) & `mac1` (2.4G)!
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             let (last_fc_len, first_reject) = unsafe {
                 let st = &(*RADIO_STATE.0.get()).macs[mac_idx];
@@ -3252,8 +3281,6 @@ mod ipq8074_impl {
                 lmac_xray.rxpcu_debug_stat0
             };
             (lmac_xray.rxpcu_mpdu_fcs_cnt, diag_dc)
-        } else {
-            (lmac_xray.my_bss_rx_count, lmac_xray.rxdma0_local_hdr_off0)
         };
         #[cfg(not(feature = "hk09_5g_phya1"))]
         let (slot_d4, slot_dc) = (lmac_xray.my_bss_rx_count, lmac_xray.rxdma0_local_hdr_off0);

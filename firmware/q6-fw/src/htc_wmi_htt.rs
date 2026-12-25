@@ -432,6 +432,38 @@ impl PeerRecord {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingScanComplete {
+    active: bool,
+    ticks_left: u32,
+    reply_eid: u8,
+    scan_id: u32,
+    scan_req_id: u32,
+    vdev_id: u32,
+    pdev_id: u32,
+    scan_freq: u32,
+}
+
+impl PendingScanComplete {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            ticks_left: 0,
+            reply_eid: EP_WMI0,
+            scan_id: 0,
+            scan_req_id: 0,
+            vdev_id: 0,
+            pdev_id: 1,
+            scan_freq: 5180,
+        }
+    }
+}
+
+/// Defer `WMI_SCAN_EVENT_COMPLETED (0x2)` behind `WMI_SCAN_EVENT_STARTED (0x1)` so Linux
+/// `ath11k_mac_op_hw_scan()` finishes `wait_for_completion(&ar->scan.started)` and transitions
+/// `mac80211` into `SCAN_RUNNING` cleanly (eliminating the `-EINVAL (-22)` `HT_SCAN` race!).
+const SCAN_COMPLETE_DELAY_TICKS: u32 = 4_000;
+
 /// Live HTC + WMI-TLV + HTT protocol controller running over `CeDmaEngine`.
 pub struct HtcWmiHttEngine {
     ce1_dst_seen: bool,
@@ -446,6 +478,7 @@ pub struct HtcWmiHttEngine {
     srings: [HttSringRecord; 16],
     vdevs: [VdevRecord; 16],
     peers: [PeerRecord; MAX_PEERS],
+    pending_scans: [PendingScanComplete; 4],
     pending_credits: [u8; 8],
     t2h_drops: u32,
     ce2_mgmt_drops: u32,
@@ -473,6 +506,7 @@ impl HtcWmiHttEngine {
             srings: [HttSringRecord::zeroed(); 16],
             vdevs: [VdevRecord::empty(); 16],
             peers: [PeerRecord::empty(); MAX_PEERS],
+            pending_scans: [PendingScanComplete::empty(); 4],
             pending_credits: [0; 8],
             t2h_drops: 0,
             ce2_mgmt_drops: 0,
@@ -952,12 +986,37 @@ impl HtcWmiHttEngine {
             }
         }
 
-        // Step 5: Drive live OTA hardware Beacon/HWSCH TX + RXDMA0 FW_DEST Management RX.
+        // Step 5: Drive deferred `WMI_SCAN_EVENT_COMPLETED` timers + live OTA hardware Beacon/HWSCH TX
+        // + RXDMA0 FW_DEST Management RX.
         // ALWAYS run `radio_hw::poll_ota_tx_rx` unconditionally so FW-owned `RXDMA0` SRC rings
         // (`LOCAL_STATUS`, `LOCAL_LINK_DESC`, `LOCAL_PKT`) are refilled and `FW_DEST` is drained
         // on every tick even during transient `CE2` backpressure; reserve `CE2_MGMT_RX_RESERVE_SLOTS`
         // strictly on the `CE2` emit so control replies are never starved.
         if self.wmi_ready_sent {
+            let mut ps_idx = 0usize;
+            while ps_idx < self.pending_scans.len() {
+                if self.pending_scans[ps_idx].active {
+                    if self.pending_scans[ps_idx].ticks_left > 0 {
+                        self.pending_scans[ps_idx].ticks_left -= 1;
+                    } else {
+                        let ps = self.pending_scans[ps_idx];
+                        self.pending_scans[ps_idx].active = false;
+                        self.emit_scan_event(
+                            ce_dma,
+                            ps.reply_eid,
+                            0x2, // WMI_SCAN_EVENT_COMPLETED
+                            0,   // WMI_SCAN_REASON_COMPLETED
+                            ps.scan_freq,
+                            ps.scan_req_id,
+                            ps.scan_id,
+                            ps.vdev_id,
+                            ps.pdev_id,
+                        );
+                    }
+                }
+                ps_idx += 1;
+            }
+
             let mut ota_rx_count = 0usize;
             while ota_rx_count < 4 {
                 if let Some(meta) = radio_hw::poll_ota_tx_rx(rx_scratch) {
@@ -1345,6 +1404,35 @@ impl HtcWmiHttEngine {
         buf[off..off + frame_len].copy_from_slice(&frame[..frame_len]);
 
         let _ = ce_dma.send_t2h(CE_WMI_T2H, &buf[..total_len]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scan_event(
+        &mut self,
+        ce_dma: &mut CeDmaEngine,
+        reply_eid: u8,
+        event_type: u32,
+        reason: u32,
+        scan_freq: u32,
+        scan_req_id: u32,
+        scan_id: u32,
+        vdev_id: u32,
+        pdev_id: u32,
+    ) {
+        let mut ev = [0u8; HTC_HDR_SIZE + 4 + 4 + 36];
+        write_htc_hdr_full(&mut ev, reply_eid);
+        write_u32_le(&mut ev, 8, WMI_SCAN_EVENTID);
+        write_u32_le(&mut ev, 12, tlv_hdr(WMI_TAG_SCAN_EVENT, 36));
+        write_u32_le(&mut ev, 16, event_type);
+        write_u32_le(&mut ev, 20, reason);
+        write_u32_le(&mut ev, 24, scan_freq);
+        write_u32_le(&mut ev, 28, scan_req_id);
+        write_u32_le(&mut ev, 32, scan_id);
+        write_u32_le(&mut ev, 36, vdev_id);
+        write_u32_le(&mut ev, 40, 0); // tsf
+        write_u32_le(&mut ev, 44, pdev_id);
+        write_u32_le(&mut ev, 48, 0);
+        let _ = self.send_t2h_with_credits(ce_dma, CE_WMI_T2H, reply_eid, &ev);
     }
 
     /// Handle incoming WMI-TLV commands on `CE3`, `CE7`, or `CE9`.
@@ -1837,26 +1925,70 @@ impl HtcWmiHttEngine {
                     0
                 };
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                let scan_freq = if pdev_id == 2 { 2412 } else { 5180 };
-                // Emit STARTED (0x1) then COMPLETED (0x2) scan events.
-                const SCAN_TYPES: [u32; 2] = [0x1, 0x2];
-                let mut s = 0usize;
-                while s < SCAN_TYPES.len() {
-                    let mut ev = [0u8; HTC_HDR_SIZE + 4 + 4 + 36];
-                    write_htc_hdr_full(&mut ev, reply_eid);
-                    write_u32_le(&mut ev, 8, WMI_SCAN_EVENTID);
-                    write_u32_le(&mut ev, 12, tlv_hdr(WMI_TAG_SCAN_EVENT, 36));
-                    write_u32_le(&mut ev, 16, SCAN_TYPES[s]);
-                    write_u32_le(&mut ev, 20, 0); // reason = completed
-                    write_u32_le(&mut ev, 24, scan_freq); // channel_freq
-                    write_u32_le(&mut ev, 28, scan_req_id);
-                    write_u32_le(&mut ev, 32, scan_id);
-                    write_u32_le(&mut ev, 36, vdev_id);
-                    write_u32_le(&mut ev, 40, 0); // tsf
-                    write_u32_le(&mut ev, 44, pdev_id); // pdev_id
-                    write_u32_le(&mut ev, 48, 0);
-                    let _ = self.send_t2h_with_credits(ce_dma, CE_WMI_T2H, reply_eid, &ev);
-                    s += 1;
+                let mut scan_freq = if pdev_id == 2 { 2412 } else { 5180 };
+                let mut cur_off = 12usize;
+                while cur_off + 4 <= payload_end {
+                    let th = read_u32_le(pkt, cur_off);
+                    let tag = ((th >> 16) & 0xffff) as u16;
+                    let len = (th & 0xffff) as usize;
+                    let body_start = cur_off + 4;
+                    let next_off = body_start.saturating_add((len + 3) & !3);
+                    if tag == WMI_TAG_ARRAY_UINT32 && len >= 4 && body_start + 4 <= payload_end {
+                        let f = read_u32_le(pkt, body_start);
+                        if (2412..=5900).contains(&f) {
+                            scan_freq = f;
+                        }
+                        break;
+                    }
+                    if next_off <= cur_off {
+                        break;
+                    }
+                    cur_off = next_off;
+                }
+                self.emit_scan_event(
+                    ce_dma,
+                    reply_eid,
+                    0x1, // WMI_SCAN_EVENT_STARTED
+                    0,
+                    scan_freq,
+                    scan_req_id,
+                    scan_id,
+                    vdev_id,
+                    pdev_id,
+                );
+                let mut queued = false;
+                let mut ps_idx = 0usize;
+                while ps_idx < self.pending_scans.len() {
+                    if !self.pending_scans[ps_idx].active
+                        || self.pending_scans[ps_idx].vdev_id == vdev_id
+                    {
+                        self.pending_scans[ps_idx] = PendingScanComplete {
+                            active: true,
+                            ticks_left: SCAN_COMPLETE_DELAY_TICKS,
+                            reply_eid,
+                            scan_id,
+                            scan_req_id,
+                            vdev_id,
+                            pdev_id,
+                            scan_freq,
+                        };
+                        queued = true;
+                        break;
+                    }
+                    ps_idx += 1;
+                }
+                if !queued {
+                    self.emit_scan_event(
+                        ce_dma,
+                        reply_eid,
+                        0x2,
+                        0,
+                        scan_freq,
+                        scan_req_id,
+                        scan_id,
+                        vdev_id,
+                        pdev_id,
+                    );
                 }
             }
             WMI_STOP_SCAN_CMDID => {
@@ -1875,22 +2007,28 @@ impl HtcWmiHttEngine {
                 } else {
                     0
                 };
+                let mut ps_idx = 0usize;
+                while ps_idx < self.pending_scans.len() {
+                    if self.pending_scans[ps_idx].active
+                        && self.pending_scans[ps_idx].vdev_id == vdev_id
+                    {
+                        self.pending_scans[ps_idx].active = false;
+                    }
+                    ps_idx += 1;
+                }
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
                 let scan_freq = if pdev_id == 2 { 2412 } else { 5180 };
-                let mut ev = [0u8; HTC_HDR_SIZE + 4 + 4 + 36];
-                write_htc_hdr_full(&mut ev, reply_eid);
-                write_u32_le(&mut ev, 8, WMI_SCAN_EVENTID);
-                write_u32_le(&mut ev, 12, tlv_hdr(WMI_TAG_SCAN_EVENT, 36));
-                write_u32_le(&mut ev, 16, 0x2); // WMI_SCAN_EVENT_COMPLETED
-                write_u32_le(&mut ev, 20, 1); // reason = WMI_SCAN_REASON_CANCELLED
-                write_u32_le(&mut ev, 24, scan_freq);
-                write_u32_le(&mut ev, 28, requestor);
-                write_u32_le(&mut ev, 32, scan_id);
-                write_u32_le(&mut ev, 36, vdev_id);
-                write_u32_le(&mut ev, 40, 0);
-                write_u32_le(&mut ev, 44, pdev_id);
-                write_u32_le(&mut ev, 48, 0);
-                let _ = self.send_t2h_with_credits(ce_dma, CE_WMI_T2H, reply_eid, &ev);
+                self.emit_scan_event(
+                    ce_dma,
+                    reply_eid,
+                    0x2, // WMI_SCAN_EVENT_COMPLETED
+                    1,   // reason = WMI_SCAN_REASON_CANCELLED
+                    scan_freq,
+                    requestor,
+                    scan_id,
+                    vdev_id,
+                    pdev_id,
+                );
             }
             WMI_REQUEST_STATS_CMDID => {
                 // Verified from `/lib/modules/7.3.9/ath11k.ko`:
