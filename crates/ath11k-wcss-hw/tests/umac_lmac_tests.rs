@@ -755,30 +755,32 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(io.last_write(0x0caa_f088), Some(0));
     assert_eq!(io.last_write(0x0caa_f08c), Some(0));
 
-    // Verify Ring A 12-dword `WIFISCH_CMD_STATUS_E` (0x0f9) decoder & circular drain.
+    // Verify Ring A 12-dword `WIFISCH_CMD_STATUS_E` (0x0f9) decoder & circular drain,
+    // including the exact live silicon error record from `0.5tx17` (`w2=0x38a9_0000`, `w3=0x002c_0013`
+    // -> `exec_status=7 (FLUSHED)`, `flush_reason=11 = txpcu_flreq_ppdu_allow_bw_fields_not_set`).
     let mut aux_ring = [0u32; 384];
-    aux_ring[0] = hw_tlv_header(0x0f9, 44, 0);
-    aux_ring[1] = 0x0000_4801;
-    aux_ring[2] = (1u32 << 31) | (3u32 << 27) | (8u32 << 16);
-    aux_ring[3] = 0x0000_0017;
+    aux_ring[0] = 0x0000_b1f2;
+    aux_ring[1] = 0x0000_4901;
+    aux_ring[2] = 0x38a9_0000;
+    aux_ring[3] = 0x002c_0013;
     aux_ring[11] = 0xffff_ffff;
     aux_ring[12] = hw_tlv_header(0x0f9, 44, 0);
-    aux_ring[13] = 0x0000_4902;
-    aux_ring[14] = 9u32 << 16;
+    aux_ring[13] = 0x0000_4802;
+    aux_ring[14] = 8u32 << 16;
     aux_ring[15] = 0;
     let mut decoded = [HwschAuxStatusEntry::default(); 4];
     let (new_aux_tp, aux_cnt) = drain_hwsch_aux_status_srng(&aux_ring, 0, 24, &mut decoded);
     assert_eq!(new_aux_tp, 24);
     assert_eq!(aux_cnt, 2);
     assert!(decoded[0].is_cmd_status());
-    assert_eq!(decoded[0].schedule_id, 0x0000_4801);
-    assert_eq!(decoded[0].ring_id, 8);
-    assert_eq!(decoded[0].exec_status, 3);
-    assert!(decoded[0].was_paused);
-    assert_eq!(decoded[0].flush_reason, 0x17);
+    assert_eq!(decoded[0].schedule_id, 0x0000_4901);
+    assert_eq!(decoded[0].ring_id, 9);
+    assert_eq!(decoded[0].exec_status, 7);
+    assert!(!decoded[0].was_paused);
+    assert_eq!(decoded[0].flush_reason, 11);
     assert_eq!(decoded[0].w11, 0xffff_ffff);
     assert!(decoded[1].is_cmd_status());
-    assert_eq!(decoded[1].ring_id, 9);
+    assert_eq!(decoded[1].ring_id, 8);
     assert_eq!(decoded[1].exec_status, 0);
     assert!(!decoded[1].was_paused);
     hwsch.write_aux_srng_tp(&mut io, new_aux_tp);
@@ -848,20 +850,33 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(read_u32(0x01c), 0x0004_0000);
     assert_eq!(read_u32(0x020), 0x0000_4101);
     assert_eq!(read_u32(0x044), 0xffff_ffff);
-    assert_eq!(read_u32(0x05c), 0x0641_0001);
+    assert_eq!(read_u32(0x048), 0xffff_0000);
+    assert_eq!(read_u32(0x04c), 0xffff_ffff);
+    assert_eq!(read_u32(0x050), 0x0000_ffff);
+    assert_eq!(read_u32(0x054), 0x0000_0000);
+    assert_eq!(read_u32(0x058), 0x0001_0000);
+    assert_eq!(read_u32(0x05c), 0x0001_0000);
+    // Verify `0.5tx18` BW20 DATA PPDU rate/power/chain-mask block (`+0x0e4..+0x0f0`, `+0x124`)
+    assert_eq!(read_u32(0x0e4), 0x0000_001e); // pkt_type=0 (11a) << 25 | chain_mask(0x0f) << 1
+    assert_eq!(read_u32(0x0e8), 1u32 | (40u32 << 3) | (0x0fu32 << 19));
+    assert_eq!(read_u32(0x0ec), (40u32 << 8) | (40u32 << 24));
+    assert_eq!(read_u32(0x0f0), 0x0fu32 << 8);
+    assert_eq!(read_u32(0x124), 0x0000_0030); // 11a OFDM 6M extra flags
     assert_eq!(read_u32(0x17c), 0x0200_0500); // num_users=1 << 25 | bit[10] | bit[8] | no-ack
-    assert_eq!(read_u32(0x180), 0x0000_0002); // bw20_en = bit[1]
+    assert_eq!(read_u32(0x180), 0x0000_0040); // ppdu_allow_bw20 = bit[6] (`0x4b1b0300`)
+    assert_eq!(read_u32(0x194), (0x0fu32 << 24) | (40u32 << 8)); // nss=0 (bits[6:4])!
     assert_eq!(read_u32(0x19c), 0x0000_1000);
     assert_eq!(read_u32(0x1f0), 0x0000_02c0);
     assert_eq!(read_u32(0x1f8), 0x0000_0001); // user_bitmap_lo = user 0
-                                              // Verify `0.5tx11` stock-aligned TX pipeline TLVs:
-                                              // - `WIFIPCU_PPDU_SETUP_START_E` (`+0x25c = 0x0640_0001`)
+                                              // Verify `0.5tx11`/`0.5tx18` stock-aligned TX pipeline TLVs:
+                                              // - `WIFIPCU_PPDU_SETUP_START_E` (`+0x25c = 0x00c0_0001`, `+0x260 = 0x0003_0003` 6M OFDM)
                                               // - `WIFIPCU_PPDU_SETUP_END_E` (`+0x2a8 = (1 << 6) | 1`, `num_users = 1`)
                                               // - `WIFITX_MPDU_QUEUE_HEAD_E` (`+0x2b8 = ra_hi | (1 << 19)`)
                                               // - `WIFITX_MPDU_START_E` (`+0x3c4 = paddr_hi`, `+0x3c8` has `mpdu_len<<4` + `seq<<18` + `bit[30]`,
                                               //   `+0x3cc = 0`, `+0x3d0 = 1 << 16`)
                                               // - `WIFITX_MPDU_QUEUE_EXT_E` (`+0x454 = seq_num`, `+0x458 = 1` mpdu_bitmap_lo)
-    assert_eq!(read_u32(0x25c), 0x0640_0001);
+    assert_eq!(read_u32(0x25c), 0x00c0_0001);
+    assert_eq!(read_u32(0x260), 0x0003_0003);
     assert_eq!(read_u32(0x2a8), 0x0000_0041);
     assert_eq!(read_u32(0x2ac), 0x0000_000c);
     assert_eq!(read_u32(0x2b8), 0x0008_ffff);

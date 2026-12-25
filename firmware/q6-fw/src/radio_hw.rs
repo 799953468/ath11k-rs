@@ -2158,7 +2158,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx17 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx18 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
@@ -3311,7 +3311,11 @@ mod ipq8074_impl {
                                 let mut ai = 0usize;
                                 while ai < aux_cnt {
                                     let entry = aux_entries[ai];
-                                    if !st.aux_entry0_seen {
+                                    if !st.aux_entry0_seen
+                                        || (entry.is_cmd_status()
+                                            && entry.exec_status != 0
+                                            && st.aux_entry0.exec_status == 0)
+                                    {
                                         st.aux_entry0 = entry;
                                         st.aux_entry0_seen = true;
                                     }

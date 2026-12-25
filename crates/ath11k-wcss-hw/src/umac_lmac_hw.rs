@@ -2758,16 +2758,22 @@ pub fn build_hwsch_cmd_type2_tx(
     // +0x030..+0x03b: WIFIDUMMY_E (len=8)
     write_u32_le_buf(out, 0x030, hw_tlv_header(0x06d, 8, 0));
 
-    // +0x03c: WIFIPCU_PPDU_SETUP_INIT_E (tag=0x077, len=312, verified `0x4b1acc70..0x4b1acd48`, `0x4b1af570..0x4b1af66c`)
+    // +0x03c: WIFIPCU_PPDU_SETUP_INIT_E (tag=0x077, len=312, verified `0x4b1acb3c..0x4b1acebc`,
+    // `0x4b1af570..0x4b1af66c`, `0x4b1b0450..0x4b1b0870`, `0x4b25bd20..0x4b25bd8c`)
     write_u32_le_buf(out, 0x03c, hw_tlv_header(0x077, 312, 0));
     let pcu_init_w0 =
         (1u32 << 26) | (response_type & 0x1f) | if params.is_beacon { 1u32 << 17 } else { 0 };
     write_u32_le_buf(out, 0x040, pcu_init_w0);
-    write_u32_le_buf(out, 0x044, 0xffff_ffff); // stock `0x4b1acd04..0x4b1acd30` TXOP/max-BW duration default
-    write_u32_le_buf(out, 0x040 + 0x14, pkt_type | (rate_code << 8));
-    write_u32_le_buf(out, 0x040 + 0x18, chain_mask);
-    write_u32_le_buf(out, 0x040 + 0x1c, 0x0641_0001); // stock `0x4b1b0c44` | `0x4b1acd0c bit[16]`
-                                                      // BW20 rate/power entry inside `WIFIPCU_PPDU_SETUP_INIT_E` (`+0x064..+0x070`, stock `0x4b1af570..0x4b1af66c`)
+    // Stock `0x4b1acd04..0x4b1acd30` & `0x4b1acb7c..0x4b1acb90`: max TXOP/BW duration defaults (`0xffff`).
+    write_u32_le_buf(out, 0x044, 0xffff_ffff);
+    write_u32_le_buf(out, 0x048, 0xffff_0000);
+    write_u32_le_buf(out, 0x04c, 0xffff_ffff);
+    write_u32_le_buf(out, 0x050, 0x0000_ffff);
+    write_u32_le_buf(out, 0x054, 0x0000_0000);
+    // Stock `0x4b1ace64` (`+0x18` bits[17:16] = 1) & `0x4b1acd0c` (`+0x1c` bit[16] = 1).
+    write_u32_le_buf(out, 0x058, 0x0001_0000);
+    write_u32_le_buf(out, 0x05c, 0x0001_0000);
+    // BW20 protection rate/power entry inside `WIFIPCU_PPDU_SETUP_INIT_E` (`+0x064..+0x070`, stock `0x4b1af570..0x4b1af66c`)
     write_u32_le_buf(out, 0x064, chain_mask << 1);
     write_u32_le_buf(
         out,
@@ -2787,8 +2793,16 @@ pub fn build_hwsch_cmd_type2_tx(
         0x070,
         (chain_mask << 16) | ((tpc & 0xff) << 8) | (tpc & 0xff),
     );
+    // BW20 DATA PPDU rate/power/chain-mask entry (`payload + 0xa4..+0xb3` = `+0x0e4..+0x0f3`) &
+    // BW20 extra rate flags (`payload + 0xe4` = `+0x124`), verified stock `0x4b1b0450..0x4b1b0870`.
+    write_u32_le_buf(out, 0x0e4, ((pkt_type & 0x0f) << 25) | (chain_mask << 1));
+    write_u32_le_buf(out, 0x0e8, 1u32 | ((tpc & 0xff) << 3) | (chain_mask << 19));
+    write_u32_le_buf(out, 0x0ec, ((tpc & 0xff) << 8) | ((tpc & 0xff) << 24));
+    write_u32_le_buf(out, 0x0f0, chain_mask << 8);
+    // Stock `0x4b1b07a0..0x4b1b0830`: 11a OFDM 6M (`0x4b4307c0[3] = 3` -> `0x30`), 11b CCK 1M (`0x103` -> `0x31`).
+    write_u32_le_buf(out, 0x124, if params.is_5ghz { 0x30 } else { 0x31 });
 
-    // +0x178: WIFIPDG_FES_SETUP_E (tag=0x075, len=132, verified `0x4b1acc18..0x4b1acca4`, `0x4b1af3d8`, `0x4b1af710..0x4b1af984`)
+    // +0x178: WIFIPDG_FES_SETUP_E (tag=0x075, len=132, verified `0x4b1acc18..0x4b1acca4`, `0x4b1af710..0x4b1af984`, `0x4b1b02f4..0x4b1b0304`)
     write_u32_le_buf(out, 0x178, hw_tlv_header(0x075, 132, 0));
     let pdg_response_bits = if params.is_beacon || params.no_ack {
         0x00u32
@@ -2802,15 +2816,14 @@ pub fn build_hwsch_cmd_type2_tx(
         0x17c,
         (1u32 << 25) | (1u32 << 10) | (1u32 << 8) | pdg_response_bits,
     );
-    // word1 (`+0x180`): `bw20_en = bit[1]` (`0x0000_0002`, stock `0x4b1af3d8`)
-    write_u32_le_buf(out, 0x180, 1u32 << 1);
-    // BW20 24-byte `pdg_fes_setup` rate/power entry (`+0x18c..+0x1a3`, stock `0x4b1af8d0..0x4b1af970`)
+    // word1 (`+0x180`): `ppdu_allow_bw20 = bit[6]` (`0x0000_0040`, stock `0x4b1b0300`!).
+    // Without `bit[6]` (BW20) / `bit[7..9]` (BW40/80/160), TXPCU immediately flushes with
+    // `flush_req_reason = 11` (`txpcu_flreq_ppdu_allow_bw_fields_not_set`, proven by live `0.5tx17`!).
+    write_u32_le_buf(out, 0x180, 1u32 << 6);
+    // BW20 24-byte `pdg_fes_setup` rate/power entry (`+0x18c..+0x1a3`, stock `0x4b1af8c0..0x4b1af970`).
+    // `+0x194` bits[6:4] = `nss` (`0` for 1-stream), bits[15:8] = `tpc`, bits[31:24] = `chain_mask`.
     write_u32_le_buf(out, 0x18c, ((pkt_type & 0x07) << 25) | (chain_mask << 1));
-    write_u32_le_buf(
-        out,
-        0x194,
-        (chain_mask << 24) | ((tpc & 0xff) << 8) | ((rate_code & 0x07) << 4),
-    );
+    write_u32_le_buf(out, 0x194, (chain_mask << 24) | ((tpc & 0xff) << 8));
     write_u32_le_buf(
         out,
         0x198,
@@ -2835,9 +2848,14 @@ pub fn build_hwsch_cmd_type2_tx(
     write_u32_le_buf(out, 0x208 + 0x0c, ta_hi);
     write_u32_le_buf(out, 0x208 + 0x10, 0); // key_type = 0 (Open)
 
-    // +0x23c: WIFIPCU_PPDU_SETUP_START_E (tag=0x097, len=44, verified stock `0x4b1b0c40..0x4b1b0c84`)
+    // +0x23c: WIFIPCU_PPDU_SETUP_START_E (tag=0x097, len=44, verified stock `0x4b1b025c`,
+    // `0x4b1b08ec..0x4b1b0940`, `0x4b1b0c40..0x4b1b0c84`):
+    // - `+0x25c` (`payload + 0x1c`): `0x00c0_0001` for legacy 11a OFDM / 11b CCK (`pkt_type < 2`)
+    // - `+0x260` (`payload + 0x20`): `bw20_rate_code` (`bits[3:0]`, duplicated to high halfword)
     write_u32_le_buf(out, 0x23c, hw_tlv_header(0x097, 44, 0));
-    write_u32_le_buf(out, 0x240 + 0x1c, 0x0640_0001);
+    write_u32_le_buf(out, 0x240 + 0x1c, 0x00c0_0001);
+    let start_rate_lo = rate_code & 0x0f;
+    write_u32_le_buf(out, 0x240 + 0x20, start_rate_lo | (start_rate_lo << 16));
 
     // +0x26c: WIFITX_RAW_OR_NATIVE_FRAME_SETUP_E (tag=0x09b, len=8, word0 = 0x0020_a4c7)
     write_u32_le_buf(out, 0x26c, hw_tlv_header(0x09b, 8, 0));
@@ -2975,12 +2993,18 @@ impl HwschAuxStatusEntry {
     pub const TAG_SCH_CMD_STATUS: u16 = 0x0f9;
 
     /// Decode a 12-dword Ring A entry (`raw[0..12]`).
+    ///
+    /// Bitfield positions verified against stock IPQ8074 `q6_fw.elf`:
+    /// - `w2[20:16]`: `schedule_cmd_ring_id` (`0x4b25a1bc`)
+    /// - `w2[30:27]`: `cmd_execution_status` (`0x4b25a2bc`, `7 = FLUSHED`)
+    /// - `w3[25:18]`: `flush_req_reason` (`0x4b23cd04` & `0x4b253a54`: `extractu(w3, #8, #18)`,
+    ///   e.g. `11 = txpcu_flreq_ppdu_allow_bw_fields_not_set`)
     pub const fn decode(raw: [u32; 12]) -> Self {
         let tlv_tag = ((raw[0] >> 1) & 0x1ff) as u16;
         let ring_id = ((raw[2] >> 16) & 0x1f) as u8;
         let exec_status = ((raw[2] >> 27) & 0x0f) as u8;
         let was_paused = ((raw[2] >> 31) & 1) != 0;
-        let flush_reason = (raw[3] & 0x07ff) as u16;
+        let flush_reason = ((raw[3] >> 18) & 0xff) as u16;
         Self {
             w0: raw[0],
             w1: raw[1],
