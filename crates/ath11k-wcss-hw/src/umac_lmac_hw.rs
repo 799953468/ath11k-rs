@@ -4067,20 +4067,37 @@ impl TxPcuController {
             Self::AMPI_SLOT_SIFS_2G
         };
 
-        // 1. Stock `whal_init` (`0x4b1be890..0x4b1be938`) `PDG` (`WMAC + 0x00000`) TX enable & limits.
+        // 1. Stock `whal_init` (`0x4b1be890..0x4b1be938`, `0x4b1bfc0c..18`) `PDG` (`WMAC + 0x00000`)
+        //    TX enable, timing/power tables (`+0x44`, `+0x70`, `+0x80..+0xb8`), limits, and R1 WDOG.
         io.write32(wmac_base + 0x00048, 0x0000_0001);
+        io.rmw_keep(wmac_base + 0x00044, 0x0200_ff00, 0x009f_000a);
+        io.rmw_keep(wmac_base + 0x00070, !0x0000_01ff, 0x0000_00ca);
+        let mut pdg_off = 0x0080u32;
+        while pdg_off <= 0x00ac {
+            io.write32(wmac_base + pdg_off, 0x4040_4040);
+            pdg_off += 4;
+        }
+        io.write32(wmac_base + 0x00b0, 0xecec_ecec);
+        io.write32(wmac_base + 0x00b4, 0xecec_ecec);
+        io.write32(wmac_base + 0x00b8, 0x0000_7f7f);
         io.write32(wmac_base + 0x000bc, 0x0000_6000);
         io.write32(wmac_base + 0x000e8, 0x0000_0001);
         io.rmw_keep(wmac_base + 0x00010, !0x0000_e000, 0x0000_6000);
+        io.rmw_keep(wmac_base + 0x0101c, 0xffff_0000, 0x0000_6d60);
 
-        // 2. Stock `whal_init` (`0x4b1bdf38`, `0x4b1bfb30..0x4b1bfcd0`) `TXDMA` (`WMAC + 0x03000`)
-        //    fetch engine enable, burst limits, watchdog timeout, and stale IRQ clear.
+        // 2. Stock `whal_init` (`0x4b1bdf38`, `0x4b1bfb18..0x4b1bfcd0`) `TXDMA` (`WMAC + 0x03000`),
+        //    `TXOLE` (`+0x1e014` WDOG = `0x5dc0`, NOT `3`!), and `CRYPTO` (`+0x27014/+0x2801c/80`).
         io.write32(wmac_base + 0x03054, 0xffff_ffff);
         io.write32(wmac_base + 0x03004, 0x0000_0340);
+        io.write32(wmac_base + 0x04024, 0x0000_0340);
         io.write32(wmac_base + 0x03008, 0x0000_0050);
         io.rmw_keep(wmac_base + 0x0300c, 0xffff_0000, 0x0000_6590);
         io.write32(wmac_base + 0x03050, 0x0000_01f4);
         io.write32(wmac_base + 0x03088, 0x0000_7fff);
+        io.rmw_keep(wmac_base + 0x1e014, 0xffff_0000, 0x0000_5dc0);
+        io.rmw_keep(wmac_base + 0x27014, 0x1eff_00ff, 1u32 << 24);
+        io.write32(wmac_base + 0x2801c, 0x0000_7fff);
+        io.write32(wmac_base + 0x28080, 0x0000_7d00);
 
         // 3. Stock `TXPCU` (`WMAC + 0x0f000`) SIFS/delimiter/WDOG/TX enable & `AMPI` (`+0x12000`).
         io.write32(self.reg(Self::GLOBAL_CTRL), sifs_timing);
