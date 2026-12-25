@@ -1822,6 +1822,8 @@ impl HwschController {
     pub const SCHED_CMD_RING_CFG_BASE: u32 = 0x0000;
     pub const GLOBAL_CTRL: u32 = 0x0024;
     pub const QCU_CW_CFG_BASE: u32 = 0x00b8;
+    /// Stock `whal_init` (`0x4b1be624..0x4b1be630`, `WMAC + 0x2a0f8 = 0x0303_0300`).
+    pub const SCHED_ARB_MISC_00F8: u32 = 0x00f8;
     pub const SCHED_ENABLE: u32 = 0x0108;
     pub const RING_PAUSE_CTRL_INIT: u32 = 0x010c;
     pub const RING_PAUSE_CTRL0: u32 = 0x0110;
@@ -1832,10 +1834,12 @@ impl HwschController {
     pub const RING_PRI_MAP1: u32 = 0x0124;
     pub const RING_SCHED_TYPE0: u32 = 0x0128;
     pub const RING_SCHED_TYPE1: u32 = 0x012c;
-    /// Stock `whal_init` (`0x4b1be63c..0x4b1be670`) scheduler timing/config (`+0x0130`).
+    /// Stock `whal_init` (`0x4b1be63c..0x4b1be694`) scheduler timing/config (`+0x0130`).
     pub const RING_SCHED_MISC_CFG: u32 = 0x0130;
     pub const IFS_SLOT_CFG0: u32 = 0x0134;
     pub const RING_ENABLE_MASK0: u32 = 0x0138;
+    /// Stock `whal_init` (`0x4b1be01c..0x4b1be26c`, `WMAC + 0x2a13c..+0x2a148 = 0xaaaa_aaaa`).
+    pub const RING_PRIO_WEIGHT_013C: u32 = 0x013c;
     pub const IFS_SLOT_CFG1: u32 = 0x014c;
     /// Stock `whal_reset` (`0x4b199aa0..0x4b199b30`, `0x4b1c01d0`): ring hold/unmask & commit.
     pub const RING_HOLD_MASK_0158: u32 = 0x0158;
@@ -1893,8 +1897,12 @@ impl HwschController {
     pub const TSF2_CTRL: u32 = 0x0308;
     pub const TBTT_TIMER_CTRL: u32 = 0x033c;
     pub const SWBA_CTRL: u32 = 0x0354;
+    /// Stock `whal_init` (`0x4b1be830..0x4b1be878`, `WMAC + 0x2a358`: enable `bit[0] = 1`).
+    pub const NAV_CCA_MISC_0358: u32 = 0x0358;
     pub const NAV_CCA_CTRL: u32 = 0x035c;
     pub const CMD_RING_ENTRY_SIZE_BYTES: u32 = 0x03b8;
+    /// Stock `whal_chan_cfg` (`0x4b1a2350..0x4b1a23a0`, `WMAC + 0x2a3c0 = 0x0000_61a8`).
+    pub const SCHED_TIMER_LIMIT_03C0: u32 = 0x03c0;
 
     /// Static R2 per-ring burst/timeout config (`16` rings x `8` bytes = `0x2468..0x24e7`):
     /// - Disabled/idle (`0x4b199c64..74`, `0x4b1be4ac`): `{0x0100_0000, 0x0006_0000}`
@@ -1910,6 +1918,8 @@ impl HwschController {
     pub const R2_CMD_RING_CLEAR_24F0: u32 = 0x24f0;
     pub const R2_CMD_RING_FLUSH0: u32 = 0x24f4;
     pub const R2_CMD_RING_FLUSH1: u32 = 0x24fc;
+    /// Stock `whal_init` (`0x4b1be494..0x4b1be4a4`, `WMAC + 0x2c508 = 0x0000_0180`).
+    pub const R2_SCHED_CTRL_2508: u32 = 0x2508;
     pub const R2_RING_ARB_WEIGHT0: u32 = 0x2510;
     pub const R2_RING_ARB_WEIGHT1: u32 = 0x2514;
     pub const R2_RING_ARB_CFG_251C: u32 = 0x251c;
@@ -1925,9 +1935,17 @@ impl HwschController {
     pub const R2_RING_UNMASK1: u32 = 0x25a0;
     /// Per-ring byte mask cleared in `whal_hwsch_setup_qcu` (`0x4b1a7c04..0x4b1a7c54`, `+0x25a4 + (r & !3)`).
     pub const R2_RING_LANE_CLR_BASE: u32 = 0x25a4;
+    /// Stock `whal_init` (`0x4b1be7d8..0x4b1be82c`, `WMAC + 0x2c5b8 = 0x000e_0fa0`).
+    pub const R2_SCHED_TIMER_25B8: u32 = 0x25b8;
     pub const R2_SCHED_CTRL_25D0: u32 = 0x25d0;
     pub const R2_CMD_RING_GLOBAL_EN: u32 = 0x25e4;
+    /// Stock `whal_hwsch_init` (`0x4b1b3188..0x4b1b3190`, `WMAC + 0x2c5e8 = 0`).
+    pub const R2_CMD_RING_GLOBAL_EN1: u32 = 0x25e8;
     pub const R2_RING_HP_TP_CFG_BASE: u32 = 0x25ec;
+    /// Stock `whal_init` (`0x4b1be888..0x4b1be88c`, `WMAC + 0x2e020 = 0x0000_0100`).
+    pub const R2_DEBUG_MUX_4020: u32 = 0x4020;
+    /// Live `HWSCH_R2_ACTIVE_STATUS` (`WMAC + 0x2e030`, `bits[12:9]` = active ring, `bits[4:0]` = FSM).
+    pub const R2_ACTIVE_STATUS: u32 = 0x4030;
     /// Live `HWSCH_R2_FES_STATUS` (`WMAC + 0x2e0b8`, `0x4b19a1d0`).
     pub const R2_FES_STATUS: u32 = 0x40b8;
     /// Stock `whal_init` (`0x4b1be310..1c`, `0x4b1be60c..20`) HWSCH R2 misc timing/enable regs.
@@ -1987,33 +2005,48 @@ impl HwschController {
         io.write32(self.reg(Self::SCH_PAUSE_DONE), 0);
         io.write32(self.reg(Self::RING_IRQ_CLR), 0xffff_ffff);
 
-        // Stock `whal_hwsch_init` (`0x4b1b315c..0x4b1b3228`) + `whal_init` (`0x4b1be5ec..0x4b1be670`):
+        // Stock `whal_hwsch_init` (`0x4b1b315c..0x4b1b3228`) + `whal_init` (`0x4b1be01c..0x4b1be890`):
         // - `FES_CTRL (+0x011c)`: set `bit[9]` (`0x200`) + timing base `0x0d` (`0x4b1be0c8`, `0x4b1be5f4`).
         // - `TSF_AND_RING_CTRL (+0x0118)`: set `bit[21]` (`0x0020_0000`).
         // - `WMAC + 0x2b220 (+0x1220)`: set `bit[3]` (`0x8`).
-        // - `RING_SCHED_MISC_CFG (+0x0130)`: `bit[27] | bit[14] | 0x0094_0000` (`0x0894_4000`).
-        // - `IFS_SLOT_CFG0 (+0x0134)`: exact stock `0x4b1be3c4..0x4b1be41c` (`0x1144_0109`).
+        // - `SCHED_ARB_MISC_00F8 (+0x00f8)`: `0x0303_0300` (`0x4b1be630`).
+        // - `RING_SCHED_MISC_CFG (+0x0130)`: exact stock `0x0894_5032` (`0x4b1be63c..0x4b1be694`).
+        // - `IFS_SLOT_CFG0 (+0x0134)`: exact stock `0x1144_0109` (`0x4b1be3c4..0x4b1be41c`).
+        // - `RING_PRIO_WEIGHT_013C..+0x0148`: exact stock `0xaaaa_aaaa` (`0x4b1be020`, `0x4b1be254..6c`).
+        // - `IFS_SLOT_CFG1 (+0x014c)`: `clock_mhz * sifs_us` (`320 * 16 = 0x1400` 5G / `320 * 10 = 0x0c80` 2.4G).
         io.rmw_keep(self.reg(Self::FES_CTRL), 0x2fff_fc00, (1u32 << 9) | 0x000d);
         io.rmw_keep(self.reg(Self::TSF_AND_RING_CTRL), 0x03c7_ffff, 1u32 << 21);
         io.rmw_keep(self.reg(Self::R1_SCHED_ENABLE_MISC), 0x0000_0017, 1u32 << 3);
-        io.rmw_keep(
-            self.reg(Self::RING_SCHED_MISC_CFG),
-            0x0000_5fff,
-            0x0894_4000,
-        );
+        io.write32(self.reg(Self::SCHED_ARB_MISC_00F8), 0x0303_0300);
+        io.write32(self.reg(Self::RING_SCHED_MISC_CFG), 0x0894_5032);
         io.rmw_keep(self.reg(Self::IFS_SLOT_CFG0), 0x0000_0000, 0x1144_0109);
+        io.write32(self.reg(Self::RING_PRIO_WEIGHT_013C), 0xaaaa_aaaa);
+        io.write32(self.reg(Self::RING_PRIO_WEIGHT_013C + 4), 0xaaaa_aaaa);
+        io.write32(self.reg(Self::RING_PRIO_WEIGHT_013C + 8), 0xaaaa_aaaa);
+        io.write32(self.reg(Self::RING_PRIO_WEIGHT_013C + 12), 0xaaaa_aaaa);
+        let sifs_cycles = match self.mac {
+            WmacId::Wmac2 => 0x0000_0c80,
+            WmacId::Wmac0 | WmacId::Wmac1 => 0x0000_1400,
+        };
+        io.write32(self.reg(Self::IFS_SLOT_CFG1), sifs_cycles);
         io.write32(self.reg(Self::R2_SCHED_MISC_2590), 0x0808_0809);
 
-        // Stock `whal_init` (`0x4b1be5cc..0x4b1be638`, `0x4b1bfc20..0x4b1bfe00`):
-        // priority map, watchdog timers, NAV/CCA, R2 ring unmask, and core clock.
+        // Stock `whal_init` (`0x4b1be5cc..0x4b1be88c`, `0x4b1bfc20..0x4b1bfe00`, `0x4b1a2350..0x4b1a23c0`):
+        // priority map, watchdog timers (`+0x0230 = 0x7d00`, NOT `0x01f4`!), 320 MHz prescaler
+        // (`+0x035c = 0x013f`), `+0x0358 bit[0]=1`, `+0x03c0 = 0x61a8`, R2 ring unmask & timers.
         // NEVER write `0x0000_ffff` to `+0x023c` (`SCH_PAUSE_CMD_RING`): bits[15:0] PAUSE rings!
         io.write32(self.reg(Self::RING_PRI_MAP0), 0x1111_1111);
         io.write32(self.reg(Self::RING_PRI_MAP1), 0x1111_1111);
         io.write32(self.reg(Self::RING_WDOG_CFG0), 0x0000_0100);
-        io.write32(self.reg(Self::RING_WDOG_CFG1), 0x0000_01f4);
-        io.write32(self.reg(Self::NAV_CCA_CTRL), 0x0000_0140);
+        io.write32(self.reg(Self::RING_WDOG_CFG1), 0x0000_7d00);
+        io.rmw_keep(self.reg(Self::NAV_CCA_MISC_0358), 0x0000_0100, 0x0000_0001);
+        io.write32(self.reg(Self::NAV_CCA_CTRL), 0x0000_013f);
+        io.write32(self.reg(Self::SCHED_TIMER_LIMIT_03C0), 0x0000_61a8);
+        io.write32(self.reg(Self::R2_SCHED_CTRL_2508), 0x0000_0180);
         io.write32(self.reg(Self::R2_RING_UNMASK0), 0x0000_fffe);
         io.write32(self.reg(Self::R2_RING_UNMASK1), 0x0000_fffe);
+        io.write32(self.reg(Self::R2_SCHED_TIMER_25B8), 0x000e_0fa0);
+        io.write32(self.reg(Self::R2_DEBUG_MUX_4020), 0x0000_0100);
         io.write32(self.reg(Self::R2_CMD_MISC_4194), 0xd035_007e);
         io.rmw_keep(self.reg(Self::R2_CMD_MISC_412C), 0x0000_ffff, 1u32 << 31);
 
@@ -2040,10 +2073,12 @@ impl HwschController {
             r += 1;
         }
 
-        // Stock `whal_reset` (`0x4b1c0160..0x4b1c0394`) HWSCH R2 fetch/arb enables:
+        // Stock `whal_reset` (`0x4b1c014c..0x4b1c0394`) HWSCH R2 fetch/arb enables:
+        // Exact stock `+0x2c4ec = 0x0001_0000` and `+0x2c4f4 = 0x0002_0000` (`0x4b1c01b0`/`c8`)!
         io.write32(self.reg(Self::R2_CMD_RING_CLEAR_24E8), 0);
-        io.write32(self.reg(Self::R2_CMD_RING_CLEAR_24EC), 0);
+        io.write32(self.reg(Self::R2_CMD_RING_CLEAR_24EC), 0x0001_0000);
         io.write32(self.reg(Self::R2_CMD_RING_CLEAR_24F0), 0);
+        io.write32(self.reg(Self::R2_CMD_RING_FLUSH0), 0x0002_0000);
         io.rmw_keep(self.reg(Self::R2_SCHED_CTRL_2550), 0xc000_03fe, 1u32 << 0);
         io.write32(self.reg(Self::R2_RING_ARB_CFG_251C), 0x0000_00c1);
         io.rmw_keep(self.reg(Self::R2_SCHED_ENABLE_257C), 0x0000_000e, 1u32 << 0);
@@ -2053,7 +2088,7 @@ impl HwschController {
             1u32 << 2,
         );
         io.rmw_keep(self.reg(Self::R2_SCHED_CTRL_25D0), 0x0efc_ffff, 1u32 << 17);
-        // Stock `0x4b199aa0` / `0x4b1c01d0`: clear hold mask `+0x0158[15:0] = 0` & commit `+0x026c = 0xf`.
+        // Stock `0x4b199aa0` / `0x4b1c01d0`: clear hold mask `+0x0158[15:0] = 0` & W1C `+0x026c = 0xf`.
         io.rmw_keep(self.reg(Self::RING_HOLD_MASK_0158), 0xffff_0000, 0);
         io.write32(self.reg(Self::RING_HOLD_COMMIT_026C), 0x0000_000f);
 
@@ -2061,6 +2096,7 @@ impl HwschController {
             self.reg(Self::R2_CMD_RING_GLOBAL_EN),
             Self::CMD_RING_GLOBAL_EN_VAL,
         );
+        io.write32(self.reg(Self::R2_CMD_RING_GLOBAL_EN1), 0x0000_0000);
         io.write32(
             self.reg(Self::R2_RING_ARB_WEIGHT0),
             Self::ARB_WEIGHT_DEFAULT,
@@ -2077,14 +2113,14 @@ impl HwschController {
         }
 
         // Enable selected FES rings:
-        // - `HWSCH+0x0138[15:0]` is active-HIGH (`1 = ENABLE`, `0x4b1a7e90..0x4b1a7ea8`).
+        // - `HWSCH+0x0138[26:16]` carries stock `0x06d2_0000` (`0x4b1be6d0..0x4b1be74c`);
+        //   `bits[15:0]` is active-HIGH (`1 = ENABLE`, `0x4b1a7e90..0x4b1a7ea8`).
         // - `HWSCH+0x0264[31:16]` is INVERTED active-LOW (`0 = ENABLE`, `1 = PAUSE/DISABLE`,
         //   verified `0x4b199a14..0x4b199a34`), `bits[15:13]` MUST be `0` (clear pause request,
         //   `0x4b1bfe50..0x4b1bfe6c`), and `bits[12:0]` include `0x0603` (`0x4b1be270..0x4b1be2b4`).
-        io.rmw_keep(
+        io.write32(
             self.reg(Self::RING_ENABLE_MASK0),
-            !0x0000_ffff,
-            u32::from(ring_enable_mask),
+            0x06d2_0000u32 | u32::from(ring_enable_mask),
         );
         let cur_lo = (io.read32(self.reg(Self::SCHED_CMD_RING_EN)) & 0x0000_1fff)
             | Self::SCHED_CMD_RING_EN_LO_DEFAULT;
@@ -2093,8 +2129,9 @@ impl HwschController {
         // Stock `0x4b199a38..0x4b199a50` + `0x4b35f8cc`: clear `R2_SCHED_RING_STATUS` bit[0].
         io.rmw_keep(self.reg(Self::R2_SCHED_RING_STATUS), 0x0000_007e, 0);
 
-        // Master scheduler enable (`HWSCH+0x0108` bit 0).
-        io.rmw_keep(self.reg(Self::SCHED_ENABLE), 0xffff_fffe, 0x0000_0001);
+        // Master scheduler enable (`HWSCH+0x0108`, `0x4b1be750..0x4b1be7d4`):
+        // stock sets `bits[18:16] = 0x7`, `bits[15:1] = 0x0c80`, and `bit[0] = 1` (`0x0007_0c81`).
+        io.write32(self.reg(Self::SCHED_ENABLE), 0x0007_0c81);
 
         // Unpause all 16 CMD rings via exact stock `whal_hwsch_resume` (`0x4b1a6a38..0x4b1a6ac8`).
         let _ = self.resume_all_rings(io, Self::DEFAULT_RESUME_POLLS);
@@ -2130,11 +2167,14 @@ impl HwschController {
             polls += 1;
         }
 
-        // Stock `0x4b19993c`: W1C clear any residual paused/error ring bits in `+0x0234`.
+        // Stock `0x4b19993c` & `0x4b1bdf40`: W1C clear residual paused ring bits (`+0x0234`)
+        // and stale HWSCH IRQ/WDOG status (`+0x0274`, `+0x026c`).
         let paused = io.read32(self.reg(Self::RING_PAUSED_STATUS)) & 0x0000_ffff;
         if paused != 0 {
             io.write32(self.reg(Self::RING_PAUSED_STATUS), paused);
         }
+        io.write32(self.reg(Self::RING_IRQ_CLR), 0xffff_ffff);
+        io.write32(self.reg(Self::RING_HOLD_COMMIT_026C), 0x0000_000f);
         io.barrier();
         ack
     }
@@ -4122,8 +4162,10 @@ impl TxPcuController {
             Self::AMPI_SLOT_SIFS_2G
         };
 
-        // 1. Stock `whal_init` (`0x4b1be890..0x4b1be938`, `0x4b1bfc0c..18`) `PDG` (`WMAC + 0x00000`)
-        //    TX enable, timing/power tables (`+0x44`, `+0x70`, `+0x80..+0xb8`), limits, and R1 WDOG.
+        // 1. Stock `whal_init` (`0x4b1bde8c`, `0x4b1be890..0x4b1be938`, `0x4b1bfc0c..18`) `PDG`
+        //    (`WMAC + 0x00000`) W1C clear, TX enable, timing/power tables (`+0x44`, `+0x70`,
+        //    `+0x80..+0xb8`), limits, and R1 WDOG.
+        io.write32(wmac_base + 0x00008, 0xffff_ffff);
         io.write32(wmac_base + 0x00048, 0x0000_0001);
         io.rmw_keep(wmac_base + 0x00044, 0x0200_ff00, 0x009f_000a);
         io.rmw_keep(wmac_base + 0x00070, !0x0000_01ff, 0x0000_00ca);
@@ -4140,24 +4182,35 @@ impl TxPcuController {
         io.rmw_keep(wmac_base + 0x00010, !0x0000_e000, 0x0000_6000);
         io.rmw_keep(wmac_base + 0x0101c, 0xffff_0000, 0x0000_6d60);
 
-        // 2. Stock `whal_init` (`0x4b1bdf38`, `0x4b1bfb18..0x4b1bfcd0`) `TXDMA` (`WMAC + 0x03000`),
-        //    `TXOLE` (`+0x1e014` WDOG = `0x5dc0`, NOT `3`!), and `CRYPTO` (`+0x27014/+0x2801c/80`).
+        // 2. Stock `whal_init` (`0x4b1bdef0..0x4b1be030`, `0x4b1bfb18..0x4b1bfd14`) `TXDMA`
+        //    (`WMAC + 0x03000`, WDOG `+0x03050 = 0x7d00`), `TXOLE` (`+0x1e004/+0x1e014 = 0x5dc0`),
+        //    `TXOLE_PARSER` (`+0x21094 bit[8] = 1`), `CRYPTO` (`+0x27014/18`, `+0x2801c/80`),
+        //    and `MAC_MXI_REG` (`+0x30000/+0x30050/+0x3005c = 0xffff_1818`).
         io.write32(wmac_base + 0x03054, 0xffff_ffff);
         io.write32(wmac_base + 0x03004, 0x0000_0340);
         io.write32(wmac_base + 0x04024, 0x0000_0340);
         io.write32(wmac_base + 0x03008, 0x0000_0050);
         io.rmw_keep(wmac_base + 0x0300c, 0xffff_0000, 0x0000_6590);
-        io.write32(wmac_base + 0x03050, 0x0000_01f4);
+        io.write32(wmac_base + 0x03050, 0x0000_7d00);
         io.write32(wmac_base + 0x03088, 0x0000_7fff);
+        io.write32(wmac_base + 0x1e004, 0xffff_ffff);
         io.rmw_keep(wmac_base + 0x1e014, 0xffff_0000, 0x0000_5dc0);
+        io.rmw_keep(wmac_base + 0x21094, 0x7fff_feff, 1u32 << 8);
+        io.write32(wmac_base + 0x27018, 0xffff_ffff);
         io.rmw_keep(wmac_base + 0x27014, 0x1eff_00ff, 1u32 << 24);
         io.write32(wmac_base + 0x2801c, 0x0000_7fff);
         io.write32(wmac_base + 0x28080, 0x0000_7d00);
+        io.write32(wmac_base + 0x30000, 0xffff_ffff);
+        io.write32(wmac_base + 0x30050, 0xffff_ffff);
+        io.write32(wmac_base + 0x3005c, 0xffff_1818);
 
-        // 3. Stock `TXPCU` (`WMAC + 0x0f000`) SIFS/delimiter/WDOG/TX enable & `AMPI` (`+0x12000`).
+        // 3. Stock `TXPCU` (`WMAC + 0x0f000`) SIFS/delimiter/WDOG (`+0x0010 = 0x4e20`),
+        //    `+0x0034 bit[5] = 1`, `+0x004c &= 0x01ff_ffff`, TX enable & `AMPI` (`+0x12000`).
         io.write32(self.reg(Self::GLOBAL_CTRL), sifs_timing);
         io.write32(self.reg(Self::DELIM_CFG), Self::DELIM_CFG_DEFAULT);
-        io.rmw_keep(self.reg(0x0010), 0xffff_0000, 0x0000_5dc0);
+        io.rmw_keep(self.reg(0x0010), 0xffff_0000, 0x0000_4e20);
+        io.rmw_keep(self.reg(0x0034), 0x0000_7fdf, 1u32 << 5);
+        io.rmw_keep(self.reg(0x004c), 0x01ff_ffff, 0);
         io.rmw_keep(
             self.reg(Self::TX_ENABLE_CTRL),
             !Self::TX_ENABLE_BIT,

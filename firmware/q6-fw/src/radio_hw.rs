@@ -2093,7 +2093,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx9 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx10 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
@@ -3997,11 +3997,15 @@ mod ipq8074_impl {
             let sch_fsm_xray = hwsch.read_sch_fsm_xray(&io);
             // Zero-blind-spot Stage C TX pipeline X-rays:
             // `+0x50`: `(R0_SCH_ERR_STATUS[15:0] << 16) | R2_RING8_FSM_STATUS[15:0]` (`+0x2a26c` | `+0x2e098`)
-            // `+0x54`: `(TXPCU_TX_ENABLE[31:16] << 16) | PDG_CTRL[15:0]` (`+0x0f01c` | `+0x00010`)
+            // `+0x54`: Live `HWSCH_R2_ACTIVE_STATUS` (`WMAC + 0x2e030`: `bits[12:9]` active ring, `bits[4:0]` FSM)
             let txdma_sch_xray = ((io.read32(wmac.phys_base() + 0x2a26c) & 0xffff) << 16)
                 | (io.read32(wmac.phys_base() + 0x2e098) & 0xffff);
-            let txpcu_pdg_xray = (io.read32(wmac.phys_base() + 0x0f01c) & 0xffff_0000)
-                | (io.read32(wmac.phys_base() + 0x00010) & 0xffff);
+            let hwsch_active_xray = io.read32(wmac.phys_base() + 0x2e030);
+            // Read first DDR dword of `HWSCH_STATUS_RING` as fallback diagnostic when SW has not
+            // yet observed a status TLV so any DMA write without HP bump is immediately visible.
+            // SAFETY: `status_ring_paddr(mac_idx)` is 4-byte aligned in uncached DDR `0x4b95_e000..=0x4b95_ffff`.
+            let status_ring_w0 =
+                unsafe { ptr::read_volatile(status_ring_paddr(mac_idx) as usize as *const u32) };
 
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             let (
@@ -4054,15 +4058,16 @@ mod ipq8074_impl {
                     | (u32::from(status_hw_hp) & 0xffff),
             );
             write_u32_le_slice(pdev_stats_buf, 0x50, txdma_sch_xray);
-            write_u32_le_slice(pdev_stats_buf, 0x54, txpcu_pdg_xray);
+            write_u32_le_slice(pdev_stats_buf, 0x54, hwsch_active_xray);
             write_u32_le_slice(pdev_stats_buf, 0x58, sch_fsm_xray);
-            write_u32_le_slice(
-                pdev_stats_buf,
-                0x5c,
+            let slot_5c = if last_cmd_status != 0 || fes_end != 0 || last_sched_id != 0 {
                 ((u32::from(last_cmd_status) & 0x0f) << 28)
                     | ((fes_end & 0x0fff) << 16)
-                    | (last_sched_id & 0xffff),
-            );
+                    | (last_sched_id & 0xffff)
+            } else {
+                status_ring_w0
+            };
+            write_u32_le_slice(pdev_stats_buf, 0x5c, slot_5c);
             write_u32_le_slice(
                 pdev_stats_buf,
                 0x60,

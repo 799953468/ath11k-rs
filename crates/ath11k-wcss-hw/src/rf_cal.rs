@@ -5121,21 +5121,27 @@ pub fn enable_single_chain_calibrated_tx_with_params<B: RfMmio>(
     bus.write32(phy.reg(0x1e209c), 0x0000_1010);
     bus.write32(phy.reg(phy_regs::IRON2G_CH_BROADCAST_MASK), 0x0000_0000);
 
-    // Run bounded single-chain HW cal (`2 ms` cap). On live QCN5024/QCN5054 silicon where RXDCO
-    // LUTs are already pre-seeded at mid-scale, `DO_CALIBRATE` may time out (and is cleanly
-    // cleared by `trigger_and_poll`); treat `CalTimeout` as `cal_polls = 0` rather than aborting
-    // calibrated 1-chain TX bring-up.
-    let cal_polls = match CalHwTrigger::trigger_and_poll(
-        bus,
-        phy,
-        SINGLE_CHAIN_0_MASK,
-        10,
-        CalHwTrigger::DEFAULT_COMBCAL_POLLS,
-    ) {
-        Ok(polls) => polls,
-        Err(RfCalError::CalTimeout { .. }) => 0,
-        Err(e) => {
-            return Err(e);
+    // On HK09 coupled 5 GHz slave `PHYA1` (`0x0c60_0000`), all 1024 RXDCO LUT entries are
+    // already pre-seeded to offset-binary mid-scale (`0x0002_0100`) during
+    // `bring_up_hk09_5g_phya1_rx_only_with_params`; asserting raw `PHYA1 + 0x1a1940 bit[6]`
+    // (`DO_CALIBRATE`) without coupled `PHYA0` cal sync/restore disrupts `PHYA1` RFA/RXDCO and
+    // freezes `PHYA0` CCA (`RX_CLEAR = 0%`). Skip `DO_CALIBRATE` on `PHYA1` while keeping
+    // bounded 1-chain cal on standalone `PHYB` / `PHYA0`.
+    let cal_polls = if phy == PhyId::PhyA1_5gLo {
+        0
+    } else {
+        match CalHwTrigger::trigger_and_poll(
+            bus,
+            phy,
+            SINGLE_CHAIN_0_MASK,
+            10,
+            CalHwTrigger::DEFAULT_COMBCAL_POLLS,
+        ) {
+            Ok(polls) => polls,
+            Err(RfCalError::CalTimeout { .. }) => 0,
+            Err(e) => {
+                return Err(e);
+            }
         }
     };
     enable_txtd_and_phyrf_tx(bus, phy, SINGLE_CHAIN_0_MASK);

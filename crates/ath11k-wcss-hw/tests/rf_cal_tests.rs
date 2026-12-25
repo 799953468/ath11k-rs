@@ -804,4 +804,30 @@ fn dbs_safe_wake_rx_only_and_1chain_tx_sequences() {
         bus.get(PhyId::PhyA0_5gHi.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
         0
     );
+
+    // 4. HK09 coupled 5 GHz (`PHYA0` master + `PHYA1` slave) 1-chain TX arm skips raw
+    //    `DO_CALIBRATE` on `PHYA1` (protecting 5 GHz CCA / `RX_CLEAR`), keeps `PHYA0` PA muted,
+    //    clamps power <= 10 dBm, and unmutes only `PHYA1` PA!
+    let mut hk09_bus = MockRfMmio::new();
+    let hk09_rep =
+        ath11k_wcss_hw::rf_cal::enable_hk09_5g_1chain_calibrated_tx(&mut hk09_bus, None, 80)
+            .expect("HK09 coupled 5 GHz 1-chain TX arm");
+    assert_eq!(hk09_rep.tx_chain_mask, SINGLE_CHAIN_0_MASK);
+    assert_eq!(hk09_rep.target_power_qdbm, MAX_SAFE_1CHAIN_TX_POWER_QDBM);
+    assert_eq!(hk09_rep.cal_polls, 0);
+    assert_eq!(
+        hk09_bus.get(PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_CAL_CTRL)),
+        0,
+        "PHYA1 must NOT assert raw DO_CALIBRATE during Stage C TX arm (protects 5G RX_CLEAR)"
+    );
+    assert_eq!(
+        hk09_bus.get(PhyId::PhyA0_5gHi.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        phy_regs::PHYRF_PA_MUTE_BIT,
+        "Master PHYA0 must keep PA mute bit asserted"
+    );
+    assert_eq!(
+        hk09_bus.get(PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        0,
+        "Slave PHYA1 must unmute PA after table setup"
+    );
 }

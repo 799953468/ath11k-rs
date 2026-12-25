@@ -504,14 +504,14 @@ fn hwsch_fes_tsf_tbtt_edca_and_crypto_flush() {
     hwsch.init_fes_scheduler(&mut io, 0x000f);
     assert_eq!(io.last_write(0x0caa_c5e4), Some(0x0100_0001));
     assert_eq!(io.last_write(0x0caa_c510), Some(0xf0f0_aaaa));
-    // Active-HIGH `+0x0138` = `0x000f`; active-LOW `+0x0264[31:16]` = `!0x000f` (`0xfff0`),
-    // `[15:13] = 0` (stale pause bit[13] cleared!), `[12:0] = 0x0603`.
-    assert_eq!(io.last_write(0x0caa_a138), Some(0x0000_000f));
+    // Active-HIGH `+0x0138` = `0x06d2_0000 | 0x000f`; active-LOW `+0x0264[31:16]` = `!0x000f`
+    // (`0xfff0`), `[15:13] = 0` (stale pause bit[13] cleared!), `[12:0] = 0x0603`.
+    assert_eq!(io.last_write(0x0caa_a138), Some(0x06d2_000f));
     assert_eq!(io.last_write(0x0caa_a264), Some(0xfff0_0603));
     assert_eq!(io.last_write(0x0caa_a11c), Some((1u32 << 9) | 0x000d));
     assert_eq!(io.last_write(0x0caa_a118), Some(1u32 << 21));
     assert_eq!(io.last_write(0x0caa_b220), Some(1u32 << 3));
-    assert_eq!(io.last_write(0x0caa_a130), Some(0x0894_4000));
+    assert_eq!(io.last_write(0x0caa_a130), Some(0x0894_5032));
     assert_eq!(io.last_write(0x0caa_a134), Some(0x1144_0109));
     assert_eq!(io.last_write(0x0caa_c590), Some(0x0808_0809));
     assert_eq!(io.last_write(0x0caa_a158), Some(0x0000_0000));
@@ -536,7 +536,7 @@ fn hwsch_fes_tsf_tbtt_edca_and_crypto_flush() {
     assert_eq!(io.last_write(0x0caa_c5a0), Some(0x0000_fffe));
     assert_eq!(io.last_write(0x0caa_e194), Some(0xd035_007e));
     assert_eq!(io.last_write(0x0caa_e12c), Some(0x8000_0000));
-    assert_eq!(io.last_write(0x0caa_a108), Some(1));
+    assert_eq!(io.last_write(0x0caa_a108), Some(0x0007_0c81));
 
     // Verify bounded polling `resume_all_rings` acks when `+0x0240 bit[0]` rises, and times out safely otherwise.
     let mut resume_poll = SetBitPollingMockIo::new(hwsch.reg(HwschController::SCH_PAUSE_DONE), 3);
@@ -697,7 +697,21 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(io.last_write(0x0caa_a25c), Some(0x0000_000c));
     assert_eq!(io.last_write(0x0caa_c5ac), Some(0x0000_0000));
     assert_eq!(io.last_write(0x0caa_a12c), Some(0x0000_0004));
-    assert_eq!(io.last_write(0x0caa_a138), Some(0x0000_030f));
+    assert_eq!(io.last_write(0x0caa_a0f8), Some(0x0303_0300));
+    assert_eq!(io.last_write(0x0caa_a108), Some(0x0007_0c81));
+    assert_eq!(io.last_write(0x0caa_a130), Some(0x0894_5032));
+    assert_eq!(io.last_write(0x0caa_a138), Some(0x06d2_030f));
+    assert_eq!(io.last_write(0x0caa_a13c), Some(0xaaaa_aaaa));
+    assert_eq!(io.last_write(0x0caa_a14c), Some(0x0000_1400));
+    assert_eq!(io.last_write(0x0caa_a230), Some(0x0000_7d00));
+    assert_eq!(io.last_write(0x0caa_a358), Some(0x0000_0001));
+    assert_eq!(io.last_write(0x0caa_a35c), Some(0x0000_013f));
+    assert_eq!(io.last_write(0x0caa_a3c0), Some(0x0000_61a8));
+    assert_eq!(io.last_write(0x0caa_c4ec), Some(0x0001_0000));
+    assert_eq!(io.last_write(0x0caa_c4f4), Some(0x0002_0000));
+    assert_eq!(io.last_write(0x0caa_c508), Some(0x0000_0180));
+    assert_eq!(io.last_write(0x0caa_c5b8), Some(0x000e_0fa0));
+    assert_eq!(io.last_write(0x0caa_e020), Some(0x0000_0100));
     assert_eq!(io.last_write(0x0caa_a264), Some(0xfcf0_0603));
     assert_eq!(io.last_write(0x0caa_f000 + 8 * 4), Some(0));
     assert!(hwsch.write_cmd_ring_hp(&mut io, 8, 1).is_ok());
