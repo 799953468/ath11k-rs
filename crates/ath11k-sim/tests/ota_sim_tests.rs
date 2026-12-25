@@ -135,7 +135,7 @@ fn full_end_to_end_ipq8074_ota_simulation_passes_with_zero_safety_violations() {
     assert_eq!(gcmp_ddr[64], 1); // TX PN starts at 1
 
     // Final safety guarantee: zero violations!
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]
@@ -480,7 +480,7 @@ fn safe_passive_rx_pipeline_passes_with_zero_pa_and_zero_safety_violations() {
 
     assert_eq!(rx_5g.chip_id.raw, DEFAULT_PHYA0_CHIP_ID);
     assert_eq!(rx_2g.chip_id.raw, DEFAULT_PHYB_CHIP_ID);
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
     assert!(sim
         .bus
         .verify_zero_pa_tx_muted(PhyId::PhyA0_5gHi, WmacId::Wmac0)
@@ -667,7 +667,7 @@ fn safe_passive_rx_pipeline_passes_with_zero_pa_and_zero_safety_violations() {
         .bus
         .verify_zero_pa_tx_muted(PhyId::PhyA0_5gHi, WmacId::Wmac0)
         .is_ok());
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]
@@ -729,7 +729,7 @@ fn single_chain_bdf_calibrated_low_power_tx_passes_while_uncalibrated_4chain_fai
     assert_eq!(st.cmd_err_count, 0);
     assert!(decoded.fcs_valid);
     assert_eq!(decoded.ssid, "ATH11K-1CHAIN-10DBM");
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 
     // 2. Negative path: uncalibrated 4-chain (`0x0f`) TX PA release MUST still fail safety gates!
     let mut bad_bus = WcssSimBus::new();
@@ -949,7 +949,7 @@ fn smoking_gun2_sfm_init_required_before_rxpcu_accepts_mpdus() {
         .expect("OTA RX must succeed after real SfmController::init_sfm");
     assert_eq!(parsed.frame_len_no_fcs, probe_req.len() - 4);
     assert_eq!(wmi.event_id, WMI_MGMT_RX_EVENTID);
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]
@@ -1107,7 +1107,7 @@ fn smoking_gun4_wmi_phy_mode_bw_decoding_rxdma_dst_hp_addr_and_local_pkt_consump
         "LOCAL_PKT TP must advance by 2 dwords per consumed MPDU"
     );
     assert_ne!(hp_before, tp_after);
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]
@@ -1354,7 +1354,7 @@ fn phyb_2g_zero_pa_rx_bringup_locks_pll_measures_nf_and_fixes_mib_offsets() {
         .bus
         .verify_zero_pa_tx_muted(PhyId::PhyB_2g, WmacId::Wmac2)
         .is_ok());
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]
@@ -1527,7 +1527,7 @@ fn hk09_5g_phya1_wake_and_160mhz_zero_pa_rx_bringup_with_strict_clock_gate() {
         .bus
         .verify_zero_pa_tx_muted(PhyId::PhyA1_5gLo, WmacId::Wmac0)
         .is_ok());
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]
@@ -1707,7 +1707,7 @@ fn htt_sring_setup_rx_ring_selection_cfg_wmi_mgmt_tx_rx_and_reorder_queue_integr
     assert_eq!(verify_staged[200], 0xa5);
     assert_eq!(verify_staged[255], 0x5a);
 
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]
@@ -2284,7 +2284,7 @@ fn hk09_0_4rx6_rxpcu_rff_rx_filter_phy_err_cnt_and_m3_irq_xray() {
         .bus
         .verify_zero_pa_tx_muted(PhyId::PhyB_2g, wmac2)
         .is_ok());
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]
@@ -2418,7 +2418,7 @@ fn hk09_0_4rx7_coupled_160m_sec80_demf_enable_and_irq24_xray() {
         .bus
         .verify_zero_pa_tx_muted(phya1, WmacId::Wmac0)
         .is_ok());
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]
@@ -2630,7 +2630,7 @@ fn hk09_0_4rx9_cck_irq32_dmac1_robe_tlv_to_wmac2_rxpcu_and_wmi_mgmt_rx() {
     );
 
     assert!(sim.bus.verify_zero_pa_tx_muted(phyb, wmac2).is_ok());
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]
@@ -2739,7 +2739,7 @@ fn stage_c_default_v02_and_safe_passive_rx_remain_100_percent_zero_pa() {
         .bus
         .verify_zero_pa_tx_muted(PhyId::PhyB_2g, WmacId::Wmac2)
         .is_ok());
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]
@@ -2946,7 +2946,7 @@ fn stage_c_dual_band_1chain_tx_enforces_10dbm_cap_dpd_bypass_txfd_ini_and_pa_rem
         .bus
         .verify_zero_pa_tx_muted(PhyId::PhyB_2g, WmacId::Wmac2)
         .is_ok());
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]
@@ -3104,7 +3104,7 @@ fn stage_c_hwsch_ring8_beacon_and_ring9_mgmt_tx_completion_emits_wmi_event() {
         0x2a
     );
 
-    assert!(sim.bus.verify_steady_state_safety().is_ok());
+    assert_eq!(sim.bus.verify_steady_state_safety(), Ok(()));
 }
 
 #[test]

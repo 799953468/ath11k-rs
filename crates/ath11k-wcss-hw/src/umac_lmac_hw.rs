@@ -2014,6 +2014,7 @@ impl HwschController {
         // - `IFS_SLOT_CFG0 (+0x0134)`: exact stock `0x1144_0109` (`0x4b1be3c4..0x4b1be41c`).
         // - `RING_PRIO_WEIGHT_013C..+0x0148`: exact stock `0xaaaa_aaaa` (`0x4b1be020`, `0x4b1be254..6c`).
         // - `IFS_SLOT_CFG1 (+0x014c)`: `clock_mhz * sifs_us` (`320 * 16 = 0x1400` 5G / `320 * 10 = 0x0c80` 2.4G).
+        io.rmw_keep(self.reg(0x0028), 0x0000_0f78, 1u32 << 7);
         io.rmw_keep(self.reg(Self::FES_CTRL), 0x2fff_fc00, (1u32 << 9) | 0x000d);
         io.rmw_keep(self.reg(Self::TSF_AND_RING_CTRL), 0x03c7_ffff, 1u32 << 21);
         io.rmw_keep(self.reg(Self::R1_SCHED_ENABLE_MISC), 0x0000_0017, 1u32 << 3);
@@ -2610,8 +2611,13 @@ pub fn build_hwsch_cmd_type2_tx(
     } else {
         0x20u32
     };
-    // word0 (`+0x17c`): `num_users (1) << 25 | bit[10] | response_type (bits[7:3])`
-    write_u32_le_buf(out, 0x17c, (1u32 << 25) | (1u32 << 10) | pdg_response_bits);
+    // word0 (`+0x17c`): `num_users (1) << 25 | bit[10] | bit[8] | response_type (bits[7:3])`
+    // (stock `0x4b1adcd8` sets `bit[8]` alongside `bit[10]`).
+    write_u32_le_buf(
+        out,
+        0x17c,
+        (1u32 << 25) | (1u32 << 10) | (1u32 << 8) | pdg_response_bits,
+    );
     // word1 (`+0x180`): `bw20_en = bit[1]` (`0x0000_0002`, stock `0x4b1af3d8`)
     write_u32_le_buf(out, 0x180, 1u32 << 1);
     // BW20 24-byte `pdg_fes_setup` rate/power entry (`+0x18c..+0x1a3`, stock `0x4b1af8d0..0x4b1af970`)
@@ -2645,8 +2651,9 @@ pub fn build_hwsch_cmd_type2_tx(
     write_u32_le_buf(out, 0x208 + 0x0c, ta_hi);
     write_u32_le_buf(out, 0x208 + 0x10, 0); // key_type = 0 (Open)
 
-    // +0x23c: WIFIPCU_PPDU_SETUP_START_E (tag=0x097, len=44)
+    // +0x23c: WIFIPCU_PPDU_SETUP_START_E (tag=0x097, len=44, verified stock `0x4b1b0c40..0x4b1b0c84`)
     write_u32_le_buf(out, 0x23c, hw_tlv_header(0x097, 44, 0));
+    write_u32_le_buf(out, 0x240 + 0x1c, 0x0640_0001);
 
     // +0x26c: WIFITX_RAW_OR_NATIVE_FRAME_SETUP_E (tag=0x09b, len=8, word0 = 0x0020_a4c7)
     write_u32_le_buf(out, 0x26c, hw_tlv_header(0x09b, 8, 0));
@@ -2656,15 +2663,17 @@ pub fn build_hwsch_cmd_type2_tx(
     write_u32_le_buf(out, 0x278, hw_tlv_header(0x119, 40, 0));
     write_u32_le_buf(out, 0x27c, u32::from(params.frame_ctl));
 
-    // +0x2a4: WIFIPCU_PPDU_SETUP_END_E (tag=0x0e7, len=8)
+    // +0x2a4: WIFIPCU_PPDU_SETUP_END_E (tag=0x0e7, len=8, verified `0x4b1ab284..9c`, `0x4b1ac034`)
+    // word0 (`+0x2a8`): `bits[5:0] = num_users (1)` | `bit[6] = 1` (`0x0000_0041`).
     write_u32_le_buf(out, 0x2a4, hw_tlv_header(0x0e7, 8, 0));
-    write_u32_le_buf(out, 0x2a8, 1u32 << 6);
+    write_u32_le_buf(out, 0x2a8, (1u32 << 6) | 1u32);
     write_u32_le_buf(out, 0x2ac, 0x0000_000c);
 
-    // +0x2b0: WIFITX_MPDU_QUEUE_HEAD_E (tag=0x0e8, len=32)
+    // +0x2b0: WIFITX_MPDU_QUEUE_HEAD_E (tag=0x0e8, len=32, verified `0x4b1ae040`)
+    // word1 (`+0x2b8`): `ra_hi | (1 << 19)` when no ext-link pointer is chained.
     write_u32_le_buf(out, 0x2b0, hw_tlv_header(0x0e8, 32, 0));
     write_u32_le_buf(out, 0x2b4, ra_lo);
-    write_u32_le_buf(out, 0x2b8, ra_hi);
+    write_u32_le_buf(out, 0x2b8, ra_hi | (1u32 << 19));
 
     // +0x2d4: WIFIDUMMY_E (len=60)
     write_u32_le_buf(out, 0x2d4, hw_tlv_header(0x06d, 60, 0));
@@ -2675,31 +2684,40 @@ pub fn build_hwsch_cmd_type2_tx(
     // +0x3b8: WIFITX_FLUSH_E / barrier marker (tag=0x12c, len=0)
     write_u32_le_buf(out, 0x3b8, hw_tlv_header(0x12c, 0, 0));
 
-    // +0x3bc: WIFITX_MPDU_START_E slot 0 (tag=0x096, len=20)
+    // +0x3bc: WIFITX_MPDU_START_E slot 0 (tag=0x096, len=20, verified `0x4b1a8ec0..0x4b1a8f8c`,
+    // `0x4b1a914c..0x4b1a9154`, `0x4b2383e4..0x4b238440`):
+    // - word0 (`+0x3c0`): `msdu_link_paddr_lo`
+    // - word1 (`+0x3c4`): `msdu_link_paddr_hi` (`bits[7:0]` ONLY)
+    // - word2 (`+0x3c8`): `num_msdus (1)` (`[2:0]`) | `(mpdu_len_with_fcs << 4)` (`[17:4]`)
+    //                     | `(seq_num << 18)` (`[29:18]`) | `bit[30]`
+    // - word3 (`+0x3cc`): `0`
+    // - word4 (`+0x3d0`): `1 << 16` (`byte +0x12 = 1` raw/native MPDU flag)
     let msdu_link_paddr = params.tlv_base_paddr + (HWSCH_CMD_TYPE2_MSDU_LINK_OFF as u64);
     let mpdu_len_with_fcs = u32::from(params.frame_len_no_fcs).saturating_add(4);
     write_u32_le_buf(out, 0x3bc, hw_tlv_header(0x096, 20, 0));
     write_u32_le_buf(out, 0x3c0, msdu_link_paddr as u32);
-    write_u32_le_buf(
-        out,
-        0x3c4,
-        (((msdu_link_paddr >> 32) as u32) & 0xff) | ((mpdu_len_with_fcs & 0x3fff) << 8),
-    );
+    write_u32_le_buf(out, 0x3c4, ((msdu_link_paddr >> 32) as u32) & 0xff);
     write_u32_le_buf(
         out,
         0x3c8,
-        1u32 | ((u32::from(params.seq_num) & 0x0fff) << 18),
+        1u32 | ((mpdu_len_with_fcs & 0x3fff) << 4)
+            | ((u32::from(params.seq_num) & 0x0fff) << 18)
+            | (1u32 << 30),
     );
-    write_u32_le_buf(out, 0x3cc, 1u32 << 16); // raw 802.11 MPDU
-    write_u32_le_buf(out, 0x3d0, 0);
+    write_u32_le_buf(out, 0x3cc, 0);
+    write_u32_le_buf(out, 0x3d0, 1u32 << 16);
 
     // +0x3d4..+0x44b: Collapse unused TX_MPDU_START slots 1..5 (120 B = 4 + 116) into WIFIDUMMY_E
     write_u32_le_buf(out, 0x3d4, hw_tlv_header(0x06d, 116, 0));
 
     // +0x44c: WIFITX_MPDU_END_E (tag=0x117, len=0)
     write_u32_le_buf(out, 0x44c, hw_tlv_header(0x117, 0, 0));
-    // +0x450: WIFITX_MPDU_QUEUE_EXT_E (tag=0x118, len=36)
+    // +0x450: WIFITX_MPDU_QUEUE_EXT_E (tag=0x118, len=36, verified `0x4b1a9054..9c`, `0x4b23868c..a4`)
+    // - word0 (`+0x454`): `starting_seq_num` (`bits[11:0]`)
+    // - word1 (`+0x458`): `mpdu_bitmap_lo = 1 << 0` (1 MPDU queued in slot 0!)
     write_u32_le_buf(out, 0x450, hw_tlv_header(0x118, 36, 0));
+    write_u32_le_buf(out, 0x454, u32::from(params.seq_num) & 0x0fff);
+    write_u32_le_buf(out, 0x458, 0x0000_0001);
     // +0x478: WIFITX_FES_SETUP_COMPLETE_E (tag=0x12b, len=0)
     write_u32_le_buf(out, 0x478, hw_tlv_header(0x12b, 0, 0));
     // +0x47c: WIFISCH_CMD_END_E (tag=0x183, len=0)
@@ -4195,22 +4213,32 @@ impl TxPcuController {
         io.write32(wmac_base + 0x03088, 0x0000_7fff);
         io.write32(wmac_base + 0x1e004, 0xffff_ffff);
         io.rmw_keep(wmac_base + 0x1e014, 0xffff_0000, 0x0000_5dc0);
+        io.write32(wmac_base + 0x21054, 0xffff_ffff);
         io.rmw_keep(wmac_base + 0x21094, 0x7fff_feff, 1u32 << 8);
+        io.write32(wmac_base + 0x18054, 0xffff_ffff);
+        io.rmw_keep(wmac_base + 0x18094, !(1u32 << 8), 1u32 << 8);
         io.write32(wmac_base + 0x27018, 0xffff_ffff);
         io.rmw_keep(wmac_base + 0x27014, 0x1eff_00ff, 1u32 << 24);
+        io.write32(wmac_base + 0x27084, 0x0000_ff07);
+        io.write32(wmac_base + 0x28018, 0x0000_55f0);
         io.write32(wmac_base + 0x2801c, 0x0000_7fff);
+        io.write32(wmac_base + 0x28060, 0x0027_1000);
         io.write32(wmac_base + 0x28080, 0x0000_7d00);
         io.write32(wmac_base + 0x30000, 0xffff_ffff);
         io.write32(wmac_base + 0x30050, 0xffff_ffff);
         io.write32(wmac_base + 0x3005c, 0xffff_1818);
+        io.rmw_keep(wmac_base + 0x30068, 0x0000_0001, 0x1adb_0000);
+        io.rmw_keep(wmac_base + 0x34000, 0xffff_0000, 0x0000_7d00);
 
         // 3. Stock `TXPCU` (`WMAC + 0x0f000`) SIFS/delimiter/WDOG (`+0x0010 = 0x4e20`),
-        //    `+0x0034 bit[5] = 1`, `+0x004c &= 0x01ff_ffff`, TX enable & `AMPI` (`+0x12000`).
+        //    `+0x0034 bit[5] = 1`, `+0x004c &= 0x01ff_ffff`, `+0x0050`, `+0x0fd24`, `+0x10db4`,
+        //    `+0x110b4` (`whal_init 0x4b1be9bc..0x4b1bfaf4`), TX enable & `AMPI` (`+0x12000`).
         io.write32(self.reg(Self::GLOBAL_CTRL), sifs_timing);
         io.write32(self.reg(Self::DELIM_CFG), Self::DELIM_CFG_DEFAULT);
         io.rmw_keep(self.reg(0x0010), 0xffff_0000, 0x0000_4e20);
         io.rmw_keep(self.reg(0x0034), 0x0000_7fdf, 1u32 << 5);
         io.rmw_keep(self.reg(0x004c), 0x01ff_ffff, 0);
+        io.rmw_keep(self.reg(0x0050), 0x0000_00ff, 0x0b40_0000);
         io.rmw_keep(
             self.reg(Self::TX_ENABLE_CTRL),
             !Self::TX_ENABLE_BIT,
@@ -4225,12 +4253,38 @@ impl TxPcuController {
         io.write32(self.reg(Self::USER_ENABLE), 0x0000_0001);
         io.write32(self.reg(0x0054), 0x0000_1000);
         io.write32(wmac_base + 0x100d0, 0x0000_000f);
+        io.rmw_keep(wmac_base + 0x0fd24, 0xffff_0000, 0x0000_0fa0);
+        io.rmw_keep(wmac_base + 0x10db4, 0x0001_0000, 0x0000_00ff);
+        io.rmw_keep(
+            wmac_base + 0x110b4,
+            0x03ff_cfff,
+            (1u32 << 13) | (1u32 << 12),
+        );
         // Stock `q6_fw.elf` (`0x4b1aa2a0..0x4b1aa2b0`, `0x4b1bdf18`): `TXPCU + 0x0d18`
         // (`WMAC + 0x0fd18`) is the PHY_ON/OFF event-enable mask (`0x0000_ffff`); clearing
         // bits `[15:1]` would suppress `PHY_ON_ACK` (`bit[3]`) & `PHY_OFF_ACK` (`bit[1]`).
         io.write32(self.reg(Self::MISC_ENABLE), 0x0000_ffff);
         io.write32(self.ampi_reg(Self::AMPI_PHY_IF_ENABLE), ampi_slot_sifs);
         io.write32_barrier(self.ampi_reg(Self::AMPI_LANE_MASK), 0xffff_ffff);
+    }
+
+    /// Read-only 1-shot TX pipeline FSM/status X-ray triple (`whal_dump_mac_regs` `0x4b1d16fc..0x4b1d3428`):
+    /// - `word0`: `((PDG+0x1014 & 0xffff) << 16) | (TXDMA+0x4040 & 0xffff)`
+    /// - `word1`: `((TXPCU+0x11014 & 0xffff) << 16) | (TXOLE+0x1f01c & 0xffff)`
+    /// - `word2`: `((CRYPTO+0x28000 & 0xffff) << 16) | (TXPCU+0x11088 & 0xffff)`
+    pub fn read_tx_pipeline_xray<IO: RegIo>(&self, io: &IO) -> (u32, u32, u32) {
+        let wmac_base = self.mac.phys_base();
+        let pdg_fsm = io.read32(wmac_base + 0x01014) & 0xffff;
+        let txdma_fsm = io.read32(wmac_base + 0x04040) & 0xffff;
+        let txpcu_fsm = io.read32(wmac_base + 0x11014) & 0xffff;
+        let txole_fsm = io.read32(wmac_base + 0x1f01c) & 0xffff;
+        let crypto_stat = io.read32(wmac_base + 0x28000) & 0xffff;
+        let txpcu_stat2 = io.read32(wmac_base + 0x11088) & 0xffff;
+        (
+            (pdg_fsm << 16) | txdma_fsm,
+            (txpcu_fsm << 16) | txole_fsm,
+            (crypto_stat << 16) | txpcu_stat2,
+        )
     }
 
     /// Quiesce `TXPCU` TX path (`TX_ENABLE_BIT = 0`, `USER_ENABLE = 0`) cleanly on `on_vdev_stop`

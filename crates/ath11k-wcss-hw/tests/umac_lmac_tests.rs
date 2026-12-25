@@ -15,7 +15,8 @@ use ath11k_wcss_hw::umac_lmac_hw::{
     HwschTxFrameParams, OleTranslationMode, PdgFesBuilder, PdgFesSetupDesc, PpduBw, PpduPktType,
     RegIo, ReoController, RxFwDestDesc, RxLocalPktSrcDesc, RxOleController, RxPcuController,
     RxdmaController, RxdmaRingConfig, RxdmaRingKind, TclController, TqmController, TsfTimerId,
-    TxOleController, TxPcuController, WbmController, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+    TxOleController, TxPcuController, WbmController, HWSCH_CMD_TYPE2_MSDU_LINK_OFF,
+    HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
 };
 use ath11k_wcss_hw::HwError;
 
@@ -697,6 +698,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(io.last_write(0x0caa_a25c), Some(0x0000_000c));
     assert_eq!(io.last_write(0x0caa_c5ac), Some(0x0000_0000));
     assert_eq!(io.last_write(0x0caa_a12c), Some(0x0000_0004));
+    assert_eq!(io.last_write(0x0caa_a028), Some(0x0000_0080));
     assert_eq!(io.last_write(0x0caa_a0f8), Some(0x0303_0300));
     assert_eq!(io.last_write(0x0caa_a108), Some(0x0007_0c81));
     assert_eq!(io.last_write(0x0caa_a130), Some(0x0894_5032));
@@ -773,11 +775,63 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(read_u32(0x020), 0x0000_4101);
     assert_eq!(read_u32(0x044), 0xffff_ffff);
     assert_eq!(read_u32(0x05c), 0x0641_0001);
-    assert_eq!(read_u32(0x17c), 0x0200_0400); // num_users=1 << 25 | bit[10] | no-ack
+    assert_eq!(read_u32(0x17c), 0x0200_0500); // num_users=1 << 25 | bit[10] | bit[8] | no-ack
     assert_eq!(read_u32(0x180), 0x0000_0002); // bw20_en = bit[1]
     assert_eq!(read_u32(0x19c), 0x0000_1000);
     assert_eq!(read_u32(0x1f0), 0x0000_02c0);
     assert_eq!(read_u32(0x1f8), 0x0000_0001); // user_bitmap_lo = user 0
+                                              // Verify `0.5tx11` stock-aligned TX pipeline TLVs:
+                                              // - `WIFIPCU_PPDU_SETUP_START_E` (`+0x25c = 0x0640_0001`)
+                                              // - `WIFIPCU_PPDU_SETUP_END_E` (`+0x2a8 = (1 << 6) | 1`, `num_users = 1`)
+                                              // - `WIFITX_MPDU_QUEUE_HEAD_E` (`+0x2b8 = ra_hi | (1 << 19)`)
+                                              // - `WIFITX_MPDU_START_E` (`+0x3c4 = paddr_hi`, `+0x3c8` has `mpdu_len<<4` + `seq<<18` + `bit[30]`,
+                                              //   `+0x3cc = 0`, `+0x3d0 = 1 << 16`)
+                                              // - `WIFITX_MPDU_QUEUE_EXT_E` (`+0x454 = seq_num`, `+0x458 = 1` mpdu_bitmap_lo)
+    assert_eq!(read_u32(0x25c), 0x0640_0001);
+    assert_eq!(read_u32(0x2a8), 0x0000_0041);
+    assert_eq!(read_u32(0x2ac), 0x0000_000c);
+    assert_eq!(read_u32(0x2b8), 0x0008_ffff);
+    assert_eq!(
+        read_u32(0x3c0),
+        0x4b96_a000 + HWSCH_CMD_TYPE2_MSDU_LINK_OFF as u32
+    );
+    assert_eq!(read_u32(0x3c4), 0x0000_0000);
+    assert_eq!(
+        read_u32(0x3c8),
+        1u32 | ((124u32 & 0x3fff) << 4) | ((42u32 & 0x0fff) << 18) | (1u32 << 30)
+    );
+    assert_eq!(read_u32(0x3cc), 0x0000_0000);
+    assert_eq!(read_u32(0x3d0), 1u32 << 16);
+    assert_eq!(read_u32(0x454), 42);
+    assert_eq!(read_u32(0x458), 0x0000_0001);
+
+    // Verify `TxPcuController::configure_ota_tx_single_chain` & `read_tx_pipeline_xray` (`0.5tx11`).
+    let mut tx_io = MockRegIo::new();
+    let txpcu = TxPcuController::new(WmacId::Wmac0);
+    txpcu.configure_ota_tx_single_chain(&mut tx_io, true);
+    assert_eq!(tx_io.last_write(0x0ca8_f050), Some(0x0b40_0000));
+    assert_eq!(tx_io.last_write(0x0ca8_fd24), Some(0x0000_0fa0));
+    assert_eq!(tx_io.last_write(0x0ca9_0db4), Some(0x0000_00ff));
+    assert_eq!(tx_io.last_write(0x0ca9_10b4), Some(0x0000_3000));
+    assert_eq!(tx_io.last_write(0x0caa_7084), Some(0x0000_ff07));
+    assert_eq!(tx_io.last_write(0x0caa_8018), Some(0x0000_55f0));
+    assert_eq!(tx_io.last_write(0x0caa_8060), Some(0x0027_1000));
+    assert_eq!(tx_io.last_write(0x0caa_1054), Some(0xffff_ffff));
+    assert_eq!(tx_io.last_write(0x0ca9_8054), Some(0xffff_ffff));
+    assert_eq!(tx_io.last_write(0x0ca9_8094), Some(1u32 << 8));
+    assert_eq!(tx_io.last_write(0x0cab_0068), Some(0x1adb_0000));
+    assert_eq!(tx_io.last_write(0x0cab_4000), Some(0x0000_7d00));
+
+    tx_io.preload(0x0ca8_1014, 0x0000_002a);
+    tx_io.preload(0x0ca8_4040, 0x0000_0007);
+    tx_io.preload(0x0ca9_1014, 0x0000_0105);
+    tx_io.preload(0x0ca9_f01c, 0x0000_0003);
+    tx_io.preload(0x0caa_8000, 0x0000_0011);
+    tx_io.preload(0x0ca9_1088, 0x0000_0022);
+    assert_eq!(
+        txpcu.read_tx_pipeline_xray(&tx_io),
+        (0x002a_0007, 0x0105_0003, 0x0011_0022)
+    );
 
     // Drain HWSCH status ring containing WIFISCH_CMD_STATUS_E (0x0c3, 12 B)
     let mut status_ring = [0u32; 32];
