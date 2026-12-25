@@ -1869,9 +1869,13 @@ impl HwschController {
     pub const SCH_UNPAUSE_ALL_COMMIT: u32 = 0x8000_0000;
     pub const DEFAULT_RESUME_POLLS: u32 = 1_000;
     pub const EDCA_BACKOFF_TIMER_BASE: u32 = 0x0244;
-    /// Per-ring scheduler filter/pause byte (`+0x0254 + (r & !3)`, lane `(r & 3) * 8`:
-    /// `bit[3] = 1` ring filter valid/active, `bit[2] = 0` unpaused; `0x4b1a7ac0..0x4b1a7de8`).
+    /// Per-ring scheduler filter/enable byte (`+0x0254 + (r & !3)`, lane `(r & 3) * 8`:
+    /// `bit[3] = 1` ring filter valid, `bit[2] = 1` **CMD_RING_ENABLE** (`0x0C` = ENABLED,
+    /// `0x08` = DISABLED; proven by `whal_hwsch_setup_qcu 0x4b1a7ac0..0x4b1a7de8` and
+    /// `whal_hwsch_assert_ring_enabled 0x4b19a500..0x4b19a57c`)).
     pub const CMD_RING_PAUSE_BASE: u32 = 0x0254;
+    /// Enabled per-ring lane byte for `CMD_RING_PAUSE_BASE` (`bit[3] | bit[2]` = `0x0c`).
+    pub const CMD_RING_LANE_ENABLED: u32 = 0x0c;
     /// Inverted per-ring disable/pause mask in `bits[31:16]` (`0 = ENABLED`, `1 = DISABLED`,
     /// verified `0x4b199a14..0x4b199a34`: `r3 = 0xffff_0000 ^ (cur[13:0] | (mask << 16))`) plus
     /// `HWSCH` core config bits in `bits[13:0]` (`0x0603`, `0x4b1be270..0x4b1be2b4`).
@@ -1915,8 +1919,12 @@ impl HwschController {
     pub const R2_SCHED_RING_STATUS: u32 = 0x2574;
     pub const R2_SCHED_ENABLE_257C: u32 = 0x257c;
     pub const R2_SCHED_ENABLE_258C: u32 = 0x258c;
+    /// Stock `whal_init` (`0x4b1be3a4..0x4b1be3b4`, `WMAC + 0x2c590` = `0x0808_0809`).
+    pub const R2_SCHED_MISC_2590: u32 = 0x2590;
     pub const R2_RING_UNMASK0: u32 = 0x2598;
     pub const R2_RING_UNMASK1: u32 = 0x25a0;
+    /// Per-ring byte mask cleared in `whal_hwsch_setup_qcu` (`0x4b1a7c04..0x4b1a7c54`, `+0x25a4 + (r & !3)`).
+    pub const R2_RING_LANE_CLR_BASE: u32 = 0x25a4;
     pub const R2_SCHED_CTRL_25D0: u32 = 0x25d0;
     pub const R2_CMD_RING_GLOBAL_EN: u32 = 0x25e4;
     pub const R2_RING_HP_TP_CFG_BASE: u32 = 0x25ec;
@@ -1984,7 +1992,7 @@ impl HwschController {
         // - `TSF_AND_RING_CTRL (+0x0118)`: set `bit[21]` (`0x0020_0000`).
         // - `WMAC + 0x2b220 (+0x1220)`: set `bit[3]` (`0x8`).
         // - `RING_SCHED_MISC_CFG (+0x0130)`: `bit[27] | bit[14] | 0x0094_0000` (`0x0894_4000`).
-        // - `IFS_SLOT_CFG0 (+0x0134)`: 9 µs slot cycles (`0x09`).
+        // - `IFS_SLOT_CFG0 (+0x0134)`: exact stock `0x4b1be3c4..0x4b1be41c` (`0x1144_0109`).
         io.rmw_keep(self.reg(Self::FES_CTRL), 0x2fff_fc00, (1u32 << 9) | 0x000d);
         io.rmw_keep(self.reg(Self::TSF_AND_RING_CTRL), 0x03c7_ffff, 1u32 << 21);
         io.rmw_keep(self.reg(Self::R1_SCHED_ENABLE_MISC), 0x0000_0017, 1u32 << 3);
@@ -1993,7 +2001,8 @@ impl HwschController {
             0x0000_5fff,
             0x0894_4000,
         );
-        io.rmw_keep(self.reg(Self::IFS_SLOT_CFG0), 0x1fff_ff00, 0x0000_0009);
+        io.rmw_keep(self.reg(Self::IFS_SLOT_CFG0), 0x0000_0000, 0x1144_0109);
+        io.write32(self.reg(Self::R2_SCHED_MISC_2590), 0x0808_0809);
 
         // Stock `whal_init` (`0x4b1be5cc..0x4b1be638`, `0x4b1bfc20..0x4b1bfe00`):
         // priority map, watchdog timers, NAV/CCA, R2 ring unmask, and core clock.
@@ -2168,11 +2177,19 @@ impl HwschController {
         // 2. Per-ring CWmin/CWmax (`+0x00b8 + r*4`, `cwmin = 3`, `cwmax = 15`).
         io.write32(self.reg(Self::QCU_CW_CFG_BASE + off), 0x000f_0003);
 
-        // 3. Per-ring filter/pause byte (`+0x0254 + (r & !3)`, lane `(r & 3) * 8`):
-        //    write `0x08` (`bit[3] = 1` ring filter valid/active, `bit[2] = 0` UNPAUSED!).
+        // 3. Per-ring scheduler enable byte (`+0x0254 + (r & !3)`, lane `(r & 3) * 8`):
+        //    write `0x0C` (`bit[3] = 1` valid | `bit[2] = 1` CMD_RING_ENABLE; proven by
+        //    `whal_hwsch_setup_qcu 0x4b1a7ac0..0x4b1a7de8` & `0x4b19a500..0x4b19a57c`), and clear
+        //    `+0x25a4 + (r & !3)` lane byte to `0` (`0x4b1a7c04..0x4b1a7c54`).
         let pause_reg = self.reg(Self::CMD_RING_PAUSE_BASE + u32::from(ring_idx & !3));
         let lane_shift = u32::from(ring_idx & 3) * 8;
-        io.rmw_keep(pause_reg, !(0xffu32 << lane_shift), 0x08u32 << lane_shift);
+        io.rmw_keep(
+            pause_reg,
+            !(0xffu32 << lane_shift),
+            Self::CMD_RING_LANE_ENABLED << lane_shift,
+        );
+        let lane_clr_reg = self.reg(Self::R2_RING_LANE_CLR_BASE + u32::from(ring_idx & !3));
+        io.rmw_keep(lane_clr_reg, !(0xffu32 << lane_shift), 0);
 
         // 4. Per-ring scheduler queue type nibble (`+0x0128 + ((r >> 3) * 4)`, nibble `(r & 7) * 4`):
         //    write `0x4` (normal immediate/EDCA queue, `0x4b1a7df8..0x4b1a7e5c`).

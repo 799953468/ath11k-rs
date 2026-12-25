@@ -512,7 +512,8 @@ fn hwsch_fes_tsf_tbtt_edca_and_crypto_flush() {
     assert_eq!(io.last_write(0x0caa_a118), Some(1u32 << 21));
     assert_eq!(io.last_write(0x0caa_b220), Some(1u32 << 3));
     assert_eq!(io.last_write(0x0caa_a130), Some(0x0894_4000));
-    assert_eq!(io.last_write(0x0caa_a134), Some(0x0000_0009));
+    assert_eq!(io.last_write(0x0caa_a134), Some(0x1144_0109));
+    assert_eq!(io.last_write(0x0caa_c590), Some(0x0808_0809));
     assert_eq!(io.last_write(0x0caa_a158), Some(0x0000_0000));
     assert_eq!(io.last_write(0x0caa_a26c), Some(0x0000_000f));
     assert_eq!(io.last_write(0x0caa_c51c), Some(0x0000_00c1));
@@ -690,9 +691,11 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(io.last_write(0x0caa_a160 + 8 * 4), Some(0x4b96_c000));
     assert_eq!(io.last_write(0x0caa_a1a0 + 8 * 4), Some(16));
     assert_eq!(io.last_write(0x0caa_a1e0 + 8 * 4), Some(0));
-    // Verify per-ring QCU filter/unpause (`+0x025c` lane 0 = `0x08`), sched type (`+0x012c` nib 0 = `0x4`),
-    // active-HIGH `+0x0138` bit[8] = 1, and active-LOW `+0x0264` bit[24] = 0!
-    assert_eq!(io.last_write(0x0caa_a25c), Some(0x0000_0008));
+    // Verify per-ring QCU enable byte (`+0x025c` lane 0 = `0x0C` with bit[2]=1 CMD_RING_ENABLE!),
+    // `+0x25ac` lane 0 cleared, sched type (`+0x012c` nib 0 = `0x4`), active-HIGH `+0x0138` bit[8] = 1,
+    // and active-LOW `+0x0264` bit[24] = 0!
+    assert_eq!(io.last_write(0x0caa_a25c), Some(0x0000_000c));
+    assert_eq!(io.last_write(0x0caa_c5ac), Some(0x0000_0000));
     assert_eq!(io.last_write(0x0caa_a12c), Some(0x0000_0004));
     assert_eq!(io.last_write(0x0caa_a138), Some(0x0000_030f));
     assert_eq!(io.last_write(0x0caa_a264), Some(0xfcf0_0603));
