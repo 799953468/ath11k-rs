@@ -2093,7 +2093,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx3 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx4 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
@@ -3971,8 +3971,9 @@ mod ipq8074_impl {
         // - `+0x34`: `PHYRF + 0x1A1B4C` PA mute status (already populated above)
         // - `+0x38`: SW HWSCH ptrs `((hwsch_bcn_hp & 0xFF) << 24) | ((hwsch_mgmt_hp & 0xFF) << 16) | (hwsch_status_tp & 0xFFFF)`
         // - `+0x3c`: Live HW HWSCH ptrs `((bcn_hw_tp & 0xFF) << 24) | ((mgmt_hw_tp & 0xFF) << 16) | (status_hw_hp & 0xFFFF)`
+        // - `+0x58`: Live HWSCH FSM X-ray `((HWSCH+0x0268[15:0]) << 16) | (HWSCH+0x40b8[15:0])`
         // - `+0x5c`: Live HWSCH status/error `((last_cmd_status & 0x0F) << 28) | ((hwsch_fes_end & 0x0FFF) << 16) | (last_sched_id & 0xFFFF)`
-        // - `+0x60`: Live HWSCH HW regs `((SCHED_CMD_RING_EN[31:16]) << 16) | (RING_ACTIVE_STATUS[15:0])`
+        // - `+0x60`: Live HWSCH HW regs `((SCHED_CMD_RING_EN[31:16]) << 16) | (RING_PAUSED_STATUS[15:0])`
         #[cfg(feature = "experimental_ota_tx_1chain")]
         {
             let hwsch = HwschController::new(wmac);
@@ -3981,6 +3982,7 @@ mod ipq8074_impl {
             let status_hw_hp = hwsch.read_status_ring_hp(&io);
             let active_mask = hwsch.read_active_ring_mask(&io);
             let ring_en_hi = (hwsch.read_cmd_ring_en_reg(&io) >> 16) & 0xffff;
+            let sch_fsm_xray = hwsch.read_sch_fsm_xray(&io);
 
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             let (
@@ -4032,6 +4034,7 @@ mod ipq8074_impl {
                     | ((u32::from(mgmt_hw_tp) & 0xff) << 16)
                     | (u32::from(status_hw_hp) & 0xffff),
             );
+            write_u32_le_slice(pdev_stats_buf, 0x58, sch_fsm_xray);
             write_u32_le_slice(
                 pdev_stats_buf,
                 0x5c,

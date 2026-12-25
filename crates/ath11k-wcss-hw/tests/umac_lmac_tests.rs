@@ -508,11 +508,25 @@ fn hwsch_fes_tsf_tbtt_edca_and_crypto_flush() {
     // `[15:13] = 0` (stale pause bit[13] cleared!), `[12:0] = 0x0603`.
     assert_eq!(io.last_write(0x0caa_a138), Some(0x0000_000f));
     assert_eq!(io.last_write(0x0caa_a264), Some(0xfff0_0603));
-    assert_eq!(io.last_write(0x0caa_a11c), Some(1u32 << 9));
+    assert_eq!(io.last_write(0x0caa_a11c), Some((1u32 << 9) | 0x000d));
     assert_eq!(io.last_write(0x0caa_a118), Some(1u32 << 21));
     assert_eq!(io.last_write(0x0caa_b220), Some(1u32 << 3));
+    assert_eq!(io.last_write(0x0caa_a130), Some(0x0894_4000));
+    assert_eq!(io.last_write(0x0caa_a134), Some(0x0000_0009));
+    assert_eq!(io.last_write(0x0caa_a158), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_a26c), Some(0x0000_000f));
+    assert_eq!(io.last_write(0x0caa_c51c), Some(0x0000_00c1));
+    assert_eq!(io.last_write(0x0caa_c550), Some(0x0000_0001));
+    assert_eq!(io.last_write(0x0caa_c57c), Some(0x0000_0001));
+    assert_eq!(io.last_write(0x0caa_c58c), Some(0x0000_0004));
+    assert_eq!(io.last_write(0x0caa_c5d0), Some(1u32 << 17));
     assert_eq!(io.last_write(0x0caa_a120), Some(0x1111_1111));
     assert_eq!(io.last_write(0x0caa_a124), Some(0x1111_1111));
+    // Enabled ring 0 gets active R2 config `{0x0000_0000, 0x000e_0000}`; disabled ring 4 keeps idle defaults.
+    assert_eq!(io.last_write(0x0caa_c468), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_c46c), Some(0x000e_0000));
+    assert_eq!(io.last_write(0x0caa_c488), Some(0x0100_0000));
+    assert_eq!(io.last_write(0x0caa_c48c), Some(0x0006_0000));
     // `+0x023c` (`SCH_PAUSE_CMD_RING`) MUST commit `0x8000_0000` (UNPAUSE ALL), NEVER `0x0000_ffff`!
     assert_eq!(io.last_write(0x0caa_a23c), Some(0x8000_0000));
     // `+0x0234` (`RING_PAUSED_STATUS`) W1C-cleared stale `0x0000_ffff`.
@@ -667,10 +681,12 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     let hwsch = HwschController::new(WmacId::Wmac0);
     hwsch.init_fes_scheduler(&mut io, 0x030f);
     assert_eq!(io.last_write(0x0caa_a3b8), Some(0x28));
-    assert_eq!(io.last_write(0x0caa_c468), Some(0x0100_0000));
-    assert_eq!(io.last_write(0x0caa_c46c), Some(0x0006_0000));
+    assert_eq!(io.last_write(0x0caa_c468), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_c46c), Some(0x000e_0000));
 
     assert!(hwsch.setup_cmd_ring(&mut io, 8, 0x4b96_c000, 16, 0).is_ok());
+    assert_eq!(io.last_write(0x0caa_c468 + 8 * 8), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_c46c + 8 * 8), Some(0x000e_0000));
     assert_eq!(io.last_write(0x0caa_a160 + 8 * 4), Some(0x4b96_c000));
     assert_eq!(io.last_write(0x0caa_a1a0 + 8 * 4), Some(16));
     assert_eq!(io.last_write(0x0caa_a1e0 + 8 * 4), Some(0));
