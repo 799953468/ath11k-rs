@@ -2627,8 +2627,9 @@ pub fn build_hwsch_cmd_type2_tx(
 
     // Build 40-byte HwschSchedulerCmd pointing to `tlv_base_paddr`.
     let blocks_128b = (((HWSCH_CMD_TYPE2_TLV_STREAM_LEN + 127) >> 7) as u32) & 0x1ff;
-    // `tlv_valid (bit 22) | clear_q_pause (bit 2) | force_mode=1 (immediate TX, bits[1:0])`.
-    let flags0 = (1u32 << 22) | (1u32 << 2) | 1u32;
+    // `tlv_valid (bit 22) | clear_q_pause (bit 2)`; `bits[1:0] = 0` is immediate EDCA TX
+    // (proven by 0.5tx5 vs 0.5tx6 A/B: `bits[1:0] = 1` stalls HWSCH at IDLE `0x0000_8000`).
+    let flags0 = (1u32 << 22) | (1u32 << 2);
     let flags1 = (0x3fffu32 << 16)
         | if params.is_beacon || params.no_ack {
             1u32 << 6
