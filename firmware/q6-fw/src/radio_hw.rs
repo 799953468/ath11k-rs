@@ -2158,7 +2158,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx20 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx21 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
@@ -4198,8 +4198,10 @@ mod ipq8074_impl {
             let txdma_sch_xray = ((io.read32(wmac.phys_base() + 0x2a26c) & 0xffff) << 16)
                 | (io.read32(wmac.phys_base() + 0x2e098) & 0xffff);
             let hwsch_active_xray = io.read32(wmac.phys_base() + 0x2e030);
-            // Read first 3 DDR dwords of `HWSCH_STATUS_RING` (Ring B) so Ring B TLVs remain
-            // directly visible in `+0x8c/+0x94/+0x98` even if `last_cmd_status` is non-zero.
+            // Read first 6 DDR dwords of `HWSCH_STATUS_RING` (Ring B):
+            // - `w0..w2` (`+0x8c/+0x94/+0x98`): 1st TLV (`0x0c3` `WIFITX_FES_STATUS_START_E`, 4 dw)
+            // - `w4..w5` (`+0xb4/+0xbc`): 2nd TLV header & word0 in Ring B (`0.5tx21`, replaces dead
+            //   `TXDMA+0x4044` `0xDEAD_C0DE` in `+0xb4`!).
             // SAFETY: `status_ring_paddr(mac_idx)` is 4-byte aligned in uncached DDR `0x4b95_e000..=0x4b95_ffff`.
             let status_ring_base = status_ring_paddr(mac_idx);
             let status_ring_w0 = unsafe { ptr::read_volatile(status_ring_base as usize as *const u32) };
@@ -4207,7 +4209,10 @@ mod ipq8074_impl {
                 unsafe { ptr::read_volatile((status_ring_base + 4) as usize as *const u32) };
             let status_ring_w2 =
                 unsafe { ptr::read_volatile((status_ring_base + 8) as usize as *const u32) };
-            let txdma_stat_4044 = io.read32(wmac.phys_base() + 0x04044);
+            let status_ring_w4 =
+                unsafe { ptr::read_volatile((status_ring_base + 16) as usize as *const u32) };
+            let status_ring_w5 =
+                unsafe { ptr::read_volatile((status_ring_base + 20) as usize as *const u32) };
 
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             let (
@@ -4356,8 +4361,9 @@ mod ipq8074_impl {
             write_u32_le_slice(pdev_stats_buf, 0x90, aux_nav_coex);
             write_u32_le_slice(pdev_stats_buf, 0x94, status_ring_w1);
             write_u32_le_slice(pdev_stats_buf, 0x98, status_ring_w2);
-            write_u32_le_slice(pdev_stats_buf, 0xb4, txdma_stat_4044);
+            write_u32_le_slice(pdev_stats_buf, 0xb4, status_ring_w4);
             write_u32_le_slice(pdev_stats_buf, 0xb8, crypto_txpcu2_xray);
+            write_u32_le_slice(pdev_stats_buf, 0xbc, status_ring_w5);
         }
     }
 

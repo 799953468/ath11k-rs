@@ -4478,7 +4478,10 @@ impl TxPcuController {
         io.write32(self.reg(Self::USER_ENABLE), 0x0000_ffff);
         io.write32(self.reg(Self::MISC_ENABLE), 0x0000_ffff);
         io.write32(self.ampi_reg(Self::AMPI_PHY_IF_ENABLE), ampi_slot_sifs);
-        io.write32_barrier(self.ampi_reg(Self::AMPI_LANE_MASK), 0xffff_ffff);
+        io.write32(self.ampi_reg(Self::AMPI_LANE_MASK), 0xffff_ffff);
+        // Stock `whal_reset` (`0x4b1c0d14..0x4b1c0d30`): enable `AMPI + 0x0008` (`bit[1]=1, bit[4]=0`).
+        io.rmw_keep(self.ampi_reg(0x0008), 0x0003_ffed, 1u32 << 1);
+        io.barrier();
     }
 
     /// Configure verified stock `PDG`, `TXDMA`, `TXPCU` & `AMPI` SIFS/slot timings and fetch
@@ -4497,10 +4500,20 @@ impl TxPcuController {
             Self::AMPI_SLOT_SIFS_2G
         };
 
-        // 1. Stock `whal_init` (`0x4b1bde8c`, `0x4b1be890..0x4b1be938`, `0x4b1bfc0c..18`) `PDG`
-        //    (`WMAC + 0x00000`) W1C clear, TX enable, timing/power tables (`+0x44`, `+0x70`,
-        //    `+0x80..+0xb8`), limits, and R1 WDOG.
+        // 1. Stock `whal_init` (`0x4b1bde8c`, `0x4b1be890..0x4b1be938`, `0x4b1bfa00`,
+        //    `0x4b1bfc0c..18`) & `whal_set_timing` (`0x4b1a25fc..0x4b1a2634`) `PDG`
+        //    (`WMAC + 0x00000`) band mode, W1C clear, TX enable, timing/power tables (`+0x00`,
+        //    `+0x18`, `+0x44`, `+0x70`, `+0x80..+0xb8`, `+0xe0`), limits, and R1 WDOG.
         io.write32(wmac_base + 0x00008, 0xffff_ffff);
+        io.rmw_keep(
+            wmac_base,
+            0x0000_00ff,
+            if is_5ghz { 0x0000_2200 } else { 0x0000_0000 },
+        );
+        io.write32(
+            wmac_base + 0x00018,
+            if is_5ghz { 0x0000_1838 } else { 0x0000_0c1c },
+        );
         io.write32(wmac_base + 0x00048, 0x0000_0001);
         io.rmw_keep(wmac_base + 0x00044, 0x0200_ff00, 0x009f_000a);
         io.rmw_keep(wmac_base + 0x00070, !0x0000_01ff, 0x0000_00ca);
@@ -4513,15 +4526,18 @@ impl TxPcuController {
         io.write32(wmac_base + 0x00b4, 0xecec_ecec);
         io.write32(wmac_base + 0x00b8, 0x0000_7f7f);
         io.write32(wmac_base + 0x000bc, 0x0000_6000);
+        io.write32(wmac_base + 0x000e0, 0x0000_00ff);
         io.write32(wmac_base + 0x000e8, 0x0000_0001);
         // Stock `whal_coex_enable_hwsch_coex(mac, 0)` (`0x4b35af2c`): clear `PDG+0x0010 bit[3]`
         // alongside `bits[15:13] = 0x3` (`0x6000`) so PDG never waits on BTCOEX grant.
         io.rmw_keep(wmac_base + 0x00010, !0x0000_e008, 0x0000_6000);
         io.rmw_keep(wmac_base + 0x0101c, 0xffff_0000, 0x0000_6d60);
 
-        // 2. Stock `whal_init` (`0x4b1bdef0..0x4b1be030`, `0x4b1bfb18..0x4b1bfd14`) `TXDMA`
-        //    (`WMAC + 0x03000`, WDOG `+0x03050 = 0x01f4`), `TXOLE` (`+0x1e004/+0x1e014 = 0x5dc0`),
-        //    `TXOLE_PARSER` (`+0x21094 bit[8] = 1`), `CRYPTO` (`+0x27014/18`, `+0x2801c/80`),
+        // 2. Stock `whal_init` (`0x4b1bde88..0x4b1be030`, `0x4b1be5d0..0x4b1be88c`,
+        //    `0x4b1bfb18..0x4b1bfe2c`) `TXDMA` (`WMAC + 0x03000`, WDOG `+0x03050 = 0x01f4`),
+        //    `TXOLE` (`+0x1e004/+0x1e014 = 0x5dc0`), `TXOLE_PARSER` (`+0x21094 bit[8] = 1`),
+        //    `CRYPTO` (`+0x27014/18`, `+0x2801c/80`), `HWSCH` (`+0x2a0f8/+0x2a108/+0x2a11c..24`/
+        //    `+0x2a22c..40/+0x2a254/+0x2a26c/+0x2a274/+0x2e020/+0x2e12c`), `SFM`/`WBM` W1C,
         //    and `MAC_MXI_REG` (`+0x30000/+0x30050/+0x3005c = 0xffff_1818`).
         io.write32(wmac_base + 0x03054, 0xffff_ffff);
         io.write32(wmac_base + 0x03004, 0x0000_0340);
@@ -4533,8 +4549,30 @@ impl TxPcuController {
         io.write32(wmac_base + 0x1e004, 0xffff_ffff);
         io.write32(wmac_base + 0x1e010, 0x0000_0000);
         io.rmw_keep(wmac_base + 0x1e014, 0xffff_0000, 0x0000_5dc0);
-        // Stock `0x4b199b30`: clear latched `HWSCH_R0_SCH_ERR_STATUS` (`WMAC + 0x2a26c` W1C `0xf`).
+        // Stock `whal_init` (`0x4b1be5d0..0x4b1be88c`, `0x4b1bfc28..0x4b1bfe2c`) & `0x4b199b30`
+        // HWSCH scheduler enables (`+0x2a108 bits[18:16]=7, bit[0]=1`), ring arbitration/priority,
+        // WDOG limits (`+0x2a22c/+0x2a230/+0x2a23c/+0x2a240`), and latched W1C error clear.
+        io.rmw_keep(wmac_base + 0x2a108, 0x0000_ffff, 0x0007_0001);
+        io.write32(wmac_base + 0x2a120, 0x1111_1111);
+        io.write32(wmac_base + 0x2a124, 0x1111_1111);
+        io.rmw_keep(
+            wmac_base + 0x2a11c,
+            0x2fff_fe00,
+            if is_5ghz { 0x0000_0010 } else { 0x0000_000d },
+        );
+        io.write32(wmac_base + 0x2a0f8, 0x0303_0300);
+        io.write32(wmac_base + 0x2a254, 0x0303_0300);
+        io.write32(wmac_base + 0x2a22c, 0x0000_0100);
+        io.write32(wmac_base + 0x2a230, 0x0000_01f4);
+        io.write32(wmac_base + 0x2a23c, 0x0000_ffff);
+        io.write32(wmac_base + 0x2a240, 0x0000_0000);
         io.write32(wmac_base + 0x2a26c, 0x0000_000f);
+        io.write32(wmac_base + 0x2a274, 0xffff_ffff);
+        io.write32(wmac_base + 0x2e020, 0x0000_0100);
+        io.rmw_keep(wmac_base + 0x2e12c, 0x0000_ffff, 1u32 << 31);
+        io.write32(wmac_base + 0x33868, 0xffff_ffff);
+        io.write32(wmac_base + 0x39b08, 0xffff_ffff);
+        io.write32(wmac_base + 0x39de4, 0xffff_ffff);
         io.write32(wmac_base + 0x21054, 0xffff_ffff);
         io.rmw_keep(wmac_base + 0x21094, 0x7fff_feff, 1u32 << 8);
         io.write32(wmac_base + 0x18054, 0xffff_ffff);
@@ -4606,7 +4644,10 @@ impl TxPcuController {
         // bits `[15:1]` would suppress `PHY_ON_ACK` (`bit[3]`) & `PHY_OFF_ACK` (`bit[1]`).
         io.write32(self.reg(Self::MISC_ENABLE), 0x0000_ffff);
         io.write32(self.ampi_reg(Self::AMPI_PHY_IF_ENABLE), ampi_slot_sifs);
-        io.write32_barrier(self.ampi_reg(Self::AMPI_LANE_MASK), 0xffff_ffff);
+        io.write32(self.ampi_reg(Self::AMPI_LANE_MASK), 0xffff_ffff);
+        // Stock `whal_reset` (`0x4b1c0d14..0x4b1c0d30`): enable `AMPI + 0x0008` (`bit[1]=1, bit[4]=0`).
+        io.rmw_keep(self.ampi_reg(0x0008), 0x0003_ffed, 1u32 << 1);
+        io.barrier();
     }
 
     /// Read-only 1-shot TX pipeline FSM/status X-ray triple (`whal_dump_mac_regs` `0x4b1d16fc..0x4b1d3428`):

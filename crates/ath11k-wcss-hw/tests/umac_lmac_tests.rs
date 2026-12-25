@@ -795,10 +795,21 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     // Verify TXPCU/PDG/TXDMA/RXPCU Stage C single-chain TX setup clears PDG COEX bit[3] & sets stock regs.
     let txpcu = TxPcuController::new(WmacId::Wmac0);
     io.preload(0x0ca8_0010, 0x0000_0008);
+    io.preload(0x0ca9_2008, 0x0000_0010);
     txpcu.configure_ota_tx_single_chain(&mut io, true);
+    assert_eq!(io.last_write(0x0ca8_0000), Some(0x0000_2200));
     assert_eq!(io.last_write(0x0ca8_0010), Some(0x0000_6000));
+    assert_eq!(io.last_write(0x0ca8_0018), Some(0x0000_1838));
+    assert_eq!(io.last_write(0x0ca8_00e0), Some(0x0000_00ff));
     assert_eq!(io.last_write(0x0ca8_3050), Some(0x0000_01f4));
     assert_eq!(io.last_write(0x0ca8_c51c), Some(0x0001_ffff));
+    assert_eq!(io.last_write(0x0ca9_2008), Some(0x0000_0002));
+    assert_eq!(
+        io.last_write(0x0caa_a108).map(|v| v & 0x0007_0001),
+        Some(0x0007_0001)
+    );
+    assert_eq!(io.last_write(0x0caa_a23c), Some(0x0000_ffff));
+    assert_eq!(io.last_write(0x0caa_e020), Some(0x0000_0100));
     assert_eq!(io.last_write(0x0ca8_c520), Some(0x000f_fffd));
 
     // Build exact cmd_type = 2 Beacon TX TLV chain.
