@@ -885,14 +885,22 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
         0x4b96_a000 + HWSCH_CMD_TYPE2_MSDU_LINK_OFF as u32
     );
     assert_eq!(read_u32(0x3c4), 0x0000_0000);
+    // `bits[2:0]` is `msdu_index = 0` (`msdu_0` at `TX_MSDU_LINK + 0x08`, stock `0x4b1a8f7c`)!
+    assert_eq!(read_u32(0x3c8) & 0x7, 0);
     assert_eq!(
         read_u32(0x3c8),
-        1u32 | ((124u32 & 0x3fff) << 4) | ((42u32 & 0x0fff) << 18) | (1u32 << 30)
+        ((124u32 & 0x3fff) << 4) | ((42u32 & 0x0fff) << 18) | (1u32 << 30)
     );
     assert_eq!(read_u32(0x3cc), 0x0000_0000);
     assert_eq!(read_u32(0x3d0), 1u32 << 16);
     assert_eq!(read_u32(0x454), 42);
     assert_eq!(read_u32(0x458), 0x0000_0001);
+    assert_eq!(read_u32(HWSCH_CMD_TYPE2_MSDU_LINK_OFF + 0x08), 0x4b96_0000);
+    assert_eq!(
+        read_u32(HWSCH_CMD_TYPE2_MSDU_LINK_OFF + 0x14),
+        (120u32 << 3) | (1u32 << 1)
+    );
+    assert_eq!(read_u32(HWSCH_CMD_TYPE2_MSDU_LINK_OFF + 0x18), 0x0000_0000);
 
     // Verify `TxPcuController::configure_ota_tx_single_chain` & `read_tx_pipeline_xray` (`0.5tx11`/`0.5tx13`).
     let mut tx_io = MockRegIo::new();
@@ -903,6 +911,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(tx_io.last_write(0x0ca8_926c), Some(0x0003_ffff));
     assert_eq!(tx_io.last_write(0x0ca8_9278), Some(0x0000_7fff));
     assert_eq!(tx_io.last_write(0x0ca8_f008), Some(0x0014_0038));
+    assert_eq!(tx_io.last_write(0x0ca9_e010), Some(0x0000_0000));
     assert_eq!(tx_io.last_write(0x0ca8_f038), Some(0x0000_ffff));
     assert_eq!(tx_io.last_write(0x0ca8_f050), Some(0x0b40_0000));
     assert_eq!(tx_io.last_write(0x0ca8_fd24), Some(0x0000_0fa0));

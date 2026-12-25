@@ -2889,9 +2889,12 @@ pub fn build_hwsch_cmd_type2_tx(
     // +0x3bc: WIFITX_MPDU_START_E slot 0 (tag=0x096, len=20, verified `0x4b1a8ec0..0x4b1a8f8c`,
     // `0x4b1a914c..0x4b1a9154`, `0x4b2383e4..0x4b238440`):
     // - word0 (`+0x3c0`): `msdu_link_paddr_lo`
-    // - word1 (`+0x3c4`): `msdu_link_paddr_hi` (`bits[7:0]` ONLY)
-    // - word2 (`+0x3c8`): `num_msdus (1)` (`[2:0]`) | `(mpdu_len_with_fcs << 4)` (`[17:4]`)
-    //                     | `(seq_num << 18)` (`[29:18]`) | `bit[30]`
+    // - word1 (`+0x3c4`): `msdu_link_paddr_hi` (`bits[7:0]` ONLY; `bits[31:11]` = sw_buf_cookie = 0)
+    // - word2 (`+0x3c8`): `msdu_index (0)` (`[2:0]`, selects `msdu_0` at `TX_MSDU_LINK + 0x08`!
+    //                     Setting `1` here made `TXDMA` fetch zeroed `msdu_1` at `+0x514` and
+    //                     stall in `TXDMA+0x4040 = 0x0013` with `TXOLE = 0x0000` in live `0.5tx18`!)
+    //                     | `(mpdu_len_with_fcs << 4)` (`[17:4]`)
+    //                     | `(seq_num << 18)` (`[29:18]`) | `bit[30]` (`frame_not_from_tqm`)
     // - word3 (`+0x3cc`): `0`
     // - word4 (`+0x3d0`): `1 << 16` (`byte +0x12 = 1` raw/native MPDU flag)
     let msdu_link_paddr = params.tlv_base_paddr + (HWSCH_CMD_TYPE2_MSDU_LINK_OFF as u64);
@@ -2902,7 +2905,7 @@ pub fn build_hwsch_cmd_type2_tx(
     write_u32_le_buf(
         out,
         0x3c8,
-        1u32 | ((mpdu_len_with_fcs & 0x3fff) << 4)
+        ((mpdu_len_with_fcs & 0x3fff) << 4)
             | ((u32::from(params.seq_num) & 0x0fff) << 18)
             | (1u32 << 30),
     );
@@ -4514,6 +4517,7 @@ impl TxPcuController {
         io.write32(wmac_base + 0x03050, 0x0000_01f4);
         io.write32(wmac_base + 0x03088, 0x0000_7fff);
         io.write32(wmac_base + 0x1e004, 0xffff_ffff);
+        io.write32(wmac_base + 0x1e010, 0x0000_0000);
         io.rmw_keep(wmac_base + 0x1e014, 0xffff_0000, 0x0000_5dc0);
         io.write32(wmac_base + 0x21054, 0xffff_ffff);
         io.rmw_keep(wmac_base + 0x21094, 0x7fff_feff, 1u32 << 8);
