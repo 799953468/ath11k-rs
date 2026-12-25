@@ -680,6 +680,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
 
     // Real HWSCH CMD & Status ring MMIO setup on WMAC0.
     let mut io = MockRegIo::new();
+    io.preload(0x0caa_a028, (1u32 << 7) | (1u32 << 6));
     let hwsch = HwschController::new(WmacId::Wmac0);
     hwsch.init_fes_scheduler(&mut io, 0x030f);
     assert_eq!(io.last_write(0x0caa_a3b8), Some(0x28));
@@ -698,7 +699,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(io.last_write(0x0caa_a25c), Some(0x0000_000c));
     assert_eq!(io.last_write(0x0caa_c5ac), Some(0x0000_0000));
     assert_eq!(io.last_write(0x0caa_a12c), Some(0x0000_0004));
-    assert_eq!(io.last_write(0x0caa_a028), Some(0x0000_0080));
+    assert_eq!(io.last_write(0x0caa_a028), Some(0x0000_0000));
     assert_eq!(io.last_write(0x0caa_a0f8), Some(0x0303_0300));
     assert_eq!(io.last_write(0x0caa_a108), Some(0x0007_0c81));
     assert_eq!(io.last_write(0x0caa_a130), Some(0x0894_5032));

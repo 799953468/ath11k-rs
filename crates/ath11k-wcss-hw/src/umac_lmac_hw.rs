@@ -2014,7 +2014,9 @@ impl HwschController {
         // - `IFS_SLOT_CFG0 (+0x0134)`: exact stock `0x1144_0109` (`0x4b1be3c4..0x4b1be41c`).
         // - `RING_PRIO_WEIGHT_013C..+0x0148`: exact stock `0xaaaa_aaaa` (`0x4b1be020`, `0x4b1be254..6c`).
         // - `IFS_SLOT_CFG1 (+0x014c)`: `clock_mhz * sifs_us` (`320 * 16 = 0x1400` 5G / `320 * 10 = 0x0c80` 2.4G).
-        io.rmw_keep(self.reg(0x0028), 0x0000_0f78, 1u32 << 7);
+        // Ensure `HWSCH + 0x0028` BTCOEX/quiet HOLD bits `[7:6]` (`0x4b3577e0`/`0x4b357848`)
+        // are cleared (`0`) even across warm reload so `HWSCH` immediately launches Ring 8/9.
+        io.rmw_keep(self.reg(0x0028), !((1u32 << 7) | (1u32 << 6)), 0);
         io.rmw_keep(self.reg(Self::FES_CTRL), 0x2fff_fc00, (1u32 << 9) | 0x000d);
         io.rmw_keep(self.reg(Self::TSF_AND_RING_CTRL), 0x03c7_ffff, 1u32 << 21);
         io.rmw_keep(self.reg(Self::R1_SCHED_ENABLE_MISC), 0x0000_0017, 1u32 << 3);
