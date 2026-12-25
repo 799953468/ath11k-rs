@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Safe RAM-only OpenWrt router deployment & memory-leak soak harness with dual
     hardware + dead-man's switch watchdog protection for bare-metal Rust ath11k firmware.

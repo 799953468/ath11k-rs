@@ -460,7 +460,17 @@ fn hwsch_fes_tsf_tbtt_edca_and_crypto_flush() {
     let hwsch = HwschController::new(WmacId::Wmac0);
     hwsch.init_fes_scheduler(&mut io, 0x000f);
     assert_eq!(io.last_write(0x0caa_c5e4), Some(0x0100_0001));
-    assert_eq!(io.last_write(0x0caa_a264), Some(0x000f_0000));
+    assert_eq!(io.last_write(0x0caa_c510), Some(0xf0f0_aaaa));
+    // Active-HIGH `+0x0138` = `0x000f`; active-LOW `+0x0264[31:16]` = `!0x000f` (`0xfff0`), `[13:0] = 0x0603`.
+    assert_eq!(io.last_write(0x0caa_a138), Some(0x0000_000f));
+    assert_eq!(io.last_write(0x0caa_a264), Some(0xfff0_0603));
+    assert_eq!(io.last_write(0x0caa_a120), Some(0x1111_1111));
+    assert_eq!(io.last_write(0x0caa_a124), Some(0x1111_1111));
+    assert_eq!(io.last_write(0x0caa_a23c), Some(0x0000_ffff));
+    assert_eq!(io.last_write(0x0caa_c598), Some(0x0000_fffe));
+    assert_eq!(io.last_write(0x0caa_c5a0), Some(0x0000_fffe));
+    assert_eq!(io.last_write(0x0caa_e194), Some(0xd035_007e));
+    assert_eq!(io.last_write(0x0caa_e12c), Some(0x8000_0000));
     assert_eq!(io.last_write(0x0caa_a108), Some(1));
 
     assert!(hwsch
@@ -606,6 +616,13 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert!(hwsch.setup_cmd_ring(&mut io, 8, 0x4b96_c000, 16, 0).is_ok());
     assert_eq!(io.last_write(0x0caa_a160 + 8 * 4), Some(0x4b96_c000));
     assert_eq!(io.last_write(0x0caa_a1a0 + 8 * 4), Some(16));
+    assert_eq!(io.last_write(0x0caa_a1e0 + 8 * 4), Some(0));
+    // Verify per-ring QCU filter/unpause (`+0x025c` lane 0 = `0x08`), sched type (`+0x012c` nib 0 = `0x4`),
+    // active-HIGH `+0x0138` bit[8] = 1, and active-LOW `+0x0264` bit[24] = 0!
+    assert_eq!(io.last_write(0x0caa_a25c), Some(0x0000_0008));
+    assert_eq!(io.last_write(0x0caa_a12c), Some(0x0000_0004));
+    assert_eq!(io.last_write(0x0caa_a138), Some(0x0000_030f));
+    assert_eq!(io.last_write(0x0caa_a264), Some(0xfcf0_0603));
     assert_eq!(io.last_write(0x0caa_f000 + 8 * 4), Some(0));
     assert!(hwsch.write_cmd_ring_hp(&mut io, 8, 1).is_ok());
     assert_eq!(io.last_write(0x0caa_f000 + 8 * 4), Some(1));

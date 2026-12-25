@@ -986,7 +986,7 @@ impl OtaSystemSim {
             HWSCH_RING_BEACON,
             u64::from(bcn_cmd_ring),
             SIM_HWSCH_CMD_RING_ENTRIES,
-            1,
+            0,
         )?;
         hwsch.setup_status_ring(
             &mut self.bus,

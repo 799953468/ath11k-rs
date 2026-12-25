@@ -3014,7 +3014,7 @@ fn stage_c_hwsch_ring8_beacon_and_ring9_mgmt_tx_completion_emits_wmi_event() {
         HWSCH_RING_MGMT,
         u64::from(mgmt_ring_paddr),
         SIM_HWSCH_CMD_RING_ENTRIES,
-        1,
+        0,
     );
 
     let mut tlv_buf = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];

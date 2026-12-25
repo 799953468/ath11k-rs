@@ -1014,6 +1014,12 @@ mod ipq8074_impl {
         #[cfg(feature = "experimental_ota_tx_1chain")]
         tx_err: u32,
         #[cfg(feature = "experimental_ota_tx_1chain")]
+        hwsch_fes_end: u32,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        hwsch_last_sched_id: u32,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        hwsch_last_cmd_status: u8,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
         pending_mgmt: [PendingMgmtTxEntry; MGMT_TX_PENDING_SLOTS],
     }
 
@@ -1089,6 +1095,12 @@ mod ipq8074_impl {
                 tx_ok: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 tx_err: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                hwsch_fes_end: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                hwsch_last_sched_id: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                hwsch_last_cmd_status: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 pending_mgmt: [PendingMgmtTxEntry::empty(); MGMT_TX_PENDING_SLOTS],
             }
@@ -1933,14 +1945,14 @@ mod ipq8074_impl {
             HWSCH_RING_BEACON,
             u64::from(bcn_ring),
             HWSCH_CMD_RING_ENTRIES,
-            1,
+            0,
         );
         let _ = hwsch.setup_cmd_ring(
             io,
             HWSCH_RING_MGMT,
             u64::from(mgmt_ring),
             HWSCH_CMD_RING_ENTRIES,
-            1,
+            0,
         );
         hwsch.setup_status_ring(
             io,
@@ -2077,7 +2089,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx1 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx2 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
@@ -3195,6 +3207,12 @@ mod ipq8074_impl {
                                 st.hwsch_status_tp = new_tp;
                                 st.tx_ok = st.tx_ok.saturating_add(summary.cmd_ok_count);
                                 st.tx_err = st.tx_err.saturating_add(summary.cmd_err_count);
+                                st.hwsch_fes_end =
+                                    st.hwsch_fes_end.saturating_add(summary.fes_end_count);
+                                if summary.cmd_ok_count > 0 || summary.cmd_err_count > 0 {
+                                    st.hwsch_last_sched_id = summary.last_schedule_id;
+                                    st.hwsch_last_cmd_status = summary.last_cmd_status;
+                                }
 
                                 let mut ei = 0usize;
                                 while ei < ev_cnt {
@@ -3940,18 +3958,38 @@ mod ipq8074_impl {
             ((t2h_drops & 0xffff) << 16) | (live_allocs & 0xffff),
         ); // rx_last_mpdu: (t2h_drops<<16) | live_allocs
 
-        // Stage C (`experimental_ota_tx_1chain`) live TX X-rays in `wmi_pdev_stats_tx`:
+        // Stage C (`experimental_ota_tx_1chain`) live TX & HWSCH X-rays in `wmi_pdev_stats_tx`:
         // - `+0x04`: `tx_frame_count` (`WMAC +0x2c528`, already populated above)
         // - `+0x18`: `chan_tx_pwr` (`<= 20` half-dBm, already populated above)
         // - `+0x20`: M3 TX `PDMEM + 0x09CC` status (`tx_armed|pa_muted|wdog|abort|done|start`)
         // - `+0x2c`: `((bcn_tx_ok & 0xFFFF) << 16) | (mgmt_tx_ok & 0xFFFF)`
         // - `+0x30`: `((mgmt_tx_err & 0xFFFF) << 16) | (m3_tx_xray_counts & 0xFFFF)`
         // - `+0x34`: `PHYRF + 0x1A1B4C` PA mute status (already populated above)
-        // - `+0x38`: `((hwsch_bcn_hp & 0xFF) << 24) | ((hwsch_mgmt_hp & 0xFF) << 16) | (hwsch_status_tp & 0xFFFF)`
+        // - `+0x38`: SW HWSCH ptrs `((hwsch_bcn_hp & 0xFF) << 24) | ((hwsch_mgmt_hp & 0xFF) << 16) | (hwsch_status_tp & 0xFFFF)`
+        // - `+0x3c`: Live HW HWSCH ptrs `((bcn_hw_tp & 0xFF) << 24) | ((mgmt_hw_tp & 0xFF) << 16) | (status_hw_hp & 0xFFFF)`
+        // - `+0x5c`: Live HWSCH status/error `((last_cmd_status & 0x0F) << 28) | ((hwsch_fes_end & 0x0FFF) << 16) | (last_sched_id & 0xFFFF)`
+        // - `+0x60`: Live HWSCH HW regs `((SCHED_CMD_RING_EN[31:16]) << 16) | (RING_ACTIVE_STATUS[15:0])`
         #[cfg(feature = "experimental_ota_tx_1chain")]
         {
+            let hwsch = HwschController::new(wmac);
+            let bcn_hw_tp = hwsch.read_cmd_ring_tp(&io, HWSCH_RING_BEACON).unwrap_or(0);
+            let mgmt_hw_tp = hwsch.read_cmd_ring_tp(&io, HWSCH_RING_MGMT).unwrap_or(0);
+            let status_hw_hp = hwsch.read_status_ring_hp(&io);
+            let active_mask = hwsch.read_active_ring_mask(&io);
+            let ring_en_hi = (hwsch.read_cmd_ring_en_reg(&io) >> 16) & 0xffff;
+
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-            let (bcn_ok, mgmt_ok, mgmt_err, bcn_hp, mgmt_hp, st_tp) = unsafe {
+            let (
+                bcn_ok,
+                mgmt_ok,
+                mgmt_err,
+                bcn_hp,
+                mgmt_hp,
+                st_tp,
+                fes_end,
+                last_sched_id,
+                last_cmd_status,
+            ) = unsafe {
                 let st = &(*RADIO_STATE.0.get()).macs[mac_idx];
                 (
                     st.bcn_tx_ok,
@@ -3960,6 +3998,9 @@ mod ipq8074_impl {
                     st.hwsch_bcn_hp,
                     st.hwsch_mgmt_hp,
                     st.hwsch_status_tp,
+                    st.hwsch_fes_end,
+                    st.hwsch_last_sched_id,
+                    st.hwsch_last_cmd_status,
                 )
             };
             write_u32_le_slice(pdev_stats_buf, 0x20, phy_xray.m3_tx_xray_status);
@@ -3979,6 +4020,25 @@ mod ipq8074_impl {
                 ((u32::from(bcn_hp) & 0xff) << 24)
                     | ((u32::from(mgmt_hp) & 0xff) << 16)
                     | (u32::from(st_tp) & 0xffff),
+            );
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x3c,
+                ((u32::from(bcn_hw_tp) & 0xff) << 24)
+                    | ((u32::from(mgmt_hw_tp) & 0xff) << 16)
+                    | (u32::from(status_hw_hp) & 0xffff),
+            );
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x5c,
+                ((u32::from(last_cmd_status) & 0x0f) << 28)
+                    | ((fes_end & 0x0fff) << 16)
+                    | (last_sched_id & 0xffff),
+            );
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x60,
+                (ring_en_hi << 16) | u32::from(active_mask),
             );
         }
     }
