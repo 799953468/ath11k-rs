@@ -2158,7 +2158,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx19 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx20 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
@@ -4183,7 +4183,7 @@ mod ipq8074_impl {
             let mut io_mut = PhysMmio;
             let hwsch = HwschController::new(wmac);
             let txpcu = TxPcuController::new(wmac);
-            let (pdg_txdma_xray, txpcu_txole_xray, _crypto_txpcu2_xray) =
+            let (pdg_txdma_xray, txpcu_txole_xray, crypto_txpcu2_xray) =
                 txpcu.read_tx_pipeline_xray(&io);
             let hwsch_dbg_mux_xray = hwsch.read_debug_mux_xray(&mut io_mut);
             let bcn_hw_tp = hwsch.read_cmd_ring_tp(&io, HWSCH_RING_BEACON).unwrap_or(0);
@@ -4198,11 +4198,16 @@ mod ipq8074_impl {
             let txdma_sch_xray = ((io.read32(wmac.phys_base() + 0x2a26c) & 0xffff) << 16)
                 | (io.read32(wmac.phys_base() + 0x2e098) & 0xffff);
             let hwsch_active_xray = io.read32(wmac.phys_base() + 0x2e030);
-            // Read first DDR dword of `HWSCH_STATUS_RING` as fallback diagnostic when SW has not
-            // yet observed a status TLV so any DMA write without HP bump is immediately visible.
+            // Read first 3 DDR dwords of `HWSCH_STATUS_RING` (Ring B) so Ring B TLVs remain
+            // directly visible in `+0x8c/+0x94/+0x98` even if `last_cmd_status` is non-zero.
             // SAFETY: `status_ring_paddr(mac_idx)` is 4-byte aligned in uncached DDR `0x4b95_e000..=0x4b95_ffff`.
-            let status_ring_w0 =
-                unsafe { ptr::read_volatile(status_ring_paddr(mac_idx) as usize as *const u32) };
+            let status_ring_base = status_ring_paddr(mac_idx);
+            let status_ring_w0 = unsafe { ptr::read_volatile(status_ring_base as usize as *const u32) };
+            let status_ring_w1 =
+                unsafe { ptr::read_volatile((status_ring_base + 4) as usize as *const u32) };
+            let status_ring_w2 =
+                unsafe { ptr::read_volatile((status_ring_base + 8) as usize as *const u32) };
+            let txdma_stat_4044 = io.read32(wmac.phys_base() + 0x04044);
 
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             let (
@@ -4347,7 +4352,12 @@ mod ipq8074_impl {
                     txpcu_txole_xray
                 },
             );
+            write_u32_le_slice(pdev_stats_buf, 0x8c, status_ring_w0);
             write_u32_le_slice(pdev_stats_buf, 0x90, aux_nav_coex);
+            write_u32_le_slice(pdev_stats_buf, 0x94, status_ring_w1);
+            write_u32_le_slice(pdev_stats_buf, 0x98, status_ring_w2);
+            write_u32_le_slice(pdev_stats_buf, 0xb4, txdma_stat_4044);
+            write_u32_le_slice(pdev_stats_buf, 0xb8, crypto_txpcu2_xray);
         }
     }
 

@@ -2496,16 +2496,26 @@ impl HtcWmiHttEngine {
     #[cfg(feature = "hk09_5g_phya1")]
     #[inline(never)]
     fn emit_phyb_breadcrumb(ce_dma: &mut CeDmaEngine, reply_eid: u8, desc_id: u32) {
-        let mut ev = [0u8; HTC_HDR_SIZE + 4 + 4 + 20];
-        write_htc_hdr_full(&mut ev, reply_eid);
-        write_u32_le(&mut ev, 8, WMI_MGMT_TX_COMPLETION_EVENTID);
-        write_u32_le(&mut ev, 12, tlv_hdr(WMI_TAG_MGMT_TX_COMPL_EVENT, 20));
-        write_u32_le(&mut ev, 16, desc_id);
-        write_u32_le(&mut ev, 20, 0);
-        write_u32_le(&mut ev, 24, 2); // valid 2.4 GHz pdev_id = 2 (ZERO WARN_ON!)
-        write_u32_le(&mut ev, 28, 0);
-        write_u32_le(&mut ev, 32, 0);
-        let _ = ce_dma.send_t2h(CE_WMI_T2H, &ev);
+        // Under Stage C (`experimental_ota_tx_1chain`), preserve the exact `mem_barrier()` +
+        // `50_000`-`cpu_pause()` inter-phase settle without emitting synthetic `msdu_id: 9000..`
+        // `WMI_MGMT_TX_COMPLETION_EVENTID` events that Linux `ath11k` logs as invalid `msdu_id`.
+        #[cfg(not(feature = "experimental_ota_tx_1chain"))]
+        {
+            let mut ev = [0u8; HTC_HDR_SIZE + 4 + 4 + 20];
+            write_htc_hdr_full(&mut ev, reply_eid);
+            write_u32_le(&mut ev, 8, WMI_MGMT_TX_COMPLETION_EVENTID);
+            write_u32_le(&mut ev, 12, tlv_hdr(WMI_TAG_MGMT_TX_COMPL_EVENT, 20));
+            write_u32_le(&mut ev, 16, desc_id);
+            write_u32_le(&mut ev, 20, 0);
+            write_u32_le(&mut ev, 24, 2); // valid 2.4 GHz pdev_id = 2 (ZERO WARN_ON!)
+            write_u32_le(&mut ev, 28, 0);
+            write_u32_le(&mut ev, 32, 0);
+            let _ = ce_dma.send_t2h(CE_WMI_T2H, &ev);
+        }
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        {
+            let _ = (ce_dma, reply_eid, desc_id);
+        }
         crate::smem::mem_barrier();
         let mut spin = 0u32;
         while spin < 50_000 {

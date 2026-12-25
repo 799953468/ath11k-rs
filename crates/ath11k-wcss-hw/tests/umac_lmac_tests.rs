@@ -875,6 +875,10 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
                                               // - `WIFITX_MPDU_START_E` (`+0x3c4 = paddr_hi`, `+0x3c8` has `mpdu_len<<4` + `seq<<18` + `bit[30]`,
                                               //   `+0x3cc = 0`, `+0x3d0 = 1 << 16`)
                                               // - `WIFITX_MPDU_QUEUE_EXT_E` (`+0x454 = seq_num`, `+0x458 = 1` mpdu_bitmap_lo)
+    assert_eq!(read_u32(0x208), 0xffff_ffff);
+    assert_eq!(read_u32(0x20c), 0x8002_ffff);
+    assert_eq!(read_u32(0x210), 0x5455_5274);
+    assert_eq!(read_u32(0x214), 0x0000_0070); // key_type = 7 (NO_CIPHER, stock 0x4b1ae2c4)
     assert_eq!(read_u32(0x25c), 0x00c0_0001);
     assert_eq!(read_u32(0x260), 0x0003_0003);
     assert_eq!(read_u32(0x2a8), 0x0000_0041);
@@ -912,6 +916,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(tx_io.last_write(0x0ca8_9278), Some(0x0000_7fff));
     assert_eq!(tx_io.last_write(0x0ca8_f008), Some(0x0014_0038));
     assert_eq!(tx_io.last_write(0x0ca9_e010), Some(0x0000_0000));
+    assert_eq!(tx_io.last_write(0x0caa_a26c), Some(0x0000_000f));
     assert_eq!(tx_io.last_write(0x0ca8_f038), Some(0x0000_ffff));
     assert_eq!(tx_io.last_write(0x0ca8_f050), Some(0x0b40_0000));
     assert_eq!(tx_io.last_write(0x0ca8_fd24), Some(0x0000_0fa0));

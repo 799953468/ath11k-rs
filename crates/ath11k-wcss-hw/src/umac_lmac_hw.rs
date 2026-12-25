@@ -2838,15 +2838,29 @@ pub fn build_hwsch_cmd_type2_tx(
     // +0x200: WIFISCH_WAIT_INSTR_E (tag=0x19c, len=0)
     write_u32_le_buf(out, 0x200, hw_tlv_header(0x19c, 0, 0));
 
-    // +0x204: WIFITX_PEER_ENTRY_E (tag=0x09a, len=52)
+    // +0x204: WIFITX_PEER_ENTRY_E (tag=0x09a, len=52, verified stock `0x4b1ae2c4..0x4b1ae360`):
+    // - word0 (`+0x208`): `mac_addr_a_31_0` (`ra[0..4]`)
+    // - word1 (`+0x20c`): `mac_addr_a_47_32` (`ra[4..6]`) | (`mac_addr_b_15_0` (`ta[0..2]`) << 16)
+    // - word2 (`+0x210`): `mac_addr_b_47_16` (`ta[2..6]`)
+    // - word3 (`+0x214`): `bits[7:4] = key_type = 7` (`0x70` = `NO_CIPHER`, stock `0x4b1ae2c4`!
+    //                     Note: `0` is WEP-40, NOT Open, and previously writing `ta_hi` here
+    //                     corrupted `key_type` / `use_ad_b` / `vlan` with AP MAC bytes!)
     write_u32_le_buf(out, 0x204, hw_tlv_header(0x09a, 52, 0));
     let (ra_lo, ra_hi) = pack_mac_addr_lo_hi(params.ra_mac);
     let (ta_lo, ta_hi) = pack_mac_addr_lo_hi(params.ta_mac);
     write_u32_le_buf(out, 0x208, ra_lo);
-    write_u32_le_buf(out, 0x208 + 0x04, ra_hi);
-    write_u32_le_buf(out, 0x208 + 0x08, ta_lo);
-    write_u32_le_buf(out, 0x208 + 0x0c, ta_hi);
-    write_u32_le_buf(out, 0x208 + 0x10, 0); // key_type = 0 (Open)
+    write_u32_le_buf(
+        out,
+        0x208 + 0x04,
+        (ra_hi & 0xffff) | ((ta_lo & 0xffff) << 16),
+    );
+    write_u32_le_buf(
+        out,
+        0x208 + 0x08,
+        ((ta_lo >> 16) & 0xffff) | ((ta_hi & 0xffff) << 16),
+    );
+    write_u32_le_buf(out, 0x208 + 0x0c, 0x0000_0070); // key_type = 7 (NO_CIPHER / Open)
+    write_u32_le_buf(out, 0x208 + 0x10, 0);
 
     // +0x23c: WIFIPCU_PPDU_SETUP_START_E (tag=0x097, len=44, verified stock `0x4b1b025c`,
     // `0x4b1b08ec..0x4b1b0940`, `0x4b1b0c40..0x4b1b0c84`):
@@ -4519,6 +4533,8 @@ impl TxPcuController {
         io.write32(wmac_base + 0x1e004, 0xffff_ffff);
         io.write32(wmac_base + 0x1e010, 0x0000_0000);
         io.rmw_keep(wmac_base + 0x1e014, 0xffff_0000, 0x0000_5dc0);
+        // Stock `0x4b199b30`: clear latched `HWSCH_R0_SCH_ERR_STATUS` (`WMAC + 0x2a26c` W1C `0xf`).
+        io.write32(wmac_base + 0x2a26c, 0x0000_000f);
         io.write32(wmac_base + 0x21054, 0xffff_ffff);
         io.rmw_keep(wmac_base + 0x21094, 0x7fff_feff, 1u32 << 8);
         io.write32(wmac_base + 0x18054, 0xffff_ffff);
