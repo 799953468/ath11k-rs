@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  workspace-linux:
+    name: Workspace (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: thumbv7m-none-eabi
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check no_std core crates
+        run: |
+          cargo check -p ath11k-format --no-default-features
+          cargo check -p ath11k-ipq-fw --no-default-features
+          cargo check -p ath11k-wcss-hw --no-default-features
+      - name: Run unit, protocol, simulator & memory-leak soak tests
+        run: |
+          cargo test -p ath11k-format --test unit_tests
+          cargo test -p ath11k-ipq-fw
+          cargo test -p ath11k-wcss-hw
+          cargo test -p ath11k-sim --test memleak_soak
+          cargo test -p ath11k-sim --test ota_sim_tests -- --skip binary_safety_audit_passes_for_dist
+      - name: Check bare-metal Cortex-M3 firmware (IPQ8074 & IPQ6018)
+        working-directory: firmware/m3-fw
+        run: |
+          cargo clippy --target thumbv7m-none-eabi --no-default-features --features ipq8074 -- -D warnings
+          cargo clippy --target thumbv7m-none-eabi --no-default-features --features ipq8074,cck_rx -- -D warnings
+          cargo clippy --target thumbv7m-none-eabi --no-default-features --features ipq6018 -- -D warnings
+
+  workspace-windows-gnu:
+    name: Workspace (Windows GNU)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+          components: clippy
+          targets: thumbv7m-none-eabi
+      - name: Build CLI with GNU toolchain
+        run: cargo build --release -p ath11k-cli
+      - name: Clippy workspace (Windows GNU)
+        run: cargo clippy --workspace --all-targets -- -D warnings

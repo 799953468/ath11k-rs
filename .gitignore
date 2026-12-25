@@ -1,0 +1,23 @@
+# Build outputs
+/target/
+**/target/
+firmware/*/out/
+
+# Generated / packed firmware images & proprietary vendor blobs (never commit)
+dist/
+firmware_blobs/
+unpacked/
+*.elf
+*.mdt
+*.b[0-9][0-9]
+*.bin
+
+# Logs, temporary & editor files
+*.log
+*.tmp
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

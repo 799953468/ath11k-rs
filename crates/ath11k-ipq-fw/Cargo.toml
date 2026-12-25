@@ -1,0 +1,12 @@
+[package]
+name = "ath11k-ipq-fw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "no_std Rust implementation of the Qualcomm IPQ8074 (hw2.0) and IPQ6018 (hw1.0) AHB ath11k firmware protocol stack and runtime simulator"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]

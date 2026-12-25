@@ -1,0 +1,14 @@
+[package]
+name = "ath11k-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI tool for inspecting, verifying, unpacking, repacking, and simulating Qualcomm ath11k IPQ firmware"
+
+[[bin]]
+name = "ath11k-fw"
+path = "src/main.rs"
+
+[dependencies]
+ath11k-format = { path = "../ath11k-format" }
+ath11k-ipq-fw = { path = "../ath11k-ipq-fw" }

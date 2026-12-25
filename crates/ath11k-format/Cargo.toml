@@ -1,0 +1,13 @@
+[package]
+name = "ath11k-format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Qualcomm ath11k firmware container (board-2.bin, firmware-2.bin, split ELF/MDT/MBN) parser, verifier, and packer"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }

@@ -1,0 +1,666 @@
+//! Comprehensive unit and end-to-end protocol tests for `ath11k-ipq-fw`.
+
+use ath11k_ipq_fw::boot::{
+    crc32, BootStage, BootStateMachine, FirmwareImageMeta, ELF_MACHINE_386, ELF_MACHINE_ARM,
+    ELF_MACHINE_HEXAGON,
+};
+use ath11k_ipq_fw::ce::CeSubsystem;
+use ath11k_ipq_fw::dp::{
+    DpEngine, HalReoDestRingDesc, HalTclDataCmd, HalWbmCompletionRingTx, TxReleaseStatus,
+};
+use ath11k_ipq_fw::error::FwError;
+use ath11k_ipq_fw::htc::{
+    HtcControlMsg, HtcCreditReport, HtcFrame, HtcTrailerRecord, HTC_ENDPOINT_CTRL,
+};
+use ath11k_ipq_fw::htt::{
+    HttEngine, HttH2tMessage, HttPpduStatsCfg, HttRxRingSelectionCfg, HttSringSetupCmd,
+    HttT2hMessage,
+};
+use ath11k_ipq_fw::hw::{
+    BusType, CeDirection, CeServiceId, HalRingType, HardwareProfile, HardwareTarget, CE_COUNT,
+};
+use ath11k_ipq_fw::qmi::{
+    build_bdf_download_req, QmiBdfFileType, QmiHeader, QmiPacket, QmiTlv,
+    QMI_WLANFW_BDF_DOWNLOAD_REQ_V01, QMI_WLANFW_MAX_DATA_SIZE_V01,
+};
+use ath11k_ipq_fw::runtime::IpqFirmware;
+use ath11k_ipq_fw::sim::{HostDriverSim, SimFirmwareInput};
+use ath11k_ipq_fw::srng::HalSrngRing;
+use ath11k_ipq_fw::wmi::{
+    build_wmi_init_cmd, build_wmi_mgmt_tx_send_cmd, build_wmi_pdev_set_param_cmd,
+    build_wmi_pdev_set_regdomain_cmd, build_wmi_peer_assoc_cmd, build_wmi_peer_create_cmd,
+    build_wmi_peer_delete_cmd, build_wmi_start_scan_cmd, build_wmi_vdev_create_cmd,
+    build_wmi_vdev_delete_cmd, build_wmi_vdev_down_cmd, build_wmi_vdev_start_cmd,
+    build_wmi_vdev_up_cmd, VdevLifecycle, WmiEngine, WmiPacket, WmiTlv, WmiVdevType,
+    WMI_MGMT_RX_EVENTID, WMI_MGMT_TX_COMPLETION_EVENTID, WMI_PEER_DELETE_RESP_EVENTID,
+    WMI_READY_EVENTID, WMI_SCAN_EVENTID, WMI_SERVICE_READY_EVENTID, WMI_SERVICE_READY_EXT_EVENTID,
+    WMI_VDEV_START_RESP_EVENTID,
+};
+
+#[test]
+fn hardware_profiles_match_ipq8074_and_ipq6018_specs() {
+    let ipq8074 = HardwareProfile::ipq8074_hw2();
+    assert_eq!(ipq8074.bus, BusType::Ahb);
+    assert_eq!(ipq8074.pdevs.len(), 3);
+    assert_eq!(ipq8074.ce_configs.len(), CE_COUNT);
+    assert_eq!(ipq8074.pdevs[0].he_caps.max_nss, 4);
+    assert_eq!(ipq8074.pdevs[0].he_caps.max_bandwidth_mhz, 160);
+    assert_eq!(
+        ipq8074.find_ce_for_service(CeServiceId::HtcCtrl, CeDirection::HostToTarget),
+        Some(0)
+    );
+    assert_eq!(
+        ipq8074.find_ce_for_service(CeServiceId::HtcCtrl, CeDirection::TargetToHost),
+        Some(1)
+    );
+    assert_eq!(
+        ipq8074.find_ce_for_service(CeServiceId::WmiControl, CeDirection::HostToTarget),
+        Some(3)
+    );
+    assert_eq!(
+        ipq8074.find_ce_for_service(CeServiceId::WmiControl, CeDirection::TargetToHost),
+        Some(2)
+    );
+    assert_eq!(
+        ipq8074.find_ce_for_service(CeServiceId::WmiControlMac2, CeDirection::HostToTarget),
+        Some(9)
+    );
+    assert_eq!(
+        ipq8074.find_ce_for_service(CeServiceId::HttDataMsg, CeDirection::HostToTarget),
+        Some(4)
+    );
+    assert_eq!(
+        ipq8074.find_ce_for_service(CeServiceId::Pktlog, CeDirection::TargetToHost),
+        Some(5)
+    );
+
+    let ipq6018 = HardwareProfile::ipq6018_hw1();
+    assert_eq!(ipq6018.bus, BusType::Ahb);
+    assert_eq!(ipq6018.pdevs.len(), 2);
+    assert_eq!(ipq6018.ce_configs.len(), CE_COUNT);
+    assert_eq!(ipq6018.pdevs[0].he_caps.max_nss, 2);
+    assert_eq!(ipq6018.pdevs[0].he_caps.max_bandwidth_mhz, 80);
+    assert_eq!(
+        ipq6018.find_ce_for_service(CeServiceId::WmiControlMac2, CeDirection::HostToTarget),
+        None
+    );
+}
+
+#[test]
+fn boot_state_machine_enforces_order_and_hash_verification() {
+    let mut sm = BootStateMachine::new(true);
+    assert_eq!(sm.stage(), BootStage::Cold);
+    assert!(matches!(sm.boot_m3(), Err(FwError::InvalidState { .. })));
+
+    let unverified_q6 = FirmwareImageMeta {
+        name: String::from("q6_fw.mdt"),
+        elf_machine: ELF_MACHINE_HEXAGON,
+        entry_point: 0x4B00_0000,
+        segment_count: 9,
+        total_size: 4_000_000,
+        hash_verified: false,
+        build_version: Some(String::from("WLAN.HK.2.9.0.1")),
+    };
+    let valid_m3_arm = FirmwareImageMeta {
+        name: String::from("m3_fw.mdt"),
+        elf_machine: ELF_MACHINE_ARM,
+        entry_point: 0,
+        segment_count: 3,
+        total_size: 300_000,
+        hash_verified: true,
+        build_version: None,
+    };
+
+    assert_eq!(
+        sm.load_mdt(unverified_q6, valid_m3_arm.clone(), None),
+        Err(FwError::HashVerificationFailed)
+    );
+
+    let verified_q6 = FirmwareImageMeta {
+        name: String::from("q6_fw.mdt"),
+        elf_machine: ELF_MACHINE_HEXAGON,
+        entry_point: 0x4B00_0000,
+        segment_count: 9,
+        total_size: 5_082_412,
+        hash_verified: true,
+        build_version: Some(String::from("WLAN.HK.2.9.0.1-02146-QCAHKSWPL_SILICONZ-1")),
+    };
+    let valid_m3_386 = FirmwareImageMeta {
+        name: String::from("m3_fw.mdt"),
+        elf_machine: ELF_MACHINE_386,
+        entry_point: 0,
+        segment_count: 3,
+        total_size: 327_964,
+        hash_verified: true,
+        build_version: None,
+    };
+
+    sm.load_mdt(verified_q6, valid_m3_386, None)
+        .expect("verified images should load");
+    assert_eq!(sm.stage(), BootStage::MdtLoaded);
+    sm.boot_m3().expect("M3 boot");
+    assert_eq!(sm.stage(), BootStage::M3Booted);
+    sm.boot_q6().expect("Q6 boot");
+    assert_eq!(sm.stage(), BootStage::Q6Booted);
+    sm.mark_qmi_ready().expect("QMI ready");
+    assert_eq!(sm.stage(), BootStage::QmiReady);
+    sm.enter_ftm_mode().expect("enter FTM");
+    assert_eq!(sm.stage(), BootStage::FtmMode);
+    sm.exit_wlan_mode().expect("exit FTM");
+    assert_eq!(sm.stage(), BootStage::QmiReady);
+    sm.enter_mission_mode().expect("enter Mission");
+    assert_eq!(sm.stage(), BootStage::MissionMode);
+    assert_eq!(
+        sm.build_version(),
+        Some("WLAN.HK.2.9.0.1-02146-QCAHKSWPL_SILICONZ-1")
+    );
+}
+
+#[test]
+fn qmi_wire_codec_round_trip_and_bdf_chunk_validation() {
+    let pkt = QmiPacket::request(
+        42,
+        QMI_WLANFW_BDF_DOWNLOAD_REQ_V01,
+        vec![
+            QmiTlv::from_u8(0x10, QmiBdfFileType::BoardData as u8),
+            QmiTlv::from_u32(0x11, 1024),
+            QmiTlv::from_u32(0x12, 0),
+            QmiTlv::from_u8(0x13, 1),
+            QmiTlv::new(0x14, vec![0xAB; 64]),
+        ],
+    );
+    let encoded = pkt.encode().expect("encode QMI");
+    let decoded = QmiPacket::decode(&encoded).expect("decode QMI");
+    assert_eq!(decoded.header, QmiHeader::decode(&encoded).expect("header"));
+    assert_eq!(decoded, pkt);
+
+    // Oversized BDF chunk must be rejected cleanly without panicking.
+    let mut fw = IpqFirmware::new(HardwareTarget::Ipq8074Hw2).expect("fw");
+    let input = SimFirmwareInput::synthetic(HardwareTarget::Ipq8074Hw2);
+    fw.load_firmware_images(input.q6_meta, input.m3_meta, None)
+        .expect("load");
+    fw.boot_m3().expect("m3");
+    fw.boot_q6().expect("q6");
+    fw.start_qmi_service().expect("qmi");
+
+    let oversized = vec![0x55u8; QMI_WLANFW_MAX_DATA_SIZE_V01 + 1];
+    let bad_req = build_bdf_download_req(1, QmiBdfFileType::BoardData, 8000, 0, false, &oversized)
+        .expect("build");
+    assert!(matches!(
+        fw.process_qmi_request(&bad_req),
+        Err(FwError::BufferOverflow { .. })
+    ));
+
+    // Verify CRC-32 standard test vector "123456789" == 0xCBF43926
+    assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+}
+
+#[test]
+fn srng_ring_wraparound_full_and_empty_behavior() {
+    let mut ring = HalSrngRing::new(1, HalRingType::TclData, 0, 16, 4, 0x5000_0000).expect("ring");
+    assert!(ring.is_empty());
+    assert_eq!(ring.usable_capacity(), 3);
+    assert_eq!(ring.free_slots(), 3);
+
+    for i in 0..3u8 {
+        ring.push_descriptor(&[i; 16]).expect("push");
+    }
+    assert!(ring.is_full());
+    assert_eq!(ring.occupancy(), 3);
+    assert_eq!(
+        ring.push_descriptor(&[9; 16]),
+        Err(FwError::RingFull { ring_id: 1 })
+    );
+
+    // Pop 2, push 2 more to exercise circular wrap-around
+    assert_eq!(ring.pop_descriptor().expect("pop 0"), vec![0u8; 16]);
+    assert_eq!(ring.pop_descriptor().expect("pop 1"), vec![1u8; 16]);
+    ring.push_descriptor(&[10; 16]).expect("wrap push 1");
+    ring.push_descriptor(&[11; 16]).expect("wrap push 2");
+    assert!(ring.is_full());
+    assert_eq!(ring.pop_descriptor().expect("pop 2"), vec![2u8; 16]);
+    assert_eq!(ring.pop_descriptor().expect("pop 10"), vec![10u8; 16]);
+    assert_eq!(ring.pop_descriptor().expect("pop 11"), vec![11u8; 16]);
+    assert!(ring.is_empty());
+    assert_eq!(
+        ring.pop_descriptor(),
+        Err(FwError::RingEmpty { ring_id: 1 })
+    );
+    assert_eq!(ring.total_pushed(), 5);
+    assert_eq!(ring.total_popped(), 5);
+}
+
+#[test]
+fn ce_subsystem_bidirectional_queues_and_direction_checks() {
+    let profile = HardwareProfile::ipq8074_hw2();
+    let mut ce = CeSubsystem::from_profile(&profile).expect("ce");
+    assert_eq!(ce.pipes().len(), 12);
+    assert_eq!(ce.active_pipe_count(), 8);
+
+    // CE0 is H2T
+    ce.host_send(0, vec![1, 2, 3, 4]).expect("ce0 h2t");
+    assert_eq!(ce.fw_recv(0).expect("ce0 fw recv"), Some(vec![1, 2, 3, 4]));
+    assert!(matches!(
+        ce.fw_send(0, vec![1]),
+        Err(FwError::InvalidCopyEngine(0))
+    ));
+
+    // CE2 is T2H
+    ce.fw_send(2, vec![9, 8, 7]).expect("ce2 t2h");
+    assert_eq!(ce.host_recv(2).expect("ce2 host recv"), Some(vec![9, 8, 7]));
+    assert!(matches!(
+        ce.host_send(2, vec![1]),
+        Err(FwError::InvalidCopyEngine(2))
+    ));
+
+    // CE6 is Reserved
+    assert!(matches!(
+        ce.host_send(6, vec![1]),
+        Err(FwError::InvalidCopyEngine(6))
+    ));
+}
+
+#[test]
+fn htc_frame_with_credit_and_lookahead_trailers_round_trips() {
+    let frame = HtcFrame::new(
+        2,
+        0,
+        b"WMI-PAYLOAD-BYTES".to_vec(),
+        vec![
+            HtcTrailerRecord::CreditReport(vec![HtcCreditReport {
+                endpoint_id: 2,
+                credits: 4,
+            }]),
+            HtcTrailerRecord::Lookahead([0x11, 0x22, 0x33, 0x44]),
+        ],
+    );
+    let encoded = frame.encode().expect("encode htc");
+    let decoded = HtcFrame::decode(&encoded).expect("decode htc");
+    assert_eq!(decoded.header.endpoint_id, 2);
+    assert_eq!(decoded.payload, b"WMI-PAYLOAD-BYTES");
+    assert_eq!(decoded.trailers.len(), 2);
+
+    // EP0 control message round-trip
+    let ctrl = HtcControlMsg::ConnectService {
+        service_id: CeServiceId::WmiControl.as_u16(),
+        conn_flags: 0x0001,
+        metadata: vec![0xAA, 0xBB],
+    };
+    let ctrl_frame = HtcFrame::new(HTC_ENDPOINT_CTRL, 0, ctrl.encode(), Vec::new());
+    let ctrl_bytes = ctrl_frame.encode().expect("encode ep0");
+    let decoded_ctrl_frame = HtcFrame::decode(&ctrl_bytes).expect("decode ep0");
+    assert_eq!(
+        HtcControlMsg::decode(&decoded_ctrl_frame.payload).expect("decode msg"),
+        ctrl
+    );
+}
+
+#[test]
+fn wmi_tlv_codec_and_full_vdev_peer_lifecycle() {
+    let raw_pkt = WmiPacket::new(
+        0x3000,
+        vec![
+            WmiTlv::new(0x0001, vec![1, 2, 3]), // 3 bytes -> padded to 4 on wire
+            WmiTlv::new(0x0003, vec![9, 8, 7, 6, 5]),
+        ],
+    );
+    let bytes = raw_pkt.encode().expect("encode wmi");
+    let decoded = WmiPacket::decode(&bytes).expect("decode wmi");
+    assert_eq!(decoded, raw_pkt);
+
+    let profile = HardwareProfile::ipq8074_hw2();
+    let mut wmi = WmiEngine::new(&profile, profile.default_base_mac);
+
+    let sr_evts = wmi.generate_service_ready_events().expect("service ready");
+    assert_eq!(sr_evts.len(), 2);
+    assert_eq!(
+        WmiPacket::decode(&sr_evts[0]).expect("sr").header.cmd_id,
+        WMI_SERVICE_READY_EVENTID
+    );
+    assert_eq!(
+        WmiPacket::decode(&sr_evts[1]).expect("sre").header.cmd_id,
+        WMI_SERVICE_READY_EXT_EVENTID
+    );
+
+    let ready = wmi
+        .handle_command(&build_wmi_init_cmd(16, 128).expect("init"))
+        .expect("handle init");
+    assert_eq!(
+        WmiPacket::decode(&ready[0]).expect("ready").header.cmd_id,
+        WMI_READY_EVENTID
+    );
+    assert!(wmi.initialized);
+
+    wmi.handle_command(&build_wmi_pdev_set_regdomain_cmd(0, 0x3A, 0x3A, *b"US").expect("rd"))
+        .expect("regdomain");
+    wmi.handle_command(&build_wmi_pdev_set_param_cmd(0, 7, 23).expect("param"))
+        .expect("param");
+    assert_eq!(wmi.pdevs[0].country_alpha2, *b"US");
+    assert_eq!(wmi.pdevs[0].params.get(&7), Some(&23));
+
+    let mac = [0x00, 0x03, 0x7f, 0xaa, 0xbb, 0x01];
+    let peer_mac = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
+
+    wmi.handle_command(&build_wmi_vdev_create_cmd(0, WmiVdevType::Ap, 0, mac).expect("create"))
+        .expect("vdev create");
+    let start_evts = wmi
+        .handle_command(&build_wmi_vdev_start_cmd(0, 5745, 160).expect("start"))
+        .expect("vdev start");
+    assert_eq!(
+        WmiPacket::decode(&start_evts[0])
+            .expect("start resp")
+            .header
+            .cmd_id,
+        WMI_VDEV_START_RESP_EVENTID
+    );
+    wmi.handle_command(&build_wmi_vdev_up_cmd(0, 0, mac).expect("up"))
+        .expect("vdev up");
+    assert_eq!(
+        wmi.vdevs.get(&0).expect("vdev").lifecycle,
+        VdevLifecycle::Up
+    );
+
+    wmi.handle_command(&build_wmi_peer_create_cmd(0, peer_mac).expect("pc"))
+        .expect("peer create");
+    wmi.handle_command(&build_wmi_peer_assoc_cmd(0, peer_mac, 5, true, 4).expect("pa"))
+        .expect("peer assoc");
+    let peer = wmi.find_peer(0, peer_mac).expect("peer exists");
+    assert!(peer.associated);
+    assert!(peer.he_enabled);
+    assert_eq!(peer.max_nss, 4);
+
+    let scan_evts = wmi
+        .handle_command(&build_wmi_start_scan_cmd(1, 0, 5745).expect("scan"))
+        .expect("start scan");
+    assert_eq!(scan_evts.len(), 3);
+    assert_eq!(
+        WmiPacket::decode(&scan_evts[0]).expect("s0").header.cmd_id,
+        WMI_SCAN_EVENTID
+    );
+    assert_eq!(
+        WmiPacket::decode(&scan_evts[1]).expect("s1").header.cmd_id,
+        WMI_MGMT_RX_EVENTID
+    );
+    assert_eq!(
+        WmiPacket::decode(&scan_evts[2]).expect("s2").header.cmd_id,
+        WMI_SCAN_EVENTID
+    );
+
+    let mgmt_evts = wmi
+        .handle_command(&build_wmi_mgmt_tx_send_cmd(0, 99, &[0x80; 32]).expect("mgmt"))
+        .expect("mgmt tx");
+    assert_eq!(
+        WmiPacket::decode(&mgmt_evts[0]).expect("mc").header.cmd_id,
+        WMI_MGMT_TX_COMPLETION_EVENTID
+    );
+
+    let del_peer_evts = wmi
+        .handle_command(&build_wmi_peer_delete_cmd(0, peer_mac).expect("pd"))
+        .expect("peer delete");
+    assert_eq!(
+        WmiPacket::decode(&del_peer_evts[0])
+            .expect("pdr")
+            .header
+            .cmd_id,
+        WMI_PEER_DELETE_RESP_EVENTID
+    );
+    assert!(wmi.find_peer(0, peer_mac).is_none());
+
+    wmi.handle_command(&build_wmi_vdev_down_cmd(0).expect("down"))
+        .expect("vdev down");
+    assert_eq!(
+        wmi.vdevs.get(&0).expect("vdev").lifecycle,
+        VdevLifecycle::Down
+    );
+    wmi.handle_command(&build_wmi_vdev_delete_cmd(0).expect("del"))
+        .expect("vdev delete");
+    assert!(wmi.vdevs.is_empty());
+}
+
+#[test]
+fn htt_and_dp_descriptors_and_packet_loopback() {
+    let profile = HardwareProfile::ipq6018_hw1();
+    let mut htt = HttEngine::new(&profile);
+
+    let ver_reply = htt
+        .handle_h2t_message(&HttH2tMessage::VersionReq.encode())
+        .expect("ver")
+        .expect("reply");
+    assert_eq!(
+        HttT2hMessage::decode(&ver_reply).expect("decode ver"),
+        HttT2hMessage::VersionConf {
+            major: 3,
+            minor: 54
+        }
+    );
+
+    let sring_cmd = HttH2tMessage::SringSetup(HttSringSetupCmd {
+        pdev_id: 0,
+        ring_type: HalRingType::TclData,
+        ring_id: 0x0100,
+        base_paddr: 0x5000_0000,
+        ring_size: 128,
+        entry_size: 28,
+        intr_batch_counter_th: 8,
+        intr_timer_th_us: 250,
+    });
+    assert!(htt
+        .handle_h2t_message(&sring_cmd.encode())
+        .expect("sring")
+        .is_none());
+    assert!(htt.configured_srings.contains_key(&0x0100));
+
+    let rx_sel = HttH2tMessage::RxRingSelectionCfg(HttRxRingSelectionCfg {
+        pdev_id: 0,
+        ring_id: 0x0300,
+        tlv_filter_flags: 0xFFFF,
+        pkt_offset: 64,
+        header_offset: 16,
+        mpdu_start_offset: 24,
+        msdu_end_offset: 40,
+        rx_pkt_tlv_size: 128,
+    });
+    assert!(htt
+        .handle_h2t_message(&rx_sel.encode())
+        .expect("rx sel")
+        .is_none());
+
+    let ppdu = HttH2tMessage::PpduStatsCfg(HttPpduStatsCfg {
+        pdev_mask: 0x03,
+        stats_type_mask: 0x3FF,
+    });
+    assert!(htt
+        .handle_h2t_message(&ppdu.encode())
+        .expect("ppdu")
+        .is_none());
+
+    // Descriptor round-trip checks
+    let tcl = HalTclDataCmd {
+        buf_addr: 0x8000_1000,
+        desc_id: 7,
+        vdev_id: 0,
+        pdev_id: 0,
+        tid: 2,
+        encrypt_type: 1,
+        data_len: 100,
+        dst_mac: [1, 2, 3, 4, 5, 6],
+        loopback_rx: true,
+    };
+    assert_eq!(HalTclDataCmd::decode(&tcl.encode()).expect("tcl"), tcl);
+
+    let wbm = HalWbmCompletionRingTx {
+        desc_id: 7,
+        status: TxReleaseStatus::Acked,
+        vdev_id: 0,
+        tid: 2,
+        tx_rate_mcs: 11,
+        tx_nss: 2,
+        ack_rssi: -39,
+        data_len: 100,
+        ppdu_id: 55,
+    };
+    assert_eq!(
+        HalWbmCompletionRingTx::decode(&wbm.encode()).expect("wbm"),
+        wbm
+    );
+
+    let reo = HalReoDestRingDesc {
+        buf_addr: 0x8000_2000,
+        desc_id: 1,
+        vdev_id: 0,
+        pdev_id: 0,
+        tid: 2,
+        rate_mcs: 11,
+        peer_id: 1,
+        channel_freq_mhz: 5180,
+        data_len: 100,
+        nss: 2,
+        rssi_dbm: -42,
+        rx_flags: 1,
+    };
+    assert_eq!(HalReoDestRingDesc::decode(&reo.encode()).expect("reo"), reo);
+
+    // Invalid vdev TX must produce InvalidVdev WBM completion rather than crashing
+    let mut dp = DpEngine::from_profile(&profile).expect("dp");
+    let mut wmi = WmiEngine::new(&profile, profile.default_base_mac);
+    dp.host_enqueue_tx(0, tcl, vec![0xAA; 100])
+        .expect("enqueue");
+    let stats = dp.fw_process_tx_rings(&mut wmi).expect("process");
+    assert_eq!(stats.tx_processed, 1);
+    assert_eq!(stats.tx_dropped, 1);
+    let comps = dp.host_poll_tx_completions(0).expect("poll");
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0].status, TxReleaseStatus::InvalidVdev);
+}
+
+#[test]
+fn full_end_to_end_bringup_ipq8074_hw2() {
+    let input = SimFirmwareInput::synthetic(HardwareTarget::Ipq8074Hw2);
+    let expected_bdf_len = input.bdf_bytes.len();
+    let expected_regdb_len = input.regdb_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
+    let expected_frames = input.test_data_frames;
+
+    let (fw, report) =
+        HostDriverSim::run_full_bringup(HardwareTarget::Ipq8074Hw2, input).expect("IPQ8074 sim");
+
+    assert_eq!(report.target_name, "IPQ8074 hw2.0");
+    assert_eq!(report.final_boot_stage, BootStage::MissionMode);
+    assert_eq!(report.qmi_mem_segments_allocated, 4);
+    assert_eq!(report.bdf_total_bytes, expected_bdf_len);
+    assert!(report.bdf_chunks_transferred >= 20);
+    assert_eq!(report.regdb_total_bytes, expected_regdb_len);
+    assert!(report.cold_boot_cal_completed);
+    assert_eq!(report.ce_pipes_configured, 8);
+    assert_eq!(report.htc_endpoints_connected.len(), 4);
+    assert!(report.wmi_service_ready_received);
+    assert!(report.wmi_service_ready_ext_received);
+    assert!(report.wmi_ready_received);
+    assert_eq!(report.pdevs_discovered, 3);
+    assert_eq!(report.vdevs_created, 1);
+    assert_eq!(report.peers_associated, 1);
+    assert_eq!(report.scan_events_received, 2);
+    assert_eq!(report.bss_beacons_received, 1);
+    assert_eq!(report.mgmt_tx_completions, 1);
+    assert_eq!(report.htt_version, (3, 58));
+    assert!(report.htt_srings_configured >= 20);
+    assert_eq!(report.dp_tx_submitted, expected_frames);
+    assert_eq!(report.dp_tx_completed, expected_frames);
+    assert_eq!(report.dp_rx_received, expected_frames);
+
+    let snap = fw.snapshot();
+    assert_eq!(snap.boot_stage, BootStage::MissionMode);
+    assert_eq!(snap.total_tx_packets, expected_frames as u64);
+    assert_eq!(snap.total_rx_packets, expected_frames as u64);
+}
+
+#[test]
+fn full_end_to_end_bringup_ipq6018_hw1() {
+    let input = SimFirmwareInput::synthetic(HardwareTarget::Ipq6018Hw1);
+    let expected_frames = input.test_data_frames;
+
+    let (fw, report) =
+        HostDriverSim::run_full_bringup(HardwareTarget::Ipq6018Hw1, input).expect("IPQ6018 sim");
+
+    assert_eq!(report.target_name, "IPQ6018 hw1.0");
+    assert_eq!(report.final_boot_stage, BootStage::MissionMode);
+    assert_eq!(report.qmi_mem_segments_allocated, 4);
+    assert!(report.bdf_chunks_transferred >= 10);
+    assert!(report.cold_boot_cal_completed);
+    assert_eq!(report.ce_pipes_configured, 7);
+    assert_eq!(report.htc_endpoints_connected.len(), 3);
+    assert!(report.wmi_service_ready_received);
+    assert!(report.wmi_service_ready_ext_received);
+    assert!(report.wmi_ready_received);
+    assert_eq!(report.pdevs_discovered, 2);
+    assert_eq!(report.vdevs_created, 1);
+    assert_eq!(report.peers_associated, 1);
+    assert_eq!(report.htt_version, (3, 54));
+    assert_eq!(report.dp_tx_completed, expected_frames);
+    assert_eq!(report.dp_rx_received, expected_frames);
+
+    let peer = fw
+        .wmi()
+        .find_peer(0, [0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x01])
+        .expect("peer counters");
+    assert_eq!(peer.tx_frames, expected_frames as u64);
+    assert_eq!(peer.rx_frames, expected_frames as u64);
+}
+
+#[test]
+fn malformed_wire_buffers_return_clean_errors_without_panicking() {
+    assert!(matches!(
+        QmiPacket::decode(&[0x00, 0x01]),
+        Err(FwError::BufferTooShort { .. })
+    ));
+    assert!(matches!(
+        HtcFrame::decode(&[0x00, 0x02, 0x04, 0x00, 0x10, 0x00, 0x00, 0x00, 1, 2, 3, 4]),
+        Err(FwError::HtcProtocolError(_))
+    ));
+    assert!(matches!(
+        WmiPacket::decode(&[0x01, 0x00]),
+        Err(FwError::BufferTooShort { .. })
+    ));
+    assert!(matches!(
+        HttH2tMessage::decode(&[0xFF, 0x00, 0x00, 0x00]),
+        Err(FwError::HttProtocolError(_))
+    ));
+    assert!(matches!(
+        HalTclDataCmd::decode(&[0u8; 8]),
+        Err(FwError::BufferTooShort { .. })
+    ));
+}
+
+#[test]
+fn qmi_ftm_mode_and_out_of_order_bdf_rejection() {
+    use ath11k_ipq_fw::qmi::{build_indication_register_req, build_wlan_mode_req, QmiWlanMode};
+
+    let mut fw = IpqFirmware::new(HardwareTarget::Ipq6018Hw1).expect("fw");
+    let input = SimFirmwareInput::synthetic(HardwareTarget::Ipq6018Hw1);
+    fw.load_firmware_images(input.q6_meta, input.m3_meta, None)
+        .expect("load");
+    fw.boot_m3().expect("m3");
+    fw.boot_q6().expect("q6");
+    fw.start_qmi_service().expect("qmi");
+
+    let reg = build_indication_register_req(1).expect("reg");
+    fw.process_qmi_request(&reg).expect("register ind");
+
+    // Out-of-order BDF segment (seg_id=2 before seg_id=0) must fail cleanly
+    let bad_seg =
+        build_bdf_download_req(2, QmiBdfFileType::BoardData, 100, 2, false, &[1, 2, 3, 4])
+            .expect("bad seg");
+    assert!(matches!(
+        fw.process_qmi_request(&bad_seg),
+        Err(FwError::QmiProtocolError { .. })
+    ));
+
+    // Enter FTM mode -> Exit back to QmiReady
+    let ftm_req = build_wlan_mode_req(3, QmiWlanMode::Ftm).expect("ftm");
+    let reply = fw.process_qmi_request(&ftm_req).expect("enter ftm");
+    assert_eq!(reply.indications.len(), 1);
+    assert_eq!(fw.boot_stage(), BootStage::FtmMode);
+
+    let off_req = build_wlan_mode_req(4, QmiWlanMode::Off).expect("off");
+    fw.process_qmi_request(&off_req).expect("exit ftm");
+    assert_eq!(fw.boot_stage(), BootStage::QmiReady);
+}

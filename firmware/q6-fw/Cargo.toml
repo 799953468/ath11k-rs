@@ -1,0 +1,39 @@
+[workspace]
+
+[package]
+name = "ath11k-q6-fw"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Bare-metal Qualcomm Hexagon QDSP6v55 Rust firmware for IPQ8074 (hw2.0) and IPQ6018 (hw1.0)"
+
+[features]
+default = ["ipq8074"]
+ipq8074 = ["dep:ath11k-wcss-hw"]
+ipq6018 = []
+# Opt-in Step 1 (OFF by default): DBS-safe PHYA0 wake + zero-PA passive RX-only bring-up
+# strictly after WMI_VDEV_UP and strictly inside 0x4b94_8000..=0x4b97_ffff (zero NSS conflict).
+safe_passive_rx = []
+# Opt-in HK09 (0x0292, QNAP 301w) 5 GHz QCN5054 bring-up via PHYA1 (0x0c60_0000):
+# boots M3 on PHYA0+PHYA1+PHYB, pulses WCMN+0x002c bit[1], wakes PHYA1 QCN5054,
+# and loads Zero-PA 5 GHz 160 MHz RX BB (PHYA0+PHYA1) + RFA (PHYA1) INI.
+hk09_5g_phya1 = ["safe_passive_rx"]
+# Opt-in Step 2B (OFF by default): adds single-chain (chain 0) <=10 dBm BDF-calibrated HWSCH
+# Beacon/Mgmt TX on top of safe_passive_rx strictly after WMI_VDEV_UP.
+experimental_ota_tx_1chain = ["safe_passive_rx"]
+# Legacy opt-in (OFF by default): aggressive uncalibrated OTA RF/HWSCH/RXDMA0/TXTD DMA arming.
+experimental_ota_rf = []
+
+[dependencies]
+ath11k-ipq-fw = { path = "../../crates/ath11k-ipq-fw", default-features = false }
+ath11k-wcss-hw = { path = "../../crates/ath11k-wcss-hw", default-features = false, optional = true }
+
+[profile.dev]
+opt-level = "s"
+panic = "abort"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+codegen-units = 1
+debug = false

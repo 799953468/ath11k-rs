@@ -1,0 +1,12 @@
+[package]
+name = "ath11k-wcss-hw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "no_std Qualcomm IPQ8074 (Hawkeye hw2.0) WCSS hardware register definitions, CE/SRNG DMA descriptors, M3 IPC layout, NSS offload contract, and 128 KiB BDF TLV parser"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]

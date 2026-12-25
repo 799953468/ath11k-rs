@@ -1,0 +1,636 @@
+//! Unit tests for IPQ8074 UMAC data-path (`TQM`, `TCL`, `REO`, `WBM`, `UMCMN`, `RXDMA0/1`)
+//! and LMAC hardware MAC (`HWSCH`, `PDG`, `RXPCU`, `TXPCU`, `CRYPTO`, `RXOLE`, `TXOLE`) drivers.
+
+extern crate std;
+
+use std::collections::BTreeMap;
+use std::vec::Vec;
+
+use ath11k_wcss_hw::lmac::WmacId;
+use ath11k_wcss_hw::umac_lmac_hw::{
+    build_hwsch_cmd_type2_tx, drain_hwsch_status_ring, hw_tlv_header, init_umac_datapath,
+    pack_mac_addr_lo_hi, parse_rxdma_local_pkt_buffer, reo_reg, rx_local_pkt_off, tcl_reg, tqm_reg,
+    unpack_mac_addr_lo_hi, wbm_umcmn_reg, CryptoController, FesResponseType, HwCipherType,
+    HwPeerEntry, HwschController, HwschSchedulerCmd, HwschTxFrameParams, OleTranslationMode,
+    PdgFesBuilder, PdgFesSetupDesc, PpduBw, PpduPktType, RegIo, ReoController, RxFwDestDesc,
+    RxLocalPktSrcDesc, RxOleController, RxPcuController, RxdmaController, RxdmaRingConfig,
+    RxdmaRingKind, TclController, TqmController, TsfTimerId, TxOleController, TxPcuController,
+    WbmController, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+};
+use ath11k_wcss_hw::HwError;
+
+/// Mock MMIO bus that records every write and supports programmed readback.
+struct MockRegIo {
+    regs: BTreeMap<u32, u32>,
+    writes: Vec<(u32, u32)>,
+}
+
+impl MockRegIo {
+    fn new() -> Self {
+        Self {
+            regs: BTreeMap::new(),
+            writes: Vec::new(),
+        }
+    }
+
+    fn preload(&mut self, addr: u32, val: u32) {
+        self.regs.insert(addr, val);
+    }
+
+    fn was_written(&self, addr: u32) -> bool {
+        let mut i = 0usize;
+        while i < self.writes.len() {
+            if self.writes[i].0 == addr {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn last_write(&self, addr: u32) -> Option<u32> {
+        let mut found = None;
+        let mut i = 0usize;
+        while i < self.writes.len() {
+            if self.writes[i].0 == addr {
+                found = Some(self.writes[i].1);
+            }
+            i += 1;
+        }
+        found
+    }
+}
+
+impl RegIo for MockRegIo {
+    fn read32(&self, phys_addr: u32) -> u32 {
+        *self.regs.get(&phys_addr).unwrap_or(&0)
+    }
+
+    fn write32(&mut self, phys_addr: u32, value: u32) {
+        self.regs.insert(phys_addr, value);
+        self.writes.push((phys_addr, value));
+    }
+
+    fn barrier(&self) {}
+}
+
+/// Separate stateful mock for testing bounded polling registers that decrement on read.
+struct PollingMockIo {
+    regs: BTreeMap<u32, u32>,
+    poll_reads: core::cell::Cell<u32>,
+    clear_on_read_count: u32,
+    poll_addr: u32,
+}
+
+impl PollingMockIo {
+    fn new(poll_addr: u32, clear_on_read_count: u32) -> Self {
+        Self {
+            regs: BTreeMap::new(),
+            poll_reads: core::cell::Cell::new(0),
+            clear_on_read_count,
+            poll_addr,
+        }
+    }
+}
+
+impl RegIo for PollingMockIo {
+    fn read32(&self, phys_addr: u32) -> u32 {
+        let val = *self.regs.get(&phys_addr).unwrap_or(&0);
+        if phys_addr == self.poll_addr {
+            let count = self.poll_reads.get().saturating_add(1);
+            self.poll_reads.set(count);
+            if count >= self.clear_on_read_count {
+                return val & !1u32;
+            }
+        }
+        val
+    }
+
+    fn write32(&mut self, phys_addr: u32, value: u32) {
+        self.regs.insert(phys_addr, value);
+    }
+
+    fn barrier(&self) {}
+}
+
+#[test]
+fn hw_peer_entry_layout_and_ciphers_match_ipq8074() {
+    assert_eq!(core::mem::size_of::<HwPeerEntry>(), 128);
+    assert_eq!(core::mem::align_of::<HwPeerEntry>(), 8);
+    assert_eq!(HwCipherType::Open as u8, 0);
+    assert_eq!(HwCipherType::Ccmp128 as u8, 7);
+    assert_eq!(HwCipherType::Ccmp256 as u8, 8);
+    assert_eq!(HwCipherType::Gcmp128 as u8, 9);
+    assert_eq!(HwCipherType::Gcmp256 as u8, 10);
+
+    assert_eq!(HwCipherType::from_wmi_cipher(0), Some(HwCipherType::Open));
+    assert_eq!(
+        HwCipherType::from_wmi_cipher(4),
+        Some(HwCipherType::Ccmp128)
+    );
+    assert_eq!(
+        HwCipherType::from_wmi_cipher(8),
+        Some(HwCipherType::Gcmp128)
+    );
+    assert_eq!(
+        HwCipherType::from_wmi_cipher(9),
+        Some(HwCipherType::Gcmp256)
+    );
+
+    let mac = [0x02, 0x80, 0x74, 0x52, 0x55, 0x54];
+    let mut entry = HwPeerEntry::new_open(mac, 1, 7, 0x0123, 0x0456);
+    assert_eq!(entry.peer_mac, mac);
+    assert_eq!(entry.vdev_id, 1);
+    assert_eq!(entry.sw_peer_id, 7);
+    assert_eq!(entry.ast_idx, 0x0123);
+    assert_eq!(entry.ast_hash, 0x0456);
+    assert_eq!(entry.key_type, HwCipherType::Open as u8);
+
+    // Install WPA2 AES-CCMP-128 key (16 bytes).
+    let ccmp_key = [0xabu8; 16];
+    let res = entry.install_key(HwCipherType::Ccmp128, 0, true, &ccmp_key);
+    assert!(res.is_ok());
+    assert_eq!(entry.key_type, 7);
+    assert_eq!(&entry.key[..16], &ccmp_key);
+    assert_eq!(&entry.key[16..], &[0u8; 16]);
+    assert_eq!(entry.tx_pn[0], 1);
+    assert_ne!(entry.flags & HwPeerEntry::FLAG_PAIRWISE, 0);
+
+    // Install WPA3 AES-GCMP-256 key (32 bytes).
+    let gcmp_key = [0x5cu8; 32];
+    let res2 = entry.install_key(HwCipherType::Gcmp256, 2, false, &gcmp_key);
+    assert!(res2.is_ok());
+    assert_eq!(entry.key_type, 10);
+    assert_eq!(entry.key_id, 2);
+    assert_eq!(entry.key, gcmp_key);
+    assert_eq!(entry.flags & HwPeerEntry::FLAG_PAIRWISE, 0);
+
+    // Wrong key length must fail cleanly without panicking.
+    let bad = entry.install_key(HwCipherType::Ccmp128, 0, true, &[0u8; 8]);
+    assert_eq!(
+        bad,
+        Err(HwError::InvalidLength {
+            expected: 16,
+            actual: 8,
+        })
+    );
+}
+
+#[test]
+fn umac_and_wmac_physical_addresses_match_re_map() {
+    assert_eq!(TqmController::phys_base(), 0x0ca3_c000);
+    assert_eq!(TqmController::reg(tqm_reg::TX_COMP_ROUTING), 0x0ca3_c4e0);
+    assert_eq!(TqmController::reg(tqm_reg::AGING_TIMER_CTRL), 0x0ca3_c530);
+
+    assert_eq!(TclController::phys_base(), 0x0ca4_4000);
+    assert_eq!(TclController::reg(tcl_reg::AST_BASE_ADDR_LSB), 0x0ca4_4864);
+    assert_eq!(TclController::reg(tcl_reg::AST_BASE_ADDR_MSB), 0x0ca4_4868);
+    assert_eq!(
+        TclController::reg(tcl_reg::AST_HASH_ENTRY_COUNT),
+        0x0ca4_486c
+    );
+    assert_eq!(TclController::reg(tcl_reg::AST_HASH_SEED), 0x0ca4_4870);
+
+    assert_eq!(ReoController::phys_base(), 0x0ca3_8000);
+    assert_eq!(ReoController::reg(reo_reg::QDESC_LUT_BASE0), 0x0ca3_867c);
+    assert_eq!(WbmController::phys_base(), 0x0ca3_4000);
+    assert_eq!(WbmController::umcmn_reg(0x0080), 0x0ca4_0080);
+
+    // Verify all 3 WMAC instances (`0x0ca8_0000`, `0x0cac_0000`, `0x0cb0_0000`).
+    let macs = [
+        (WmacId::Wmac0, 0x0ca8_0000u32),
+        (WmacId::Wmac1, 0x0cac_0000u32),
+        (WmacId::Wmac2, 0x0cb0_0000u32),
+    ];
+    let mut i = 0usize;
+    while i < macs.len() {
+        let (mac, base) = macs[i];
+        let rxdma = RxdmaController::new(mac);
+        assert_eq!(rxdma.rxdma0_base(), base + 0x0000_6000);
+        assert_eq!(rxdma.rxdma1_base(), base + 0x0003_6000);
+        assert_eq!(
+            rxdma.ring_r0_base_lsb(RxdmaRingKind::RemotePktBuf),
+            base + 0x0000_60e0
+        );
+        assert_eq!(
+            rxdma.ring_r2_hp_tp(RxdmaRingKind::RemotePktBuf),
+            (base + 0x0000_8010, base + 0x0000_8014)
+        );
+        assert_eq!(
+            rxdma.ring_r0_base_lsb(RxdmaRingKind::MonitorDest),
+            base + 0x0003_62bc
+        );
+        assert_eq!(
+            rxdma.ring_r2_hp_tp(RxdmaRingKind::MonitorDest),
+            (base + 0x0003_8038, base + 0x0003_803c)
+        );
+        assert_eq!(
+            rxdma.ring_r0_base_lsb(RxdmaRingKind::FwDest),
+            base + 0x0000_6314
+        );
+        assert_eq!(
+            rxdma.ring_r2_hp_tp(RxdmaRingKind::FwDest),
+            (base + 0x0000_8040, base + 0x0000_8044)
+        );
+
+        let hwsch = HwschController::new(mac);
+        assert_eq!(hwsch.phys_base(), base + 0x0002_a000);
+        assert_eq!(
+            hwsch.fes_ring_addrs(0),
+            Ok((base + 0x0002_c468, base + 0x0002_c46c))
+        );
+        assert_eq!(
+            hwsch.fes_ring_addrs(15),
+            Ok((base + 0x0002_c4e0, base + 0x0002_c4e4))
+        );
+        assert_eq!(hwsch.fes_ring_addrs(16), Err(HwError::InvalidRingIndex(16)));
+
+        let rxpcu = RxPcuController::new(mac);
+        assert_eq!(rxpcu.phys_base(), base + 0x0000_c000);
+        assert_eq!(rxpcu.mcmn_active_reg(), base + 0x0000_a054);
+
+        let txpcu = TxPcuController::new(mac);
+        assert_eq!(txpcu.phys_base(), base + 0x0000_f000);
+        assert_eq!(txpcu.ampi_enable_reg(), base + 0x0001_2000);
+
+        let crypto = CryptoController::new(mac);
+        assert_eq!(crypto.phys_base(), base + 0x0002_7000);
+
+        let rxole = RxOleController::new(mac);
+        assert_eq!(rxole.phys_base(), base + 0x0001_5000);
+
+        let txole = TxOleController::new(mac);
+        assert_eq!(txole.phys_base(), base + 0x0001_e000);
+        i += 1;
+    }
+}
+
+#[test]
+fn init_umac_datapath_runs_exact_sequence_and_preserves_host_reo_regs() {
+    let mut io = MockRegIo::new();
+
+    // Simulate host-configured REO aging bits in REO+0x0000 and active REO2SW1 / WBM2SW0 rings.
+    io.preload(ReoController::reg(reo_reg::GEN_ENABLE), 0x0000_000c);
+    io.preload(ReoController::reg(0x02a0), 0x0001_0000); // REO2SW1 non-zero size
+    io.preload(ReoController::reg(0x04b0), 0x0000_8000); // REO_CMD non-zero size
+    io.preload(WbmController::reg(0x012c), 0x0001_0000); // WBM2TQM
+    io.preload(WbmController::reg(0x05a4), 0x0001_0000); // TQM2WBM
+    io.preload(WbmController::reg(0x0914), 0x0001_0000); // WBM2SW0
+    io.preload(TclController::reg(tcl_reg::RING_STATUS_POLL), 1);
+    io.preload(TqmController::reg(tqm_reg::FLOW_QUEUE_CTRL), 1 << 17);
+
+    let status_res = init_umac_datapath(&mut io, 0x0000_0000_4b94_0000, 4096);
+    assert!(status_res.is_ok());
+    let status = match status_res {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+
+    // Verify AST registers.
+    assert_eq!(
+        io.last_write(TclController::reg(tcl_reg::AST_BASE_ADDR_LSB)),
+        Some(0x4b94_0000)
+    );
+    assert_eq!(
+        io.last_write(TclController::reg(tcl_reg::AST_BASE_ADDR_MSB)),
+        Some(0)
+    );
+    assert_eq!(
+        io.last_write(TclController::reg(tcl_reg::AST_HASH_ENTRY_COUNT)),
+        Some(4096)
+    );
+    // Verify TCL -> TQM routing (`TCL+0x0028`).
+    assert_eq!(
+        io.last_write(TclController::reg(tcl_reg::MISC_CTRL)),
+        Some(tcl_reg::MISC_CTRL_TQM_ROUTE_VAL)
+    );
+    // Verify TQM enable & aging watchdog (`0x8000_6400`).
+    assert_eq!(
+        io.last_write(TqmController::reg(tqm_reg::GEN_CONTROL)),
+        Some(1)
+    );
+    assert_eq!(
+        io.last_write(TqmController::reg(tqm_reg::FLOW_QUEUE_CTRL)),
+        Some(0)
+    );
+    assert_eq!(
+        io.last_write(TqmController::reg(tqm_reg::AGING_TIMER_CTRL)),
+        Some(0x8000_6400)
+    );
+
+    // Verify REO preserved host aging bits (0x0c) + enabled REO2SW1 (bit 12), REO_CMD (bit 18), global (bit 0).
+    assert_eq!(
+        status.reo_gen_enable,
+        0x0000_000c | (1 << 0) | (1 << 12) | (1 << 18)
+    );
+    // Verify WBM masks.
+    assert_eq!(status.wbm_link_mask, 1 << 1);
+    assert_eq!(status.wbm_release_mask, 1 << 0);
+    assert_eq!(status.wbm_sw_release_mask, 1 << 1);
+    assert_eq!(
+        io.last_write(WbmController::reg(wbm_umcmn_reg::WBM_IDLE_LIST_CONTROL)),
+        Some(0x0000_007d)
+    );
+    // Verify UMCMN IRQ mux programmed.
+    assert_eq!(
+        io.last_write(WbmController::umcmn_reg(0x0080)),
+        Some(0x0001_ffff)
+    );
+    assert_eq!(
+        io.last_write(WbmController::umcmn_reg(0x00b0)),
+        Some(0x0003_ffff)
+    );
+
+    // CRITICAL: Verify host-owned REO registers were NEVER overwritten!
+    let forbidden_host_reo = [
+        reo_reg::HOST_DEST_RING_CTRL_IX_0,
+        reo_reg::HOST_DEST_RING_CTRL_IX_1,
+        reo_reg::HOST_DEST_RING_CTRL_IX_2,
+        reo_reg::HOST_DEST_RING_CTRL_IX_3,
+        reo_reg::HOST_AGING_THRESHOLD_IX_0,
+        reo_reg::HOST_AGING_THRESHOLD_IX_1,
+        reo_reg::HOST_AGING_THRESHOLD_IX_2,
+        reo_reg::HOST_AGING_THRESHOLD_IX_3,
+    ];
+    let mut i = 0usize;
+    while i < forbidden_host_reo.len() {
+        assert!(!io.was_written(ReoController::reg(forbidden_host_reo[i])));
+        i += 1;
+    }
+}
+
+#[test]
+fn mac_bssid_packing_and_rxpcu_txpcu_ole_config() {
+    let mac = [0x02, 0x80, 0x74, 0x52, 0x55, 0x54];
+    let bssid = [0x02, 0x80, 0x74, 0x52, 0x55, 0x55];
+    let (lo, hi) = pack_mac_addr_lo_hi(mac);
+    assert_eq!(lo, 0x5274_8002);
+    assert_eq!(hi, 0x0000_5455);
+    assert_eq!(unpack_mac_addr_lo_hi(lo, hi), mac);
+
+    let mut io = MockRegIo::new();
+    let rxpcu = RxPcuController::new(WmacId::Wmac1);
+    rxpcu.set_mac_and_bssid(&mut io, mac, bssid);
+    rxpcu.enable_rx(&mut io, true, 0x0f);
+    assert_eq!(io.last_write(0x0cac_c010), Some(0x5274_8002));
+    assert_eq!(io.last_write(0x0cac_c014), Some(0x0000_5455));
+    assert_eq!(io.last_write(0x0cac_c018), Some(0x5274_8002));
+    assert_eq!(io.last_write(0x0cac_c01c), Some(0x0000_5555));
+    assert_eq!(io.last_write(0x0cac_c050), Some(0x5274_8002));
+    assert_eq!(io.last_write(0x0cac_c340), Some(0x5274_8002));
+    assert_eq!(io.last_write(0x0cac_9218), Some(0x5274_8002));
+    assert_eq!(io.last_write(0x0cac_c060), Some(1));
+    assert_eq!(io.last_write(0x0cac_a054), Some(1));
+
+    // Verify `enable_nss_safe_fw_mgmt_rx` routes FW MGMT (`ring_id == 1`, `FP | MD | MO`) via exact
+    // stock `whal_recv_set_filters` words (`0x1555_5555`/`0x15`, `0x3fff_ffff`/`0x0103_ffff`,
+    // `0x2fc5_f8bf`), programs `RXPCU` core enable (`+0x0c518`) + WDOG limits (`+0x0c26c`/`+0x15118`/
+    // `+0x0647c`), and NEVER touches host/NSS-owned `+0x15060`, `+0x15074..+0x15090`, `+0x1500c`,
+    // `+0x15020..+0x1502c`.
+    let mut rx_io = MockRegIo::new();
+    let rxpcu2 = RxPcuController::new(WmacId::Wmac2);
+    rxpcu2.enable_nss_safe_fw_mgmt_rx(&mut rx_io, 0x0f);
+    assert_eq!(rx_io.last_write(0x0cb1_5010), Some(0x1555_5555));
+    assert_eq!(rx_io.last_write(0x0cb1_5014), Some(0x1555_5555));
+    assert_eq!(rx_io.last_write(0x0cb1_5018), Some(0x1555_5555));
+    assert_eq!(rx_io.last_write(0x0cb1_501c), Some(0x0000_0015));
+    assert_eq!(rx_io.last_write(0x0cb1_50b8), Some(0x1555_5555));
+    assert_eq!(rx_io.last_write(0x0cb1_50bc), Some(0x1555_5555));
+    assert_eq!(rx_io.last_write(0x0cb1_50c0), Some(0x1555_5555));
+    assert_eq!(rx_io.last_write(0x0cb1_50c4), Some(0x0000_0015));
+    assert_eq!(rx_io.last_write(0x0cb1_5098), Some(0x3fff_ffff));
+    assert_eq!(rx_io.last_write(0x0cb1_509c), Some(0x0103_ffff));
+    assert_eq!(rx_io.last_write(0x0cb1_50ac), Some(0x2fc5_f8bf));
+    assert_eq!(rx_io.last_write(0x0cb1_500c), None);
+    assert_eq!(rx_io.last_write(0x0cb1_5020), None);
+    assert_eq!(rx_io.last_write(0x0cb1_5060), None);
+    assert_eq!(rx_io.last_write(0x0cb1_5078), None);
+    assert_eq!(rx_io.last_write(0x0cb0_c518), Some(0x0000_0009));
+    assert_eq!(rx_io.last_write(0x0cb0_c26c), Some(0x0000_7530));
+    assert_eq!(rx_io.last_write(0x0cb0_c0c4), Some(0x0003_2010));
+    assert_eq!(rx_io.last_write(0x0cb0_c46c), Some(0x0000_0000));
+    assert_eq!(rx_io.last_write(0x0cb0_6190), Some(0x0000_4e20));
+    assert_eq!(rx_io.last_write(0x0cb0_647c), Some(0x0000_5dc0));
+    assert_eq!(rx_io.last_write(0x0cb1_5118), Some(0x0000_6590));
+    assert_eq!(rx_io.last_write(0x0cb0_a054), None);
+
+    let rxole = RxOleController::new(WmacId::Wmac0);
+    rxole.configure_decap(&mut io, OleTranslationMode::Ethernet, true, true);
+    let seed = [0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
+    rxole.configure_toeplitz_rss(&mut io, &seed, 0x0000_000f);
+    assert_eq!(io.last_write(0x0ca9_500c), Some(2));
+    assert_eq!(io.last_write(0x0ca9_5078), Some(0x1122_3344));
+    assert_eq!(io.last_write(0x0ca9_50a8), Some(0x0000_000f));
+
+    let txole = TxOleController::new(WmacId::Wmac0);
+    txole.configure_encap(&mut io, OleTranslationMode::Ethernet, true, true);
+    assert_eq!(io.last_write(0x0ca9_e010), Some(2));
+    assert_eq!(io.last_write(0x0ca9_e014), Some(3));
+}
+
+#[test]
+fn hwsch_fes_tsf_tbtt_edca_and_crypto_flush() {
+    let mut io = MockRegIo::new();
+    let hwsch = HwschController::new(WmacId::Wmac0);
+    hwsch.init_fes_scheduler(&mut io, 0x000f);
+    assert_eq!(io.last_write(0x0caa_c5e4), Some(0x0100_0001));
+    assert_eq!(io.last_write(0x0caa_a264), Some(0x000f_0000));
+    assert_eq!(io.last_write(0x0caa_a108), Some(1));
+
+    assert!(hwsch
+        .configure_fes_ring(&mut io, 2, 0x4b92_0000, 0x0040_0001)
+        .is_ok());
+    assert_eq!(io.last_write(0x0caa_c478), Some(0x4b92_0000));
+    assert_eq!(io.last_write(0x0caa_c47c), Some(0x0040_0001));
+
+    assert!(hwsch.set_edca_backoff_timer(&mut io, 0, 15).is_ok());
+    assert_eq!(io.last_write(0x0caa_a244), Some(0x8000_000f));
+
+    hwsch.configure_beacon_tsf_tbtt(
+        &mut io,
+        TsfTimerId::Tsf1,
+        0x0000_0001_2345_6789,
+        102_400,
+        2_000,
+    );
+    assert_eq!(
+        hwsch.read_tsf_tbtt(&io, TsfTimerId::Tsf1),
+        0x0000_0001_2345_6789
+    );
+    assert_eq!(io.last_write(0x0caa_a2c4), Some(102_400));
+    assert_eq!(hwsch.read_tsf_enable_mask(&io), 0x01);
+
+    // Bounded poll for CRYPTO key-cache flush (`+0x27020`).
+    let crypto = CryptoController::new(WmacId::Wmac0);
+    let mut poll_io = PollingMockIo::new(crypto.reg(CryptoController::KEY_CACHE_FLUSH_CMD), 3);
+    assert!(crypto.flush_key_cache(&mut poll_io, 10));
+}
+
+#[test]
+fn pdg_fes_builder_and_rxdma_htt_setup() {
+    assert_eq!(core::mem::size_of::<PdgFesSetupDesc>(), 32);
+
+    let bcn = PdgFesBuilder::for_beacon(0, true, 0x4b95_0000, 128).build();
+    assert_eq!(bcn.frame_paddr_lo, 0x4b95_0000);
+    assert_eq!(bcn.frame_len, 128);
+    assert_eq!(bcn.rate_ctrl & 0x0f, PpduPktType::Dot11a as u32);
+    assert_eq!(
+        (bcn.rate_ctrl >> 8) & 0x0f,
+        u32::from(PdgFesBuilder::RATE_OFDM_6M)
+    );
+    assert_eq!(bcn.fes_ctrl & 0x07, FesResponseType::NoResponse as u32);
+    assert_ne!(bcn.fes_ctrl & (1 << 20), 0); // is_beacon
+    assert_ne!(bcn.fes_ctrl & (1 << 22), 0); // insert_tsf
+
+    let mgmt = PdgFesBuilder::for_mgmt(1, false, 0x4b95_1000, 64, 42)
+        .with_rate(PpduPktType::Dot11axHe, PpduBw::Bw80, 9, 4, true)
+        .with_crypto(0x123, true)
+        .with_response(FesResponseType::Ack)
+        .build();
+    assert_eq!(mgmt.mgmt_desc_id, 42);
+    assert_eq!(mgmt.rate_ctrl & 0x0f, PpduPktType::Dot11axHe as u32);
+    assert_eq!((mgmt.rate_ctrl >> 4) & 0x03, PpduBw::Bw80 as u32);
+    assert_eq!((mgmt.rate_ctrl >> 8) & 0x0f, 9);
+    assert_eq!((mgmt.rate_ctrl >> 12) & 0x03, 3); // nss - 1
+    assert_ne!(mgmt.rate_ctrl & (1 << 16), 0); // ldpc
+    assert_eq!((mgmt.fes_ctrl >> 8) & 0x0fff, 0x123); // ast_idx
+    assert_ne!(mgmt.fes_ctrl & (1 << 21), 0); // encrypt_en
+
+    let mut io = MockRegIo::new();
+    let rxdma = RxdmaController::new(WmacId::Wmac0);
+    let kind = RxdmaRingKind::from_htt_ring_type(0x0e);
+    assert_eq!(kind, Some(RxdmaRingKind::RemotePktBuf));
+    let cfg = RxdmaRingConfig {
+        kind: RxdmaRingKind::RemotePktBuf,
+        ring_id: 0,
+        base_paddr: 0x4b96_0000,
+        ring_size_dwords: 4096,
+        entry_size_dwords: 4,
+        ptr_writeback_paddr: 0x4b96_8000,
+        misc_flags: 0x0000_0040,
+    };
+    rxdma.setup_ring(&mut io, &cfg);
+    assert_eq!(io.last_write(0x0ca8_60e0), Some(0x4b96_0000));
+    assert_eq!(io.last_write(0x0ca8_60e4), Some(4096 << 8));
+    assert_eq!(io.last_write(0x0ca8_60e8), Some(4));
+    assert_eq!(io.last_write(0x0ca8_60f0), Some(0x0000_0040));
+    assert_eq!(io.last_write(0x0ca8_8010), Some(0));
+    assert_eq!(io.last_write(0x0ca8_8014), Some(0));
+
+    // Verify RXDMA0 local FW RX enable (`+0x00c8`, `+0x03c4`, `+0x03c8 = 2`, `+0x03e8 |= 1`).
+    rxdma.enable_rxdma0_local_fw_rx(&mut io, 2048);
+    assert_eq!(io.last_write(0x0ca8_60c8), Some(2048));
+    assert_eq!(io.last_write(0x0ca8_63c8), Some(2));
+    assert_eq!(io.last_write(0x0ca8_63e8), Some(1));
+
+    // Verify RXPCU OTA mgmt RX unpause (`+0x15000 bit 15 = 0`) & TLV enables (`+0x15060/+0x15064`).
+    io.preload(0x0ca9_5000, 1 << 15);
+    let rxpcu = RxPcuController::new(WmacId::Wmac0);
+    rxpcu.enable_ota_mgmt_rx(&mut io, 0x0f);
+    assert_eq!(io.last_write(0x0ca9_5000), Some(0));
+    assert_eq!(io.last_write(0x0ca9_5060), Some(0x0100_9249));
+    assert_eq!(io.last_write(0x0ca9_5064), Some(0x0924_9249));
+
+    // Verify TXPCU + AMPI real SIFS/slot timings (never clobbered with 1).
+    let txpcu = TxPcuController::new(WmacId::Wmac0);
+    txpcu.configure_ota_tx(&mut io, true);
+    assert_eq!(io.last_write(0x0ca8_f000), Some(0x7070_2626));
+    assert_eq!(io.last_write(0x0ca8_f004), Some(0x0000_6040));
+    assert_eq!(io.last_write(0x0ca8_f01c), Some(1u32 << 31));
+    assert_eq!(io.last_write(0x0ca9_2000), Some(0x0000_0019));
+    assert_eq!(io.last_write(0x0ca9_2004), Some(0xffff_ffff));
+}
+
+#[test]
+fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
+    assert_eq!(core::mem::size_of::<HwschSchedulerCmd>(), 40);
+    assert_eq!(core::mem::size_of::<RxLocalPktSrcDesc>(), 8);
+    assert_eq!(core::mem::size_of::<RxFwDestDesc>(), 32);
+
+    // Real HWSCH CMD & Status ring MMIO setup on WMAC0.
+    let mut io = MockRegIo::new();
+    let hwsch = HwschController::new(WmacId::Wmac0);
+    hwsch.init_fes_scheduler(&mut io, 0x030f);
+    assert_eq!(io.last_write(0x0caa_a3b8), Some(0x28));
+    assert_eq!(io.last_write(0x0caa_c468), Some(0x0100_0000));
+    assert_eq!(io.last_write(0x0caa_c46c), Some(0x0006_0000));
+
+    assert!(hwsch.setup_cmd_ring(&mut io, 8, 0x4b96_c000, 16, 0).is_ok());
+    assert_eq!(io.last_write(0x0caa_a160 + 8 * 4), Some(0x4b96_c000));
+    assert_eq!(io.last_write(0x0caa_a1a0 + 8 * 4), Some(16));
+    assert_eq!(io.last_write(0x0caa_f000 + 8 * 4), Some(0));
+    assert!(hwsch.write_cmd_ring_hp(&mut io, 8, 1).is_ok());
+    assert_eq!(io.last_write(0x0caa_f000 + 8 * 4), Some(1));
+
+    hwsch.setup_status_ring(&mut io, 0x4b97_0000, 0x800, 0x4b97_4000);
+    assert_eq!(io.last_write(0x0caa_a220), Some(0x4b97_0000));
+    assert_eq!(io.last_write(0x0caa_a224), Some(0x800));
+    assert_eq!(io.last_write(0x0caa_a228), Some(0x0029_0014));
+    assert_eq!(io.last_write(0x0caa_f080), Some(0));
+
+    // Build exact cmd_type = 2 Beacon TX TLV chain.
+    let mut tlv_buf = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let params = HwschTxFrameParams {
+        tlv_base_paddr: 0x4b96_a000,
+        frame_paddr: 0x4b96_0000,
+        frame_len_no_fcs: 120,
+        ppdu_id: 7,
+        ring_idx: 8,
+        mac_id: 0,
+        vdev_id: 0,
+        is_5ghz: true,
+        is_beacon: true,
+        no_ack: true,
+        frame_ctl: 0x0080,
+        seq_num: 42,
+        ra_mac: [0xff; 6],
+        ta_mac: [0x02, 0x80, 0x74, 0x52, 0x55, 0x54],
+        tx_chain_mask: 0x0f,
+        tx_power_half_dbm: 40,
+    };
+    let cmd = build_hwsch_cmd_type2_tx(&mut tlv_buf, &params).expect("build cmd_type=2");
+    assert_eq!(cmd.tlv_chain_paddr_lo, 0x4b96_a000);
+    assert_ne!(cmd.flags0 & (1 << 22), 0); // tlv_valid
+    assert_ne!(cmd.flags1 & (1 << 6), 0); // no_ack / bcast
+                                          // Check leading 0x07b & trailing 0x183 TLV headers
+    let hdr_start = u32::from_le_bytes([tlv_buf[0], tlv_buf[1], tlv_buf[2], tlv_buf[3]]);
+    assert_eq!(hdr_start, hw_tlv_header(0x07b, 0x047c, 0));
+    let hdr_end = u32::from_le_bytes([
+        tlv_buf[0x47c],
+        tlv_buf[0x47d],
+        tlv_buf[0x47e],
+        tlv_buf[0x47f],
+    ]);
+    assert_eq!(hdr_end, hw_tlv_header(0x183, 0, 0));
+
+    // Drain HWSCH status ring containing WIFISCH_CMD_STATUS_E (0x0c3, 12 B)
+    let mut status_ring = [0u32; 32];
+    status_ring[0] = hw_tlv_header(0x0c3, 12, 0);
+    status_ring[1] = cmd.schedule_id;
+    status_ring[2] = 0; // TRANSMITTED
+    status_ring[3] = 0x1234_5678;
+    let (new_tp, summary) = drain_hwsch_status_ring(&status_ring, 0, 4);
+    assert_eq!(new_tp, 4);
+    assert_eq!(summary.cmd_ok_count, 1);
+    assert_eq!(summary.cmd_err_count, 0);
+    assert_eq!(summary.last_schedule_id, cmd.schedule_id);
+
+    // Parse an RXDMA0 LOCAL_PKT buffer containing an 802.11 Probe Request (40 B incl. 4 B FCS)
+    let mut rx_buf = [0u8; 512];
+    rx_buf[rx_local_pkt_off::RX_MSDU_START_INFO1..rx_local_pkt_off::RX_MSDU_START_INFO1 + 4]
+        .copy_from_slice(&40u32.to_le_bytes());
+    rx_buf[rx_local_pkt_off::RX_MSDU_END_TSF..rx_local_pkt_off::RX_MSDU_END_TSF + 4]
+        .copy_from_slice(&0x0011_2233u32.to_le_bytes());
+    rx_buf[rx_local_pkt_off::RX_PKT_HDR_DEFAULT] = 0x40; // Probe Request (type=0, subtype=4)
+    rx_buf[rx_local_pkt_off::RX_PKT_HDR_DEFAULT + 1] = 0x00;
+    let parsed = parse_rxdma_local_pkt_buffer(&rx_buf, 40).expect("valid mgmt RX");
+    assert_eq!(parsed.payload_offset, rx_local_pkt_off::RX_PKT_HDR_DEFAULT);
+    assert_eq!(parsed.frame_len_no_fcs, 36); // 4B FCS stripped
+    assert_eq!(parsed.frame_ctl, 0x0040);
+    assert_eq!(parsed.tsf_l32, 0x0011_2233);
+
+    // Reject FCS-error frames
+    rx_buf[rx_local_pkt_off::RX_ATTENTION_INFO1..rx_local_pkt_off::RX_ATTENTION_INFO1 + 4]
+        .copy_from_slice(&rx_local_pkt_off::FCS_ERR_BIT.to_le_bytes());
+    assert!(parse_rxdma_local_pkt_buffer(&rx_buf, 40).is_none());
+}

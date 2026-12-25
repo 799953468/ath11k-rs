@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ath11k-format",
+    "crates/ath11k-ipq-fw",
+    "crates/ath11k-wcss-hw",
+    "crates/ath11k-cli",
+    "crates/ath11k-sim",
+]
+exclude = [
+    "firmware/m3-fw",
+    "firmware/q6-fw",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"

@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "ath11k-m3-fw"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Bare-metal ARM Cortex-M3 (thumbv7m-none-eabi) firmware for Qualcomm IPQ8074 and IPQ6018 ath11k Wi-Fi subsystems"
+
+[features]
+default = ["ipq8074"]
+ipq8074 = []
+ipq6018 = []
+cck_rx = []
+
+[dependencies]
+
+[profile.dev]
+opt-level = "s"
+panic = "abort"
+debug = true
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = false
+debug = false

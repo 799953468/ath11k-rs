@@ -1,0 +1,13 @@
+[package]
+name = "ath11k-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust local IPQ8074 WCSS hardware MMIO, power/clock safety detector, and over-the-air 802.11ax simulation harness"
+
+[dependencies]
+ath11k-format = { path = "../ath11k-format", features = ["std"] }
+ath11k-wcss-hw = { path = "../ath11k-wcss-hw", features = ["std"] }
+
+[dev-dependencies]
+ath11k-ipq-fw = { path = "../ath11k-ipq-fw", features = ["std"] }
