@@ -4501,15 +4501,10 @@ impl TxPcuController {
         };
 
         // 1. Stock `whal_init` (`0x4b1bde8c`, `0x4b1be890..0x4b1be938`, `0x4b1bfa00`,
-        //    `0x4b1bfc0c..18`) & `whal_set_timing` (`0x4b1a25fc..0x4b1a2634`) `PDG`
-        //    (`WMAC + 0x00000`) band mode, W1C clear, TX enable, timing/power tables (`+0x00`,
-        //    `+0x18`, `+0x44`, `+0x70`, `+0x80..+0xb8`, `+0xe0`), limits, and R1 WDOG.
+        //    `0x4b1bfc0c..18`) & `whal_set_timing` (`0x4b1a2630`) `PDG` (`WMAC + 0x00000`)
+        //    W1C clear, TX enable, timing/power tables (`+0x18`, `+0x44`, `+0x70`,
+        //    `+0x80..+0xb8`, `+0xe0`), limits, and R1 WDOG.
         io.write32(wmac_base + 0x00008, 0xffff_ffff);
-        io.rmw_keep(
-            wmac_base,
-            0x0000_00ff,
-            if is_5ghz { 0x0000_2200 } else { 0x0000_0000 },
-        );
         io.write32(
             wmac_base + 0x00018,
             if is_5ghz { 0x0000_1838 } else { 0x0000_0c1c },
@@ -4533,12 +4528,12 @@ impl TxPcuController {
         io.rmw_keep(wmac_base + 0x00010, !0x0000_e008, 0x0000_6000);
         io.rmw_keep(wmac_base + 0x0101c, 0xffff_0000, 0x0000_6d60);
 
-        // 2. Stock `whal_init` (`0x4b1bde88..0x4b1be030`, `0x4b1be5d0..0x4b1be88c`,
-        //    `0x4b1bfb18..0x4b1bfe2c`) `TXDMA` (`WMAC + 0x03000`, WDOG `+0x03050 = 0x01f4`),
+        // 2. Stock `whal_init` (`0x4b1bde88..0x4b1be030`, `0x4b1be750..0x4b1be88c`,
+        //    `0x4b1bfb18..0x4b1bfd14`) `TXDMA` (`WMAC + 0x03000`, WDOG `+0x03050 = 0x01f4`),
         //    `TXOLE` (`+0x1e004/+0x1e014 = 0x5dc0`), `TXOLE_PARSER` (`+0x21094 bit[8] = 1`),
-        //    `CRYPTO` (`+0x27014/18`, `+0x2801c/80`), `HWSCH` (`+0x2a0f8/+0x2a108/+0x2a11c..24`/
-        //    `+0x2a22c..40/+0x2a254/+0x2a26c/+0x2a274/+0x2e020/+0x2e12c`), `SFM`/`WBM` W1C,
-        //    and `MAC_MXI_REG` (`+0x30000/+0x30050/+0x3005c = 0xffff_1818`).
+        //    `CRYPTO` (`+0x27014/18`, `+0x2801c/80`), `HWSCH` (`+0x2a108/+0x2a11c/+0x2a26c`/
+        //    `+0x2a274/+0x2e020` — preserving `0x4444_4444` ring priorities in `+0x2a120/+0x2a124`
+        //    so both `mac0` and `mac1` fire FES!), `SFM`/`WBM` W1C, and `MAC_MXI_REG`.
         io.write32(wmac_base + 0x03054, 0xffff_ffff);
         io.write32(wmac_base + 0x03004, 0x0000_0340);
         io.write32(wmac_base + 0x04024, 0x0000_0340);
@@ -4549,27 +4544,17 @@ impl TxPcuController {
         io.write32(wmac_base + 0x1e004, 0xffff_ffff);
         io.write32(wmac_base + 0x1e010, 0x0000_0000);
         io.rmw_keep(wmac_base + 0x1e014, 0xffff_0000, 0x0000_5dc0);
-        // Stock `whal_init` (`0x4b1be5d0..0x4b1be88c`, `0x4b1bfc28..0x4b1bfe2c`) & `0x4b199b30`
-        // HWSCH scheduler enables (`+0x2a108 bits[18:16]=7, bit[0]=1`), ring arbitration/priority,
-        // WDOG limits (`+0x2a22c/+0x2a230/+0x2a23c/+0x2a240`), and latched W1C error clear.
+        // Stock `whal_init` (`0x4b1be750..0x4b1be88c`) & `0x4b199b30` HWSCH scheduler enables
+        // (`+0x2a108 bits[18:16]=7, bit[0]=1`) and latched W1C error clear (`+0x2a26c`/`+0x2a274`).
         io.rmw_keep(wmac_base + 0x2a108, 0x0000_ffff, 0x0007_0001);
-        io.write32(wmac_base + 0x2a120, 0x1111_1111);
-        io.write32(wmac_base + 0x2a124, 0x1111_1111);
         io.rmw_keep(
             wmac_base + 0x2a11c,
             0x2fff_fe00,
             if is_5ghz { 0x0000_0010 } else { 0x0000_000d },
         );
-        io.write32(wmac_base + 0x2a0f8, 0x0303_0300);
-        io.write32(wmac_base + 0x2a254, 0x0303_0300);
-        io.write32(wmac_base + 0x2a22c, 0x0000_0100);
-        io.write32(wmac_base + 0x2a230, 0x0000_01f4);
-        io.write32(wmac_base + 0x2a23c, 0x0000_ffff);
-        io.write32(wmac_base + 0x2a240, 0x0000_0000);
         io.write32(wmac_base + 0x2a26c, 0x0000_000f);
         io.write32(wmac_base + 0x2a274, 0xffff_ffff);
         io.write32(wmac_base + 0x2e020, 0x0000_0100);
-        io.rmw_keep(wmac_base + 0x2e12c, 0x0000_ffff, 1u32 << 31);
         io.write32(wmac_base + 0x33868, 0xffff_ffff);
         io.write32(wmac_base + 0x39b08, 0xffff_ffff);
         io.write32(wmac_base + 0x39de4, 0xffff_ffff);
