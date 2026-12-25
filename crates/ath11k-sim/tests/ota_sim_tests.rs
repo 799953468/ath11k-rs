@@ -718,7 +718,7 @@ fn single_chain_bdf_calibrated_low_power_tx_passes_while_uncalibrated_4chain_fai
     txpcu0.configure_ota_tx_single_chain(&mut sim.bus, true);
     assert_eq!(
         sim.bus.peek_reg(txpcu0.reg(TxPcuController::USER_ENABLE)),
-        0x0000_0001
+        0x0000_ffff
     );
 
     let beacon = build_80211ax_beacon_frame(ap_mac, "ATH11K-1CHAIN-10DBM", 36, None, 0x01, 1);

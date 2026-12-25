@@ -2093,7 +2093,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx12 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx13 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
@@ -3987,14 +3987,16 @@ mod ipq8074_impl {
         // - `+0x58`: Live HWSCH FSM X-ray `((HWSCH+0x0268[15:0]) << 16) | (HWSCH+0x40b8[15:0])`
         // - `+0x5c`: Live HWSCH status/error `((last_cmd_status & 0x0F) << 28) | ((hwsch_fes_end & 0x0FFF) << 16) | (last_sched_id & 0xFFFF)`
         // - `+0x60`: Live HWSCH HW regs `((SCHED_CMD_RING_EN[31:16]) << 16) | (RING_PAUSED_STATUS[15:0])`
-        // - `+0x6c`: `((CRYPTO+0x28000 & 0xFFFF) << 16) | (TXPCU+0x11088 & 0xFFFF)` (1-shot CRYPTO/TXPCU2 X-ray)
+        // - `+0x6c`: `HWSCH` internal debug mux + Ring 8 FSM `(MUX[0x2800]<<24 | MUX[0x2802]<<16 | MUX[0x1b00]<<8 | +0x2e054[7:0])`
         // - `+0x88`: `((TXPCU+0x11014 & 0xFFFF) << 16) | (TXOLE+0x1f01c & 0xFFFF)` (1-shot TXPCU/TXOLE FSM X-ray)
         #[cfg(feature = "experimental_ota_tx_1chain")]
         {
+            let mut io_mut = PhysMmio;
             let hwsch = HwschController::new(wmac);
             let txpcu = TxPcuController::new(wmac);
-            let (pdg_txdma_xray, txpcu_txole_xray, crypto_txpcu2_xray) =
+            let (pdg_txdma_xray, txpcu_txole_xray, _crypto_txpcu2_xray) =
                 txpcu.read_tx_pipeline_xray(&io);
+            let hwsch_dbg_mux_xray = hwsch.read_debug_mux_xray(&mut io_mut);
             let bcn_hw_tp = hwsch.read_cmd_ring_tp(&io, HWSCH_RING_BEACON).unwrap_or(0);
             let mgmt_hw_tp = hwsch.read_cmd_ring_tp(&io, HWSCH_RING_MGMT).unwrap_or(0);
             let status_hw_hp = hwsch.read_status_ring_hp(&io);
@@ -4080,7 +4082,7 @@ mod ipq8074_impl {
                 0x60,
                 (ring_en_hi << 16) | u32::from(active_mask),
             );
-            write_u32_le_slice(pdev_stats_buf, 0x6c, crypto_txpcu2_xray);
+            write_u32_le_slice(pdev_stats_buf, 0x6c, hwsch_dbg_mux_xray);
             write_u32_le_slice(pdev_stats_buf, 0x88, txpcu_txole_xray);
         }
     }
