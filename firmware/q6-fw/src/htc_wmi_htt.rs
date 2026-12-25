@@ -394,6 +394,7 @@ impl AsciiBuf {
 #[derive(Clone, Copy)]
 struct VdevRecord {
     active: bool,
+    up: bool,
     pdev_id: u32,
     mac: [u8; 6],
 }
@@ -402,6 +403,7 @@ impl VdevRecord {
     const fn empty() -> Self {
         Self {
             active: false,
+            up: false,
             pdev_id: 1,
             mac: [0x02, 0x80, 0x74, 0x52, 0x55, 0x54],
         }
@@ -446,6 +448,7 @@ pub struct HtcWmiHttEngine {
     peers: [PeerRecord; MAX_PEERS],
     pending_credits: [u8; 8],
     t2h_drops: u32,
+    ce2_mgmt_drops: u32,
     diag_flags: u32,
     last_ce0_len: u32,
     last_ce0_words: [u32; 4],
@@ -472,6 +475,7 @@ impl HtcWmiHttEngine {
             peers: [PeerRecord::empty(); MAX_PEERS],
             pending_credits: [0; 8],
             t2h_drops: 0,
+            ce2_mgmt_drops: 0,
             diag_flags: 0,
             last_ce0_len: 0,
             last_ce0_words: [0; 4],
@@ -597,6 +601,21 @@ impl HtcWmiHttEngine {
             attempts += 1;
         }
         None
+    }
+
+    fn has_other_up_vdev_on_pdev(&self, pdev_id: u32, skip_idx: usize) -> bool {
+        let mut i = 0usize;
+        while i < self.vdevs.len() {
+            if i != skip_idx
+                && self.vdevs[i].active
+                && self.vdevs[i].up
+                && self.vdevs[i].pdev_id == pdev_id
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     fn vdev_pdev_and_mac(&self, vdev_id: u32, fallback_eid: u8) -> (u32, [u8; 6]) {
@@ -735,6 +754,7 @@ impl HtcWmiHttEngine {
         }
         self.pending_credits = [0; 8];
         self.t2h_drops = 0;
+        self.ce2_mgmt_drops = 0;
         t2h_retry_clear();
         self.post_ready_polls = 0;
         self.post_ce0_src_polls = 0;
@@ -933,17 +953,22 @@ impl HtcWmiHttEngine {
         }
 
         // Step 5: Drive live OTA hardware Beacon/HWSCH TX + RXDMA0 FW_DEST Management RX.
-        // Reserve `CE2_MGMT_RX_RESERVE_SLOTS` on `CE2` so OTA mgmt RX bursts never starve or drop
-        // critical control replies (`WMI_MGMT_TX_COMPLETION`, `WMI_PEER_DELETE_RESP`, etc.).
+        // ALWAYS run `radio_hw::poll_ota_tx_rx` unconditionally so FW-owned `RXDMA0` SRC rings
+        // (`LOCAL_STATUS`, `LOCAL_LINK_DESC`, `LOCAL_PKT`) are refilled and `FW_DEST` is drained
+        // on every tick even during transient `CE2` backpressure; reserve `CE2_MGMT_RX_RESERVE_SLOTS`
+        // strictly on the `CE2` emit so control replies are never starved.
         if self.wmi_ready_sent {
             let mut ota_rx_count = 0usize;
-            while ota_rx_count < 4
-                && t2h_retry_is_empty()
-                && ce_dma.t2h_free_slots(CE_WMI_T2H) >= CE2_MGMT_RX_RESERVE_SLOTS
-            {
+            while ota_rx_count < 4 {
                 if let Some(meta) = radio_hw::poll_ota_tx_rx(rx_scratch) {
-                    let frame_len = meta.frame_len.min(rx_scratch.len());
-                    self.send_wmi_mgmt_rx(ce_dma, &meta, &rx_scratch[..frame_len]);
+                    if t2h_retry_is_empty()
+                        && ce_dma.t2h_free_slots(CE_WMI_T2H) >= CE2_MGMT_RX_RESERVE_SLOTS
+                    {
+                        let frame_len = meta.frame_len.min(rx_scratch.len());
+                        self.send_wmi_mgmt_rx(ce_dma, &meta, &rx_scratch[..frame_len]);
+                    } else {
+                        self.ce2_mgmt_drops = self.ce2_mgmt_drops.saturating_add(1);
+                    }
                     ota_rx_count += 1;
                 } else {
                     break;
@@ -1287,14 +1312,13 @@ impl HtcWmiHttEngine {
         write_htc_hdr(&mut buf, EP_WMI0, total_len - HTC_HDR_SIZE);
         write_u32_le(&mut buf, 8, WMI_MGMT_RX_EVENTID);
 
-        // TLV 1: WMI_TAG_MGMT_RX_HDR (0x002c), len = 68 bytes (17 * u32), matching Linux
-        // `ath11k.ko` (`ath11k_wmi_tlv_mgmt_rx_parse` `0x6584..0x65e4`, `docs/ipq8074-lmac-umac-re.md` Sec 4.12):
-        //   +0x00 = channel (frequency in MHz!), +0x3c = band (0=2.4G, 1=5G), +0x40 = pdev_id (1=5G, 2=2G).
+        // TLV 1: WMI_TAG_MGMT_RX_HDR (0x002c), len = 68 bytes (17 * u32), matching upstream Linux
+        // `ath11k.ko` (`pull_mgmt_rx_params_tlv` `.text + 0x678c..0x6798`, `struct wmi_mgmt_rx_hdr`):
+        //   +0x00 = channel (IEEE 1..14 / 36..165), +0x3c = pdev_id (1=5G, 2=2G), +0x40 = chan_freq (MHz).
         let mut off = 12usize;
         write_u32_le(&mut buf, off, tlv_hdr(WMI_TAG_MGMT_RX_HDR, 68));
         off += 4;
-        let band: u32 = if meta.freq_mhz >= 4000 { 1 } else { 0 };
-        write_u32_le(&mut buf, off + 0x00, meta.freq_mhz); // channel (freq in MHz)
+        write_u32_le(&mut buf, off + 0x00, meta.channel); // IEEE channel (1..14 / 36..165)
         write_u32_le(&mut buf, off + 0x04, meta.snr_db as u32);
         write_u32_le(&mut buf, off + 0x08, meta.rate_kbps);
         write_u32_le(&mut buf, off + 0x0c, meta.phy_mode);
@@ -1309,8 +1333,8 @@ impl HtcWmiHttEngine {
         write_u32_le(&mut buf, off + 0x30, meta.snr_db as u32); // rssi_ctl[2]
         write_u32_le(&mut buf, off + 0x34, meta.snr_db as u32); // rssi_ctl[3]
         write_u32_le(&mut buf, off + 0x38, meta.tsf_u32); // ext_info / tsf_hi
-        write_u32_le(&mut buf, off + 0x3c, band); // 0 = NL80211_BAND_2GHZ, 1 = NL80211_BAND_5GHZ
-        write_u32_le(&mut buf, off + 0x40, meta.pdev_id); // 1 = 5 GHz, 2 = 2.4 GHz
+        write_u32_le(&mut buf, off + 0x3c, meta.pdev_id); // pdev_id (1 = 5 GHz, 2 = 2.4 GHz)
+        write_u32_le(&mut buf, off + 0x40, meta.freq_mhz); // chan_freq in MHz (5180 / 2412)
         off += 68;
 
         // TLV 2: WMI_TAG_ARRAY_BYTE (0x0011) — WMI TLV framing requires 4-byte-aligned `padded_len`
@@ -1369,6 +1393,7 @@ impl HtcWmiHttEngine {
                     let idx = (vdev_id as usize) & 0x0f;
                     self.vdevs[idx] = VdevRecord {
                         active: true,
+                        up: false,
                         pdev_id: if pdev_id == 0 { 1 } else { pdev_id },
                         mac,
                     };
@@ -1433,6 +1458,10 @@ impl HtcWmiHttEngine {
                     let mut bssid = [0u8; 6];
                     bssid.copy_from_slice(&first_tlv_body[8..14]);
                     let (pdev_id, vdev_mac) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
+                    let idx = (vdev_id as usize) & 0x0f;
+                    self.vdevs[idx].active = true;
+                    self.vdevs[idx].up = true;
+                    self.vdevs[idx].pdev_id = pdev_id;
                     Self::dispatch_vdev_up(ce_dma, reply_eid, pdev_id, vdev_mac, bssid);
                 }
             }
@@ -1534,7 +1563,11 @@ impl HtcWmiHttEngine {
                     0
                 };
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                radio_hw::on_vdev_stop(pdev_id, vdev_id);
+                let idx = (vdev_id as usize) & 0x0f;
+                self.vdevs[idx].up = false;
+                if !self.has_other_up_vdev_on_pdev(pdev_id, idx) {
+                    radio_hw::on_vdev_stop(pdev_id, vdev_id);
+                }
                 let mut resp = [0u8; HTC_HDR_SIZE + 4 + 4 + 4];
                 write_htc_hdr_full(&mut resp, reply_eid);
                 write_u32_le(&mut resp, 8, WMI_VDEV_STOPPED_EVENTID);
@@ -1549,8 +1582,12 @@ impl HtcWmiHttEngine {
                     0
                 };
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                radio_hw::on_vdev_stop(pdev_id, vdev_id);
-                self.vdevs[(vdev_id as usize) & 0x0f].active = false;
+                let idx = (vdev_id as usize) & 0x0f;
+                self.vdevs[idx].up = false;
+                self.vdevs[idx].active = false;
+                if !self.has_other_up_vdev_on_pdev(pdev_id, idx) {
+                    radio_hw::on_vdev_stop(pdev_id, vdev_id);
+                }
 
                 // Purge any orphaned peers still attached to this vdev so peer slots never leak.
                 let vdev_u8 = (vdev_id & 0xff) as u8;
@@ -1923,6 +1960,15 @@ impl HtcWmiHttEngine {
                     write_u32_le(&mut ev, 64 + 0xc8, rx_pkts);
                     write_u32_le(&mut ev, 64 + 0xcc, rx_bytes);
                     // Populate live HW X-ray + Q6 heap/drop telemetry for `req_pdev_id`.
+                    #[cfg(feature = "hk09_5g_phya1")]
+                    {
+                        let ce2_free = (ce_dma.t2h_free_slots(CE_WMI_T2H) as u16) & 0x1f;
+                        let retry_ok = if t2h_retry_is_empty() { 1u16 << 13 } else { 0u16 };
+                        let diag16 = retry_ok
+                            | (ce2_free << 8)
+                            | ((self.ce2_mgmt_drops & 0xff) as u16);
+                        radio_hw::set_ce2_rx_diag(diag16);
+                    }
                     radio_hw::fill_pdev_stats_xray(
                         req_pdev_id,
                         &mut ev[64..64 + 228],

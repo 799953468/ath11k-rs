@@ -6,11 +6,12 @@ All notable changes to `ath11k-rs` are documented in this file.
 
 ### Added
 - **GNU Toolchain Default (`rust-toolchain.toml`)**: Switched Windows host compilation to `stable-x86_64-pc-windows-gnu` (`rustc 1.101.0`, bundled `rust-mingw`, no MSVC dependency).
-- **Live Dual-Band Passive RX & 802.11b CCK Demodulation (`0.4rx9y`, QNAP 301w IPQ8074 hw2.0)**:
+- **End-to-End 2.4 GHz Over-the-Air 802.11b RX into Linux `ath11k` / `mac80211` / `hostapd` (`0.4rx10h`, QNAP 301w IPQ8074 hw2.0)**:
   - All 3 Rust Cortex-M3 PCSS cores (`PHYA0`, `PHYA1`, `PHYB`) booting and completing `WMAC <-> M3 (NVIC IRQ 152) <-> PHY` `PHY_ON` handshakes.
-  - Both RFICs awake (`PHYA1` QCN5054 `0x4006_0200` on 5 GHz 160 MHz + `PHYB` QCN5024 `0x4005_0200` on 2.4 GHz), both `SYNTH0` PLLs locked, live hardware `NFCal` (`-100 dBm` 5 GHz / `-201 dBm` 2.4 GHz).
+  - Both RFICs awake (`PHYA1` QCN5054 `0x4006_0200` on 5 GHz 160 MHz + `PHYB` QCN5024 `0x4005_0200` on 2.4 GHz), both `SYNTH0` PLLs locked, live hardware `NFCal` (`-100 dBm` 5 GHz / `-198 dBm` 2.4 GHz).
   - 5 GHz 160 MHz (`PHYA0+PHYA1` + `WMAC0`, ch36 `5180/5250 MHz`) full-rate CCA unfrozen (`RX_CLEAR = 100.00%`).
-  - Clean-room Rust Cortex-M3 802.11b CCK RX engine (`IRQ 35` / `IRQ 25` / `IRQ 32` + `PCSS_DMAC1 ch 4..7` -> `ROBE` -> `AMPI` -> `WMAC2 RXPCU`) decoding live over-the-air 802.11b frames (Beacons `0x0080`, Probe Reqs `0x0040`, Probe Resps `0x0850`, RTS `0x00B4`, Auth `0x08B0`, ACK `0x00D4`) at ~25–30 PPDUs/sec with `WMAC2 + 0x0D15C` accepting `FCS_ERR = 0` MPDUs.
+  - Complete end-to-end 2.4 GHz 802.11b OTA RX pipeline: `PHYB` -> Rust Cortex-M3 CCK (`IRQ 35/25/32` + `PCSS_DMAC1`) -> `ROBE` -> `AMPI` -> `WMAC2 RXPCU` -> `RXOLE` (all 20 ring-sel/buf-sel dwords, Mgmt-only Ring 1) -> `RXDMA0` (4 FW SRNGs: `LOCAL_PKT`, `LOCAL_LINK_DESC`, `LOCAL_STATUS`, `FW_DEST`) -> Rust Hexagon Q6 `WMI_MGMT_RX_EVENTID` -> Linux `ath11k.ko` -> `ieee80211_rx_irqsafe` -> `cfg80211`/`hostapd`.
+  - Live verified at 22+ fps continuous streaming (`1,021+` frames / `263 KiB`, `FCS_ERR = 0`, `43+` full ring wraps, `0` WMI TLV errors, `0` `invalid pdev_id`): `iw dev scan dump` decodes real live neighbor APs (`ChinaNet-ws7A` Wi-Fi 6 HE BSS Color 14, `Xiaomi_454D`, `TP-LINK_29B4`) and `hostapd` tracks live `bss_colors_in_use: [14, 63]`, with Q6 heap `Δ = 0 B` and Linux `Slab Δ = 0 kB`.
 - **Full Memory-Leak Audit & Fixes (`F-01`..`F-13`, `docs/memory-leak-audit.md`)**:
   - 5×100,000-iteration local soak tests (`crates/ath11k-sim/tests/memleak_soak.rs`) + live 217-second silicon soak confirming `Δ = 0 B` Q6 heap growth (`oom = 0`, `t2h_drops = 0`).
 - **RAM-Only Dual-Watchdog Deploy Script (`scripts/router-watchdog-deploy.ps1`)**:

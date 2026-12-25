@@ -382,14 +382,18 @@ fn mac_bssid_packing_and_rxpcu_txpcu_ole_config() {
     assert_eq!(io.last_write(0x0cac_c060), Some(1));
     assert_eq!(io.last_write(0x0cac_a054), Some(1));
 
-    // Verify `enable_nss_safe_fw_mgmt_rx` routes FW MGMT (`ring_id == 1`, `FP | MD | MO`) via exact
-    // stock `whal_recv_set_filters` words (`0x1555_5555`/`0x15`, `0x3fff_ffff`/`0x0103_ffff`,
-    // `0x2fc5_f8bf`), programs `RXPCU` core enable (`+0x0c518`) + WDOG limits (`+0x0c26c`/`+0x15118`/
-    // `+0x0647c`), and NEVER touches host/NSS-owned `+0x15060`, `+0x15074..+0x15090`, `+0x1500c`,
-    // `+0x15020..+0x1502c`.
+    // Verify `enable_nss_safe_fw_mgmt_rx` (`0.4rx10g`) matches stock `whal_reset` (`0x4b1c09a8..bc`)
+    // by filling ALL 20 `RXOLE` ring-select dwords (`+0x1500c..+0x15058`) with `0xffff_ffff` (`0b11` = DROP)
+    // and clearing all 20 paired buffer-select dwords (`+0x150b4..+0x15100`) to `0`, then routes ONLY
+    // FW MGMT (`ring_id == 1`, `FP | MD | MO`) via `0x1555_5555`/`0x15`, programs `RXPCU` core enable
+    // (`+0x0c518`), `RFF_RX_FILTER` (`+0x0c068 = 0x6012_e237`), `MD`/`MO` drop masks (`+0x0c524/+0x0c52c =
+    // 0xffff_0000`, `+0x0c528/+0x0c530/+0x0c534 = 0xffff_ffff`), WDOG limits (`+0x0c26c`/`+0x15118`/
+    // `+0x0647c`), and NEVER touches host/NSS-owned `+0x15060` or `+0x15074..+0x15090`!
     let mut rx_io = MockRegIo::new();
     let rxpcu2 = RxPcuController::new(WmacId::Wmac2);
     rxpcu2.enable_nss_safe_fw_mgmt_rx(&mut rx_io, 0x0f);
+    assert_eq!(rx_io.last_write(0x0cb1_500c), Some(0xffff_ffff));
+    assert_eq!(rx_io.last_write(0x0cb1_50b4), Some(0x0000_0000));
     assert_eq!(rx_io.last_write(0x0cb1_5010), Some(0x1555_5555));
     assert_eq!(rx_io.last_write(0x0cb1_5014), Some(0x1555_5555));
     assert_eq!(rx_io.last_write(0x0cb1_5018), Some(0x1555_5555));
@@ -398,13 +402,35 @@ fn mac_bssid_packing_and_rxpcu_txpcu_ole_config() {
     assert_eq!(rx_io.last_write(0x0cb1_50bc), Some(0x1555_5555));
     assert_eq!(rx_io.last_write(0x0cb1_50c0), Some(0x1555_5555));
     assert_eq!(rx_io.last_write(0x0cb1_50c4), Some(0x0000_0015));
+    for idx in 5u32..20u32 {
+        assert_eq!(
+            rx_io.last_write(0x0cb1_500c + idx * 4),
+            Some(0xffff_ffff),
+            "RXOLE ring-sel +0x{:05x} must be DROP (0xffff_ffff)",
+            0x1500c + idx * 4
+        );
+        assert_eq!(
+            rx_io.last_write(0x0cb1_50b4 + idx * 4),
+            Some(0x0000_0000),
+            "RXOLE buf-sel +0x{:05x} must be 0",
+            0x150b4 + idx * 4
+        );
+    }
+    assert_eq!(rx_io.last_write(0x0cb1_5104), None);
     assert_eq!(rx_io.last_write(0x0cb1_5098), Some(0x3fff_ffff));
     assert_eq!(rx_io.last_write(0x0cb1_509c), Some(0x0103_ffff));
     assert_eq!(rx_io.last_write(0x0cb1_50ac), Some(0x2fc5_f8bf));
-    assert_eq!(rx_io.last_write(0x0cb1_500c), None);
-    assert_eq!(rx_io.last_write(0x0cb1_5020), None);
     assert_eq!(rx_io.last_write(0x0cb1_5060), None);
     assert_eq!(rx_io.last_write(0x0cb1_5078), None);
+    assert_eq!(
+        rx_io.last_write(0x0cb0_c068),
+        Some(RxPcuController::RXPCU_RFF_RX_FILTER_MGMT_SAFE)
+    );
+    assert_eq!(rx_io.last_write(0x0cb0_c524), Some(0xffff_0000));
+    assert_eq!(rx_io.last_write(0x0cb0_c528), Some(0xffff_ffff));
+    assert_eq!(rx_io.last_write(0x0cb0_c52c), Some(0xffff_0000));
+    assert_eq!(rx_io.last_write(0x0cb0_c530), Some(0xffff_ffff));
+    assert_eq!(rx_io.last_write(0x0cb0_c534), Some(0xffff_ffff));
     assert_eq!(rx_io.last_write(0x0cb0_c518), Some(0x0000_0009));
     assert_eq!(rx_io.last_write(0x0cb0_c26c), Some(0x0000_7530));
     assert_eq!(rx_io.last_write(0x0cb0_c0c4), Some(0x0003_2010));

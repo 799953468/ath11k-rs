@@ -14,7 +14,6 @@ use crate::version;
 #[derive(Clone, Copy)]
 pub struct OtaRxMgmtMeta {
     pub pdev_id: u32,
-    #[allow(dead_code)]
     pub channel: u32,
     pub freq_mhz: u32,
     pub rssi_dbm: i32,
@@ -854,6 +853,10 @@ mod ipq8074_impl {
         rx_last_mgmt_fc_len: u32,
         #[cfg(feature = "hk09_5g_phya1")]
         rx_first_reject_diag: u32,
+        #[cfg(feature = "hk09_5g_phya1")]
+        rx_poll_ticks: u16,
+        #[cfg(feature = "hk09_5g_phya1")]
+        ce2_rx_diag: u16,
         mgmt_tx_slot_next: u8,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         tx_armed: bool,
@@ -915,6 +918,10 @@ mod ipq8074_impl {
                 rx_last_mgmt_fc_len: 0,
                 #[cfg(feature = "hk09_5g_phya1")]
                 rx_first_reject_diag: 0,
+                #[cfg(feature = "hk09_5g_phya1")]
+                rx_poll_ticks: 0,
+                #[cfg(feature = "hk09_5g_phya1")]
+                ce2_rx_diag: 0,
                 mgmt_tx_slot_next: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 tx_armed: false,
@@ -1345,9 +1352,15 @@ mod ipq8074_impl {
 
     fn refill_local_status_ring(io: &mut PhysMmio, mac_idx: usize) {
         let rxdma = RxdmaController::new(mac_idx_to_wmac(mac_idx));
+        let hw_hp =
+            (rxdma.read_ring_hp(io, RxdmaRingKind::LocalDesc) / 2) % RXDMA_LOCAL_STATUS_ENTRIES;
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         let mut hp = unsafe {
-            (*RADIO_STATE.0.get()).macs[mac_idx].rx_status_hp_entries % RXDMA_LOCAL_STATUS_ENTRIES
+            let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+            if (st.rx_status_hp_entries % RXDMA_LOCAL_STATUS_ENTRIES) != hw_hp {
+                st.rx_status_hp_entries = hw_hp;
+            }
+            hw_hp
         };
         let hw_tp =
             (rxdma.read_ring_tp(io, RxdmaRingKind::LocalDesc) / 2) % RXDMA_LOCAL_STATUS_ENTRIES;
@@ -1792,7 +1805,7 @@ mod ipq8074_impl {
         #[cfg(feature = "experimental_ota_tx_1chain")]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.3tx1 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx10d m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx10h m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")
@@ -2680,6 +2693,14 @@ mod ipq8074_impl {
             };
 
             if rx_armed {
+                #[cfg(feature = "hk09_5g_phya1")]
+                {
+                    // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                    unsafe {
+                        let st = &mut (*RADIO_STATE.0.get()).macs[rx_mac];
+                        st.rx_poll_ticks = st.rx_poll_ticks.wrapping_add(1);
+                    }
+                }
                 refill_local_status_ring(&mut io, rx_mac);
                 flush_free_local_link_ring(&mut io, rx_mac);
                 flush_free_local_pkt_ring(&mut io, rx_mac);
@@ -2951,6 +2972,25 @@ mod ipq8074_impl {
                             k += 1;
                         }
                     }
+
+                    let pkt_hw_tp =
+                        (rxdma.read_ring_tp(&io, RxdmaRingKind::LocalPkt) / 2) % RXDMA_RING_ENTRIES;
+                    // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                    let need_pkt_reclaim = unsafe {
+                        let st = &(*RADIO_STATE.0.get()).macs[rx_mac];
+                        (st.rx_local_hp_entries % RXDMA_RING_ENTRIES) == pkt_hw_tp
+                            && st.free_pkt_head == st.free_pkt_tail
+                    };
+                    if need_pkt_reclaim {
+                        let pkt_pool_base = rxdma_local_buf_pool_paddr(rx_mac);
+                        let mut k = 0u16;
+                        while k < RXDMA_RING_ENTRIES - 1 {
+                            let slot = (pkt_hw_tp + k) % RXDMA_RING_ENTRIES;
+                            let pp = pkt_pool_base + u32::from(slot) * RXDMA_LOCAL_PKT_BUF_SIZE;
+                            repost_local_pkt_buf(&mut io, rx_mac, pp, u32::from(slot));
+                            k += 1;
+                        }
+                    }
                 }
             }
 
@@ -3061,7 +3101,18 @@ mod ipq8074_impl {
         write_u32_le_slice(pdev_stats_buf, 0x30, phy_xray.m3_rxtd_abort_xray); // local_enqued: PHY +0x09D4 M3 IRQ24 (128018<<16|128028)
         write_u32_le_slice(pdev_stats_buf, 0x34, phy_xray.phyrf_pa_abort_ctrl); // local_freed: PHY +0x1a1b4c (non-zero=PA muted)
         write_u32_le_slice(pdev_stats_buf, 0x38, slot_38); // hw_queued: PHY+0x1280d0 (5G) / PHYB+0x1200c4 ROBE_CNT1 (2.4G)
-        write_u32_le_slice(pdev_stats_buf, 0x3c, phy_xray.rxtd_rx_disable_ctrl); // hw_reaped: PHY +0x128178 RX_DISABLE_CTRL
+        #[cfg(feature = "hk09_5g_phya1")]
+        let slot_3c = if pdev_id == 2 {
+            // `0.4rx10e`/`0.4rx10f`: mirror live `WMAC2 + 0x06434` (RO `RXDMA0` error/status
+            // `bits[26:22] = 0x07c0_0000` from stock `q6_fw.elf 0x4b19dc20`; `0` = zero RXDMA0
+            // errors; writable `+0x434` TLV cfg in `0x4b1fcda4` lives on `REO`), keeping `mac0` 5G untouched!
+            io.read32(wmac.phys_base() + 0x06434)
+        } else {
+            phy_xray.rxtd_rx_disable_ctrl
+        };
+        #[cfg(not(feature = "hk09_5g_phya1"))]
+        let slot_3c = phy_xray.rxtd_rx_disable_ctrl;
+        write_u32_le_slice(pdev_stats_buf, 0x3c, slot_3c); // hw_reaped: PHY+0x128178 (5G) / WMAC2+0x06434 RXDMA0 status (2.4G)
         write_u32_le_slice(pdev_stats_buf, 0x40, lmac_xray.mcmn_rx_enable); // underrun: WMAC +0x09224
         write_u32_le_slice(pdev_stats_buf, 0x44, lmac_xray.mcmn_rx_pipe_en); // hw_paused: WMAC +0x09248
         write_u32_le_slice(pdev_stats_buf, 0x48, phy_xray.rxtd_live_cca_stat); // tx_abort: PHY +0x128470 live RXTD AGC/CCA/RSSI
@@ -3136,7 +3187,24 @@ mod ipq8074_impl {
         write_u32_le_slice(pdev_stats_buf, 0x90, phy_xray.rxtd_agc_snap0); // mu_seq_posted: PHY +0x128498
         write_u32_le_slice(pdev_stats_buf, 0x94, phy_xray.rxtd_ch0_nf_measured); // mpdus_sw_flush: PHY +0x12c078
         write_u32_le_slice(pdev_stats_buf, 0x98, phy_xray.rxtd_ch1_nf_measured); // mpdus_hw_filter: PHY +0x12d078
-        write_u32_le_slice(pdev_stats_buf, 0x9c, phy_xray.rxtd_nfcal_start); // mpdus_truncated: PHY +0x128480
+        #[cfg(feature = "hk09_5g_phya1")]
+        let slot_9c = if pdev_id == 2 {
+            // `0.4rx10e`: mirror live Q6 RX poll ticks + `vdev_up`/`rx_armed`/`CE2` free/drops
+            // `(poll_ticks<<16) | (vdev_up<<15) | (rx_armed<<14) | ce2_rx_diag` into `mac1 +0x9c`.
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                let st = &(*RADIO_STATE.0.get()).macs[mac_idx];
+                (u32::from(st.rx_poll_ticks) << 16)
+                    | if st.vdev_up { 1u32 << 15 } else { 0 }
+                    | if st.rx_armed { 1u32 << 14 } else { 0 }
+                    | u32::from(st.ce2_rx_diag & 0x3fff)
+            }
+        } else {
+            phy_xray.rxtd_nfcal_start
+        };
+        #[cfg(not(feature = "hk09_5g_phya1"))]
+        let slot_9c = phy_xray.rxtd_nfcal_start;
+        write_u32_le_slice(pdev_stats_buf, 0x9c, slot_9c); // mpdus_truncated: PHY+0x128480 (5G) / Q6 poll+CE2 diag (2.4G)
         write_u32_le_slice(pdev_stats_buf, 0xa0, lmac_xray.mactx_phy_on_ctrl); // mpdus_ack_failed: WMAC +0x0a220
         write_u32_le_slice(pdev_stats_buf, 0xa4, lmac_xray.mcmn_phy_on_status); // mpdus_expired: WMAC +0x09288
 
@@ -3145,7 +3213,21 @@ mod ipq8074_impl {
         let fw_hptp = (u32::from(lmac_xray.fw_dest_hp) << 16) | u32::from(lmac_xray.fw_dest_tp);
         write_u32_le_slice(pdev_stats_buf, 0xa8, local_hptp); // mid_ppdu_route_change: LOCAL_PKT HP/TP
         write_u32_le_slice(pdev_stats_buf, 0xac, fw_hptp); // status_rcvd: FW_DEST HP/TP
-        write_u32_le_slice(pdev_stats_buf, 0xb0, phy_xray.ch0_synth_en); // rxdma_err: PHY +0x1e0004
+        #[cfg(feature = "hk09_5g_phya1")]
+        let slot_b0 = if pdev_id == 2 {
+            // `0.4rx10g`: strictly read-only mirror of `WMAC2` `RXDMA2REO` (`+0x08030/34`)
+            // and `RXDMA2HOST` (`+0x08038/3c`) low HP/TP bytes into `mac1 +0xb0` (`mac0` untouched!).
+            let reo_hp = io.read32(wmac.phys_base() + 0x08030) & 0xff;
+            let reo_tp = io.read32(wmac.phys_base() + 0x08034) & 0xff;
+            let host_hp = io.read32(wmac.phys_base() + 0x08038) & 0xff;
+            let host_tp = io.read32(wmac.phys_base() + 0x0803c) & 0xff;
+            (reo_hp << 24) | (reo_tp << 16) | (host_hp << 8) | host_tp
+        } else {
+            phy_xray.ch0_synth_en
+        };
+        #[cfg(not(feature = "hk09_5g_phya1"))]
+        let slot_b0 = phy_xray.ch0_synth_en;
+        write_u32_le_slice(pdev_stats_buf, 0xb0, slot_b0); // rxdma_err: PHY+0x1e0004 (5G) / RXDMA2REO|HOST_DST HP/TP (2.4G)
         write_u32_le_slice(pdev_stats_buf, 0xb4, phy_xray.ch0_rx_gain_idx); // rxdma_underrun: PHY +0x1e0080
         write_u32_le_slice(pdev_stats_buf, 0xb8, phy_xray.rxtd_cca_ctrl); // mac_rx_err: PHY +0x128198
         write_u32_le_slice(pdev_stats_buf, 0xbc, lmac_xray.rxpcu_sfm_mpdu_drop_cnt); // phy_err_drop: WMAC +0x0c510 RXPCU SFM/MPDU drop count!
@@ -3194,6 +3276,16 @@ mod ipq8074_impl {
             0xe0,
             ((t2h_drops & 0xffff) << 16) | (live_allocs & 0xffff),
         ); // rx_last_mpdu: (t2h_drops<<16) | live_allocs
+    }
+
+    #[cfg(feature = "hk09_5g_phya1")]
+    pub fn set_ce2_rx_diag(diag: u16) {
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            let g = &mut *RADIO_STATE.0.get();
+            g.macs[0].ce2_rx_diag = diag;
+            g.macs[1].ce2_rx_diag = diag;
+        }
     }
 
     /// Cleanly quiesce active WMACs (`StopPcuReceive` -> `MACTX_PHY_OFF`) and halt booted Cortex-M3
@@ -4739,6 +4831,19 @@ pub fn fill_pdev_stats_xray(pdev_id: u32, pdev_stats_buf: &mut [u8], t2h_drops: 
     #[cfg(feature = "ipq6018")]
     {
         ipq6018_impl::fill_pdev_stats_xray(pdev_id, pdev_stats_buf, t2h_drops);
+    }
+}
+
+/// Latch live `CE2` free-slot / retry / drop diagnostics for `mac1 +0x9c` X-ray (`0.4rx10e`).
+#[cfg(feature = "hk09_5g_phya1")]
+pub fn set_ce2_rx_diag(diag: u16) {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::set_ce2_rx_diag(diag);
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        let _ = diag;
     }
 }
 

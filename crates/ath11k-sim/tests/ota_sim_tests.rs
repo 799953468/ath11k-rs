@@ -1624,8 +1624,8 @@ fn htt_sring_setup_rx_ring_selection_cfg_wmi_mgmt_tx_rx_and_reorder_queue_integr
         RxdmaController::LOCAL_PKT_HDR_OFF0_DEFAULT
     );
 
-    // 3. Verify `WMI_MGMT_RX_EVENTID` exact `ath11k.ko` TLV 1 offsets (`+0x00 = freq_mhz`,
-    //    `+0x3c = band`, `+0x40 = pdev_id`).
+    // 3. Verify `WMI_MGMT_RX_EVENTID` exact `ath11k.ko` TLV 1 offsets (`+0x00 = channel`,
+    //    `+0x3c = pdev_id`, `+0x40 = chan_freq` from `pull_mgmt_rx_params_tlv` `.text + 0x678c..0x6798`).
     let mut phone = VirtualWifi6Client::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
     let probe = phone.build_probe_req(ap_mac_5g, "ATH11K-HK09-160M");
     let (_, wmi_rx) = sim
@@ -1634,6 +1634,20 @@ fn htt_sring_setup_rx_ring_selection_cfg_wmi_mgmt_tx_rx_and_reorder_queue_integr
     assert_eq!(wmi_rx.meta.freq_mhz, 5180);
     assert_eq!(wmi_rx.meta.channel, 36);
     assert_eq!(wmi_rx.meta.pdev_id, 1);
+    let raw_wmi = ath11k_sim::ota_sim::encode_wmi_mgmt_rx_event(&wmi_rx.meta, &wmi_rx.frame_no_fcs)
+        .expect("re-encode WMI_MGMT_RX_EVENTID");
+    assert_eq!(
+        u32::from_le_bytes([raw_wmi[16], raw_wmi[17], raw_wmi[18], raw_wmi[19]]),
+        36
+    );
+    assert_eq!(
+        u32::from_le_bytes([raw_wmi[76], raw_wmi[77], raw_wmi[78], raw_wmi[79]]),
+        1
+    );
+    assert_eq!(
+        u32::from_le_bytes([raw_wmi[80], raw_wmi[81], raw_wmi[82], raw_wmi[83]]),
+        5180
+    );
 
     // 4. Verify `WMI_PEER_REORDER_QUEUE_SETUP` + `TCL` AST + `TQM` flow/MPDU + `CRYPTO` base binding
     //    strictly inside `0x4b94_8000..=0x4b97_ffff` with ZERO host-owned REO writes!
@@ -2138,7 +2152,8 @@ fn hk09_0_4rx6_rxpcu_rff_rx_filter_phy_err_cnt_and_m3_irq_xray() {
     rxpcu2.enable_nss_safe_fw_mgmt_rx(&mut sim.bus, 0x0f);
 
     // 1. Verify `RXPCU_R0_RFF_RX_FILTER` (`+0x0c068`) & `MCAST_FILTER_0/1` (`+0x0c060/+0x0c064`)
-    //    are programmed to stock promiscuous + management + beacon mask (NOT truncated `0x0f`!).
+    //    are programmed to NSS-safe management + my-BSS filter (`CTRL`/`PROMISC`/`COMP_BAR` cleared,
+    //    NOT truncated `0x0f`!).
     assert_eq!(
         sim.bus
             .peek_reg(wmac2.phys_base() + RxPcuController::WMAC_RXPCU_MCAST_FILTER0_OFF),
@@ -2152,7 +2167,7 @@ fn hk09_0_4rx6_rxpcu_rff_rx_filter_phy_err_cnt_and_m3_irq_xray() {
     assert_eq!(
         sim.bus
             .peek_reg(wmac2.phys_base() + RxPcuController::WMAC_RXPCU_RFF_RX_FILTER_OFF),
-        RxPcuController::RXPCU_RFF_RX_FILTER_PROMISC_MGMT
+        RxPcuController::RXPCU_RFF_RX_FILTER_MGMT_SAFE
     );
     assert_eq!(
         sim.bus
@@ -2160,15 +2175,25 @@ fn hk09_0_4rx6_rxpcu_rff_rx_filter_phy_err_cnt_and_m3_irq_xray() {
         RxPcuController::RXPCU_RFF_RX_FILTER2_DEFAULT
     );
 
-    // 2. Verify stock `whal_reset` RXPCU filter-pass masks (`+0x0c524..+0x0c534 = 0xffff_ffff`),
-    //    control enables (`+0x0c08c`, `+0x0c0b8`, `+0x0c0c8`), FW `+0x150a8`, and armed HW
-    //    `RXPCU_PHY_ERR_CNT_1` (`+0x0c2c4/+0x0c2c8 = 0xffff_ffff`).
-    for idx in 0u32..5 {
+    // 2. Verify stock `whal_recv_set_filter_pass_mask` `MD`/`MO` drop masks (`1=DROP, 0=PASS`:
+    //    `+0x0c524/+0x0c52c = 0xffff_0000` passing MGMT & dropping CTRL; `+0x0c528/+0x0c530/+0x0c534 =
+    //    0xffff_ffff` dropping `MD`/`MO` DATA), control enables (`+0x0c08c`, `+0x0c0b8`, `+0x0c0c8`),
+    //    FW `+0x150a8`, and armed HW `RXPCU_PHY_ERR_CNT_1` (`+0x0c2c4/+0x0c2c8 = 0xffff_ffff`).
+    let expected_drop_masks = [
+        RxPcuController::RXPCU_FILTER_DROP_MASK_MGMT_ONLY,
+        RxPcuController::RXPCU_FILTER_DROP_MASK_DROP_ALL,
+        RxPcuController::RXPCU_FILTER_DROP_MASK_MGMT_ONLY,
+        RxPcuController::RXPCU_FILTER_DROP_MASK_DROP_ALL,
+        RxPcuController::RXPCU_FILTER_DROP_MASK_DROP_ALL,
+    ];
+    for (idx, expected_mask) in expected_drop_masks.iter().enumerate() {
         assert_eq!(
             sim.bus.peek_reg(
-                wmac2.phys_base() + RxPcuController::WMAC_RXPCU_FILTER_PASS_MASK0_OFF + idx * 4
+                wmac2.phys_base()
+                    + RxPcuController::WMAC_RXPCU_FILTER_PASS_MASK0_OFF
+                    + (idx as u32) * 4
             ),
-            0xffff_ffff
+            *expected_mask
         );
     }
     assert_eq!(
@@ -2233,7 +2258,7 @@ fn hk09_0_4rx6_rxpcu_rff_rx_filter_phy_err_cnt_and_m3_irq_xray() {
     assert_eq!(lmac_xray.rxpcu_phy_err_cnt1, 0x0000_1234);
     assert_eq!(
         lmac_xray.rxpcu_rff_rx_filter,
-        RxPcuController::RXPCU_RFF_RX_FILTER_PROMISC_MGMT
+        RxPcuController::RXPCU_RFF_RX_FILTER_MGMT_SAFE
     );
     assert_eq!(lmac_xray.rxpcu_sfm_mpdu_drop_cnt, 0x0000_0007);
 

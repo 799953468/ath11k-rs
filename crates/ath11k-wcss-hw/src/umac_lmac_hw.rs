@@ -2313,22 +2313,44 @@ impl RxPcuController {
     /// 3 classes (`FP`, `MD`, `MO`) are enabled on FW `ring_id == 1`: `0xbf | (0xbf << 11) | (0xbf << 22)`.
     pub const RXPCU_FW_RING_TLV_EN0_FP_MD_MO: u32 = 0x2fc5_f8bf;
 
-    /// Stock `whal_recv_set_filters` (`0x4b19ea60..0x4b19ed80`) FW-ring (`ring_id == 1`) 2-bit-per-slot
-    /// Management (`FP | MD | MO`) destination ring select (`+0x15010..+0x1501c`) & buffer select
-    /// (`+0x150b8..+0x150c4`). `0b11` = DROP (`whal_reset` default), `0b01` = FW `RXDMA0`/`LOCAL_PKT`.
-    /// Host/NSS DATA (`+0x1500c`, `+0x150b4`) and CTRL (`+0x15020..+0x1502c`) are NEVER modified.
+    /// Stock `whal_recv_set_filters` (`0x4b19ea60..0x4b19f3cc`) & `whal_reset` (`0x4b1c09a8..0x4b1c09bc`)
+    /// 2-bit-per-slot `RXOLE` destination ring-select (`+0x1500c..+0x15030`) & buffer-select
+    /// (`+0x150b4..+0x150d4`): `0b00` = Ring 0 (Host/REO), `0b01` = Ring 1 (FW `LOCAL_PKT`/`FW_DEST`),
+    /// `0b10` = Ring 2 (MON), `0b11` = DROP before `RXDMA0`!
+    /// Host/NSS `FP` my-BSS DATA bits (`0x0000_30c3` in `+0x1500c`/`+0x150b4`), `+0x15060`, and
+    /// `+0x15074..+0x15090` are ALWAYS preserved 100% untouched.
+    pub const WMAC_RXOLE_DATA_RING_SEL_OFF: u32 = 0x1500c;
+    pub const WMAC_RXOLE_DATA_BUF_SEL_OFF: u32 = 0x150b4;
+    /// Stock `whal_reset` (`0x4b1c09a8..0x4b1c09bc`) initializes ALL 20 `RXOLE` destination ring-select
+    /// dwords (`+0x1500c..+0x15058`) to `0xffff_ffff` (`0b11` = DROP before `RXDMA0`), paired `+0xa8`
+    /// with the 20 buffer-select dwords (`+0x150b4..+0x15100`, `0x4b19e820..0x4b19e854`).
+    pub const RXOLE_RING_SEL_DWORDS: u32 = 20;
+    pub const WMAC_RXOLE_RING_SEL_BASE_OFF: u32 = 0x1500c;
+    pub const WMAC_RXOLE_BUF_SEL_BASE_OFF: u32 = 0x150b4;
     pub const WMAC_RXOLE_MGMT_RING_SEL0_OFF: u32 = 0x15010;
     pub const WMAC_RXOLE_MGMT_RING_SEL1_OFF: u32 = 0x15014;
     pub const WMAC_RXOLE_MGMT_RING_SEL2_OFF: u32 = 0x15018;
     pub const WMAC_RXOLE_MGMT_RING_SEL3_OFF: u32 = 0x1501c;
+    pub const WMAC_RXOLE_CTRL_RING_SEL0_OFF: u32 = 0x15020;
+    pub const WMAC_RXOLE_CTRL_RING_SEL1_OFF: u32 = 0x15024;
+    pub const WMAC_RXOLE_CTRL_RING_SEL2_OFF: u32 = 0x15028;
+    pub const WMAC_RXOLE_CTRL_RING_SEL3_OFF: u32 = 0x1502c;
+    pub const WMAC_RXOLE_OTHER_RING_SEL_OFF: u32 = 0x15030;
     pub const WMAC_RXOLE_MGMT_BUF_SEL0_OFF: u32 = 0x150b8;
     pub const WMAC_RXOLE_MGMT_BUF_SEL1_OFF: u32 = 0x150bc;
     pub const WMAC_RXOLE_MGMT_BUF_SEL2_OFF: u32 = 0x150c0;
     pub const WMAC_RXOLE_MGMT_BUF_SEL3_OFF: u32 = 0x150c4;
+    pub const WMAC_RXOLE_CTRL_BUF_SEL0_OFF: u32 = 0x150c8;
+    pub const WMAC_RXOLE_CTRL_BUF_SEL1_OFF: u32 = 0x150cc;
+    pub const WMAC_RXOLE_CTRL_BUF_SEL2_OFF: u32 = 0x150d0;
+    pub const WMAC_RXOLE_CTRL_BUF_SEL3_OFF: u32 = 0x150d4;
     pub const RXOLE_MGMT_RING_FW_WORD: u32 = 0x1555_5555;
     pub const RXOLE_MGMT_RING_FW_TAIL: u32 = 0x0000_0015;
     pub const RXOLE_MGMT_BUF_FW_WORD: u32 = 0x1555_5555;
     pub const RXOLE_MGMT_BUF_FW_TAIL: u32 = 0x0000_0015;
+    /// `0b11` = DROP in `RXOLE` before `RXDMA0` (`whal_reset 0x4b1c09a8..bc`, `whal_recv_set_filters 0x4b19efe8`).
+    pub const RXOLE_RING_DROP_WORD: u32 = 0x3fff_ffff;
+    pub const RXOLE_RING_DROP_TAIL: u32 = 0x0000_003f;
 
     /// Stock `whal_init` / `whal_reset` / `whal_recv` WMAC RXPCU, RXOLE, RXDMA0 & MCMN registers
     /// (`0x4b1be118..0x4b1be24c`, `0x4b1bfc38..0x4b1bfd54`, `0x4b1c0870..0x4b1c08a8`, `0x4b19e108..0x4b19e378`).
@@ -2387,9 +2409,22 @@ impl RxPcuController {
     /// [7]=PROMISC, [9]=PROBEREQ`, etc.). Writing `0x0f` clears BEACON/PROMISC/PROBEREQ!
     pub const WMAC_RXPCU_RFF_RX_FILTER_OFF: u32 = 0x0c068;
     pub const WMAC_RXPCU_RFF_RX_FILTER2_OFF: u32 = 0x0c06c;
-    /// Stock `whal_recv_set_rx_filter` (`0x4b5105f0`) passive-RX promiscuous + management + beacon mask.
+    /// Stock `whal_recv_set_rx_filter` (`0x4b5105f0`) promiscuous + management + control mask (legacy).
     pub const RXPCU_RFF_RX_FILTER_PROMISC_MGMT: u32 = 0x6012_e6bf;
+    /// `0.4rx10f`: NSS-safe management + my-BSS filter (`0x6012_e6bf & !0x0000_0488`): clears
+    /// `bit[3]` (`CTRL`), `bit[7]` (`PROMISC`), and `bit[10]` (`COMP_BAR`) so neighbor Control
+    /// (`ACK`/`RTS`/`CTS`/`BA`) and unassociated `MO` Data frames are dropped in `RXPCU` before
+    /// `RXOLE -> RXDMA0`, while `UCAST|MCAST|BCAST` (`0x07`), `BEACON` (`0x10`), `MYBEACON` (`0x20`),
+    /// and `PROBEREQ` (`0x200`) stay enabled!
+    pub const RXPCU_RFF_RX_FILTER_MGMT_SAFE: u32 = 0x6012_e237;
     pub const RXPCU_RFF_RX_FILTER2_DEFAULT: u32 = 0x0000_4d00;
+    /// Stock `whal_recv_set_filter_pass_mask` (`0x4b19e554..0x4b19e734`) & `whal_recv_set_rx_filter`
+    /// (`0x4b19e098..0x4b19e0ec`) `MD`/`MO` drop masks (`+0x0c524..+0x0c534`, polarity `1 = DROP`,
+    /// `0 = PASS` via `sub(#-1, mask)`!):
+    /// - `0xffff_0000`: PASS all 16 MGMT subtypes (`bits[15:0]=0`), DROP all 16 CTRL subtypes (`bits[31:16]=1`).
+    /// - `0xffff_ffff`: DROP all `MD`/`MO` DATA subtypes (my-BSS `FP` DATA is unaffected!).
+    pub const RXPCU_FILTER_DROP_MASK_MGMT_ONLY: u32 = 0xffff_0000;
+    pub const RXPCU_FILTER_DROP_MASK_DROP_ALL: u32 = 0xffff_ffff;
     /// Stock `whal_reset` (`0x4b1c0a00..0x4b1c0ab0`) & `whal_recv` (`0x4b19e734..0x4b19e86c`) RXPCU enables.
     pub const WMAC_RXPCU_CFG_08C_OFF: u32 = 0x0c08c;
     pub const WMAC_RXPCU_CFG_0B8_OFF: u32 = 0x0c0b8;
@@ -2638,14 +2673,19 @@ impl RxPcuController {
         io.rmw_keep(flush_reg, 0x0006_ffff, 0);
 
         // 3. Configure FW-owned (`LOCAL_PKT`/`FW_DEST`, `ring_id == 1`) RXOLE routing, TLV enable,
-        //    and WDOG registers (`wal_rx_setup 0x4b1e6448`, `whal_recv_set_filters 0x4b19e7a8..0x4b19ed80`,
-        //    `whal_reset 0x4b1bfc48..0x4b1bfd54`).
-        //    CRITICAL (`0.4rx9v`): Route ALL 3 filter classes (`FP | MD | MO`) of 802.11 Management
-        //    subtypes `0..15` to FW `ring_id == 1` (`+0x15098 = 0x3fff_ffff`, `+0x1509c = 0x0103_ffff`,
-        //    `+0x150ac = 0x2fc5_f8bf`, `+0x15010..1c = 0x1555_5555`/`0x15`, `+0x150b8..c4 = 0x1555_5555`/`0x15`)
-        //    so other-BSS neighbor Beacons (`MO`) and promiscuous Probe Requests (`MD`/`MO`) reach
-        //    `RXDMA0 FW_DEST`, while host/NSS DATA (`+0x1500c`, `+0x150b4`), CTRL (`+0x15020..+0x1502c`),
-        //    `+0x15060`, and `+0x15074..+0x15090` stay 100% untouched!
+        //    and WDOG registers (`wal_rx_setup 0x4b1e6448`, `whal_recv_set_filters 0x4b19e7a8..0x4b19f3cc`,
+        //    `whal_reset 0x4b1bfc48..0x4b1bfd54`, `0x4b1c09a8..0x4b1c09bc`).
+        //    CRITICAL (`0.4rx9v` + `0.4rx10g`):
+        //    - First match stock `whal_reset` (`0x4b1c09a8..0x4b1c09bc`) by filling ALL 20 `RXOLE`
+        //      destination ring-select dwords (`+0x1500c..+0x15058`, strictly `< +0x15060`) with
+        //      `0xffff_ffff` (`0b11` = DROP before `RXDMA0`) and clearing all 20 paired buffer-select
+        //      dwords (`+0x150b4..+0x15100`) to `0`. This eliminates EVERY hardware-reset `0b00`
+        //      (Ring 0 `RXDMA2REO`) leak (`+0x15034..+0x15058` + unassociated `FP` Data `+0x1500c`)
+        //      that previously head-of-line blocked the 8-deep `RXOLE -> RXDMA0` FIFO!
+        //    - Then route ONLY 802.11 Management (`FP | MD | MO`, subtypes `0..15`) to FW `ring_id == 1`
+        //      (`+0x15098 = 0x3fff_ffff`, `+0x1509c = 0x0103_ffff`, `+0x150ac = 0x2fc5_f8bf`,
+        //      `+0x15010..1c = 0x1555_5555`/`0x15`, `+0x150b8..c4 = 0x1555_5555`/`0x15`).
+        //    - Host/NSS `+0x15060` and `+0x15074..+0x15090` stay 100% untouched!
         io.rmw_keep(
             self.wmac_reg(Self::RXPCU_LOCAL_TLV_CFG_WMAC_OFF),
             0x00ff_f03f,
@@ -2676,6 +2716,18 @@ impl RxPcuController {
             Self::RXPCU_FW_RING_TLV_EN0_FP_MD_MO,
         );
         io.write32(self.wmac_reg(Self::RXPCU_FW_RING_TLV_EN1_WMAC_OFF), 0);
+        let mut rxole_idx = 0u32;
+        while rxole_idx < Self::RXOLE_RING_SEL_DWORDS {
+            io.write32(
+                self.wmac_reg(Self::WMAC_RXOLE_RING_SEL_BASE_OFF + rxole_idx * 4),
+                0xffff_ffff,
+            );
+            io.write32(
+                self.wmac_reg(Self::WMAC_RXOLE_BUF_SEL_BASE_OFF + rxole_idx * 4),
+                0,
+            );
+            rxole_idx += 1;
+        }
         io.write32(
             self.wmac_reg(Self::WMAC_RXOLE_MGMT_RING_SEL0_OFF),
             Self::RXOLE_MGMT_RING_FW_WORD,
@@ -2774,10 +2826,11 @@ impl RxPcuController {
         io.write32(self.wmac_reg(0x06484), 0xffff_ffff);
         io.rmw_keep(self.wmac_reg(0x06438), 0x0000_003e, 0);
 
-        // 5b. Program exact stock Hawkeye `RXPCU_R0_RFF_RX_FILTER` (`+0x0c068`), multicast hash
-        //     (`+0x0c060/64`), RFF subtype pass masks (`+0x0c524..+0x0c534`), `whal_init`/`whal_reset`/
-        //     `whal_recv` RXPCU core/WDOG controls (`+0x0c518`, `+0x0c26c`, `+0x0c258/5c/64`,
-        //     `+0x0c08c/94/b8/c4/c8/e0`), and arm hardware `RXPCU_PHY_ERR_CNT_1` (`+0x0c2c0`).
+        // 5b. Program exact stock Hawkeye `RXPCU_R0_RFF_RX_FILTER` (`+0x0c068` without `CTRL`/`PROMISC`/
+        //     `COMP_BAR`), multicast hash (`+0x0c060/64`), `MD`/`MO` subtype drop masks (`+0x0c524..+0x0c534`,
+        //     `1 = DROP`, `0 = PASS`: pass all 16 Mgmt subtypes, drop all Ctrl & `MD`/`MO` Data),
+        //     `whal_init`/`whal_reset`/`whal_recv` RXPCU core/WDOG controls (`+0x0c518`, `+0x0c26c`,
+        //     `+0x0c258/5c/64`, `+0x0c08c/94/b8/c4/c8/e0`), and arm `RXPCU_PHY_ERR_CNT_1` (`+0x0c2c0`).
         io.write32(
             self.wmac_reg(Self::WMAC_RXPCU_MCAST_FILTER0_OFF),
             0xffff_ffff,
@@ -2789,21 +2842,33 @@ impl RxPcuController {
         io.rmw_keep(
             self.wmac_reg(Self::WMAC_RXPCU_RFF_RX_FILTER_OFF),
             0x1fe0_0000,
-            Self::RXPCU_RFF_RX_FILTER_PROMISC_MGMT,
+            Self::RXPCU_RFF_RX_FILTER_MGMT_SAFE,
         );
         io.rmw_keep(
             self.wmac_reg(Self::WMAC_RXPCU_RFF_RX_FILTER2_OFF),
             0x000f_ff00,
             Self::RXPCU_RFF_RX_FILTER2_DEFAULT,
         );
-        let mut pm = 0u32;
-        while pm < 5 {
-            io.write32(
-                self.wmac_reg(Self::WMAC_RXPCU_FILTER_PASS_MASK0_OFF + pm * 4),
-                0xffff_ffff,
-            );
-            pm += 1;
-        }
+        io.write32(
+            self.wmac_reg(Self::WMAC_RXPCU_FILTER_PASS_MASK0_OFF),
+            Self::RXPCU_FILTER_DROP_MASK_MGMT_ONLY,
+        );
+        io.write32(
+            self.wmac_reg(Self::WMAC_RXPCU_FILTER_PASS_MASK0_OFF + 4),
+            Self::RXPCU_FILTER_DROP_MASK_DROP_ALL,
+        );
+        io.write32(
+            self.wmac_reg(Self::WMAC_RXPCU_FILTER_PASS_MASK0_OFF + 8),
+            Self::RXPCU_FILTER_DROP_MASK_MGMT_ONLY,
+        );
+        io.write32(
+            self.wmac_reg(Self::WMAC_RXPCU_FILTER_PASS_MASK0_OFF + 12),
+            Self::RXPCU_FILTER_DROP_MASK_DROP_ALL,
+        );
+        io.write32(
+            self.wmac_reg(Self::WMAC_RXPCU_FILTER_PASS_MASK0_OFF + 16),
+            Self::RXPCU_FILTER_DROP_MASK_DROP_ALL,
+        );
         // Stock `whal_reset` (`0x4b1bfc68..74`, `0x4b1bfcd8..f8`): program `RXPCU_WDOG_LIMIT = 0x7530`
         // (`30,000`) and enable `WMAC + 0x0c518` (`bit[3]=1` then `bit[0]=1`).
         io.rmw_keep(

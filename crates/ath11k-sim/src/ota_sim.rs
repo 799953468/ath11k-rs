@@ -481,13 +481,13 @@ pub fn encode_wmi_mgmt_rx_event(meta: &WmiMgmtRxMeta, frame_no_fcs: &[u8]) -> Si
     let tlv1_hdr = (u32::from(WMI_TAG_MGMT_RX_HDR) << 16) | (WMI_MGMT_RX_HDR_LEN as u32);
     buf[12..16].copy_from_slice(&tlv1_hdr.to_le_bytes());
 
-    // Exact Linux `ath11k.ko` (`ath11k_wmi_tlv_mgmt_rx_parse` `0x6584..0x65e4`,
-    // `docs/ipq8074-lmac-umac-re.md` Sec 4.12) `wmi_mgmt_rx_hdr` (68 B):
-    // +0x00 = channel (freq MHz), +0x1c = rssi, +0x24 = tsf, +0x28..+0x34 = rssi_ctl[0..3],
-    // +0x3c = band (0 = 2.4 GHz, 1 = 5 GHz), +0x40 = pdev_id (1 = 5 GHz, 2 = 2.4 GHz).
-    let band: u32 = if meta.freq_mhz >= 4000 { 1 } else { 0 };
+    // Exact upstream Linux `ath11k.ko` (`pull_mgmt_rx_params_tlv` `.text + 0x678c..0x6798`,
+    // `struct wmi_mgmt_rx_hdr`, 68 B):
+    // +0x00 = channel (IEEE 1..14 / 36..165), +0x1c = rssi, +0x24 = tsf,
+    // +0x28..+0x34 = rssi_ctl[0..3], +0x3c = pdev_id (1 = 5 GHz, 2 = 2.4 GHz),
+    // +0x40 = chan_freq (MHz, e.g. 5180 / 2412).
     let hdr_words: [u32; 17] = [
-        meta.freq_mhz,
+        meta.channel,
         meta.snr_db as u32,
         meta.rate_kbps,
         meta.phy_mode,
@@ -502,8 +502,8 @@ pub fn encode_wmi_mgmt_rx_event(meta: &WmiMgmtRxMeta, frame_no_fcs: &[u8]) -> Si
         meta.snr_db as u32,
         meta.snr_db as u32,
         meta.tsf_u32,
-        band,
         meta.pdev_id,
+        meta.freq_mhz,
     ];
     let mut off = 16usize;
     for w in hdr_words {
@@ -586,7 +586,7 @@ pub fn validate_wmi_mgmt_rx_event(wire: &[u8]) -> SimResult<ValidatedWmiMgmtRxEv
         });
     }
 
-    let freq_mhz = read_u32(16);
+    let channel = read_u32(16);
     let snr_db = read_u32(20) as i32;
     let rate_kbps = read_u32(24);
     let phy_mode = read_u32(28);
@@ -595,9 +595,9 @@ pub fn validate_wmi_mgmt_rx_event(wire: &[u8]) -> SimResult<ValidatedWmiMgmtRxEv
     let rssi_dbm = read_u32(44) as i32;
     let tsf_l32 = read_u32(52);
     let tsf_u32 = read_u32(72);
-    let band = read_u32(76);
-    let pdev_id = read_u32(80);
-    let channel = if (2412..=2472).contains(&freq_mhz) {
+    let pdev_id = read_u32(76);
+    let freq_mhz = read_u32(80);
+    let expected_channel = if (2412..=2472).contains(&freq_mhz) {
         (freq_mhz - 2407) / 5
     } else if freq_mhz == 2484 {
         14
@@ -606,11 +606,18 @@ pub fn validate_wmi_mgmt_rx_event(wire: &[u8]) -> SimResult<ValidatedWmiMgmtRxEv
     } else {
         0
     };
-    let expected_band: u32 = if freq_mhz >= 4000 { 1 } else { 0 };
-    if band != expected_band {
+    if pdev_id == 0 || pdev_id > 3 {
         return Err(SimError::Protocol {
             context: "validate_wmi_mgmt_rx_event",
-            detail: format!("band {band} != expected {expected_band} for freq {freq_mhz} MHz"),
+            detail: format!("invalid pdev_id {pdev_id} at wmi_mgmt_rx_hdr +0x3c"),
+        });
+    }
+    if expected_channel != 0 && channel != expected_channel {
+        return Err(SimError::Protocol {
+            context: "validate_wmi_mgmt_rx_event",
+            detail: format!(
+                "channel {channel} != expected {expected_channel} for freq {freq_mhz} MHz"
+            ),
         });
     }
 
