@@ -113,6 +113,45 @@ impl RegIo for PollingMockIo {
     fn barrier(&self) {}
 }
 
+/// Stateful mock for testing bounded polling registers that set bit 0 after `set_on_read_count` reads.
+struct SetBitPollingMockIo {
+    regs: BTreeMap<u32, u32>,
+    poll_reads: core::cell::Cell<u32>,
+    set_on_read_count: u32,
+    poll_addr: u32,
+}
+
+impl SetBitPollingMockIo {
+    fn new(poll_addr: u32, set_on_read_count: u32) -> Self {
+        Self {
+            regs: BTreeMap::new(),
+            poll_reads: core::cell::Cell::new(0),
+            set_on_read_count,
+            poll_addr,
+        }
+    }
+}
+
+impl RegIo for SetBitPollingMockIo {
+    fn read32(&self, phys_addr: u32) -> u32 {
+        let val = *self.regs.get(&phys_addr).unwrap_or(&0);
+        if phys_addr == self.poll_addr {
+            let count = self.poll_reads.get().saturating_add(1);
+            self.poll_reads.set(count);
+            if count >= self.set_on_read_count {
+                return val | 1u32;
+            }
+        }
+        val
+    }
+
+    fn write32(&mut self, phys_addr: u32, value: u32) {
+        self.regs.insert(phys_addr, value);
+    }
+
+    fn barrier(&self) {}
+}
+
 #[test]
 fn hw_peer_entry_layout_and_ciphers_match_ipq8074() {
     assert_eq!(core::mem::size_of::<HwPeerEntry>(), 128);
@@ -458,20 +497,38 @@ fn mac_bssid_packing_and_rxpcu_txpcu_ole_config() {
 fn hwsch_fes_tsf_tbtt_edca_and_crypto_flush() {
     let mut io = MockRegIo::new();
     let hwsch = HwschController::new(WmacId::Wmac0);
+    // Simulate stale boot pause bits (`+0x0264 bit[13]`, `+0x0234 = 0xffff`) + pause-done ack.
+    io.preload(0x0caa_a264, 0xffff_2000);
+    io.preload(0x0caa_a234, 0x0000_ffff);
+    io.preload(0x0caa_a240, 0x0000_0001);
     hwsch.init_fes_scheduler(&mut io, 0x000f);
     assert_eq!(io.last_write(0x0caa_c5e4), Some(0x0100_0001));
     assert_eq!(io.last_write(0x0caa_c510), Some(0xf0f0_aaaa));
-    // Active-HIGH `+0x0138` = `0x000f`; active-LOW `+0x0264[31:16]` = `!0x000f` (`0xfff0`), `[13:0] = 0x0603`.
+    // Active-HIGH `+0x0138` = `0x000f`; active-LOW `+0x0264[31:16]` = `!0x000f` (`0xfff0`),
+    // `[15:13] = 0` (stale pause bit[13] cleared!), `[12:0] = 0x0603`.
     assert_eq!(io.last_write(0x0caa_a138), Some(0x0000_000f));
     assert_eq!(io.last_write(0x0caa_a264), Some(0xfff0_0603));
+    assert_eq!(io.last_write(0x0caa_a11c), Some(1u32 << 9));
+    assert_eq!(io.last_write(0x0caa_a118), Some(1u32 << 21));
+    assert_eq!(io.last_write(0x0caa_b220), Some(1u32 << 3));
     assert_eq!(io.last_write(0x0caa_a120), Some(0x1111_1111));
     assert_eq!(io.last_write(0x0caa_a124), Some(0x1111_1111));
-    assert_eq!(io.last_write(0x0caa_a23c), Some(0x0000_ffff));
+    // `+0x023c` (`SCH_PAUSE_CMD_RING`) MUST commit `0x8000_0000` (UNPAUSE ALL), NEVER `0x0000_ffff`!
+    assert_eq!(io.last_write(0x0caa_a23c), Some(0x8000_0000));
+    // `+0x0234` (`RING_PAUSED_STATUS`) W1C-cleared stale `0x0000_ffff`.
+    assert_eq!(io.last_write(0x0caa_a234), Some(0x0000_ffff));
     assert_eq!(io.last_write(0x0caa_c598), Some(0x0000_fffe));
     assert_eq!(io.last_write(0x0caa_c5a0), Some(0x0000_fffe));
     assert_eq!(io.last_write(0x0caa_e194), Some(0xd035_007e));
     assert_eq!(io.last_write(0x0caa_e12c), Some(0x8000_0000));
     assert_eq!(io.last_write(0x0caa_a108), Some(1));
+
+    // Verify bounded polling `resume_all_rings` acks when `+0x0240 bit[0]` rises, and times out safely otherwise.
+    let mut resume_poll = SetBitPollingMockIo::new(hwsch.reg(HwschController::SCH_PAUSE_DONE), 3);
+    assert!(hwsch.resume_all_rings(&mut resume_poll, 10));
+    let mut resume_timeout =
+        SetBitPollingMockIo::new(hwsch.reg(HwschController::SCH_PAUSE_DONE), 99);
+    assert!(!hwsch.resume_all_rings(&mut resume_timeout, 5));
 
     assert!(hwsch
         .configure_fes_ring(&mut io, 2, 0x4b92_0000, 0x0040_0001)

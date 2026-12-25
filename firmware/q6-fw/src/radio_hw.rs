@@ -1983,6 +1983,10 @@ mod ipq8074_impl {
         let txpcu = TxPcuController::new(mac);
         txpcu.configure_ota_tx_single_chain(io, is_5ghz);
 
+        // Final stock `whal_hwsch_resume` (`0x4b1a6a38..0x4b1a6ac8`) + W1C clear of `+0x0234`
+        // strictly AFTER Ring 8/9, Status Ring, TSF/TBTT, and `PDG/TXDMA/TXPCU/AMPI` are armed!
+        let _ = hwsch.resume_all_rings(io, HwschController::DEFAULT_RESUME_POLLS);
+
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
             let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
@@ -2089,7 +2093,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx2 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx3 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(

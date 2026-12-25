@@ -1845,12 +1845,22 @@ impl HwschController {
     pub const STATUS_RING_WATERMARK: u32 = 0x0228;
     pub const RING_WDOG_CFG0: u32 = 0x022c;
     pub const RING_WDOG_CFG1: u32 = 0x0230;
-    /// Live active/pending `HWSCH` CMD ring bitmask (`bits[15:0]`, `0x4b1a7670`).
-    pub const RING_ACTIVE_STATUS: u32 = 0x0234;
-    /// Per-ring status/completion event enable mask (`0x0000_ffff`, `0x4b1bfe2c`).
-    pub const RING_STATUS_IRQ_EN: u32 = 0x023c;
-    /// Global ring hold/pause mask (`0` = unpaused, `0x4b1bfe00`).
-    pub const RING_HOLD_CTRL: u32 = 0x0240;
+    /// Live `HWSCH` paused/halted CMD ring bitmask (`bits[15:0]`, `1 = PAUSED`, `0 = RUNNING`,
+    /// W1C-clearable per `0x4b199888..0x4b19993c`, `0x4b1a6944`).
+    pub const RING_PAUSED_STATUS: u32 = 0x0234;
+    /// Backwards-compatible alias for [`Self::RING_PAUSED_STATUS`].
+    pub const RING_ACTIVE_STATUS: u32 = Self::RING_PAUSED_STATUS;
+    /// `HWSCH_R0_SCH_PAUSE_CMD_RING` (`bits[15:0]` = per-ring PAUSE request mask `1=PAUSE, 0=UNPAUSE`,
+    /// `bit[31]` = global pause/unpause commit strobe; `0x8000_0000` = UNPAUSE ALL 16 rings,
+    /// verified `whal_hwsch_pause 0x4b1a688c..0x4b1a68e8` & `whal_hwsch_resume 0x4b1a6a38..0x4b1a6ac8`).
+    pub const SCH_PAUSE_CMD_RING: u32 = 0x023c;
+    /// `HWSCH_R0_SCH_PAUSE_DONE` (`bit[0] == 1` ack after SW clears to `0` and commits `+0x023c`,
+    /// verified `0x4b1a68bc`, `0x4b1a6914`, `0x4b1a6a70`, `0x4b1a6a8c`).
+    pub const SCH_PAUSE_DONE: u32 = 0x0240;
+    /// Stock `whal_hwsch_init` (`0x4b1b31f4..0x4b1b3204`, `WMAC + 0x2b220`): sets `bit[3]`.
+    pub const R1_SCHED_ENABLE_MISC: u32 = 0x1220;
+    pub const SCH_UNPAUSE_ALL_COMMIT: u32 = 0x8000_0000;
+    pub const DEFAULT_RESUME_POLLS: u32 = 1_000;
     pub const EDCA_BACKOFF_TIMER_BASE: u32 = 0x0244;
     /// Per-ring scheduler filter/pause byte (`+0x0254 + (r & !3)`, lane `(r & 3) * 8`:
     /// `bit[3] = 1` ring filter valid/active, `bit[2] = 0` unpaused; `0x4b1a7ac0..0x4b1a7de8`).
@@ -1937,25 +1947,33 @@ impl HwschController {
     }
 
     /// Initialize `HWSCH` rings, static `R2_CMD_RING_CFG0/1`, 40-byte entry size (`+0x03b8 = 0x28`),
-    /// arbitration weights, stock `whal_init` priority/watchdog/IRQ enables, and arm the FES fetcher
-    /// (`0x4b1999b0..0x4b199c50`, `0x4b1be270..0x4b1be638`, `0x4b1bfc20..0x4b1bfe38`).
+    /// arbitration weights, stock `whal_init`/`whal_hwsch_init` control enables, and unpause all
+    /// rings via exact stock `whal_hwsch_resume` (`0x4b1999b0..0x4b199c50`, `0x4b1a6a38..0x4b1a6ac8`,
+    /// `0x4b1b315c..0x4b1b3228`, `0x4b1be270..0x4b1be638`).
     pub fn init_fes_scheduler<IO: RegIo>(&self, io: &mut IO, ring_enable_mask: u16) {
         io.write32(self.reg(Self::RING_PAUSE_CTRL_INIT), 0);
         io.write32(self.reg(Self::RING_PAUSE_CTRL0), 0);
         io.write32(self.reg(Self::RING_PAUSE_CTRL1), 0);
         io.write32(self.reg(Self::R2_CMD_RING_FLUSH0), 0);
         io.write32(self.reg(Self::R2_CMD_RING_FLUSH1), 0);
-        io.write32(self.reg(Self::RING_HOLD_CTRL), 0);
+        io.write32(self.reg(Self::SCH_PAUSE_DONE), 0);
         io.write32(self.reg(Self::RING_IRQ_CLR), 0xffff_ffff);
-        io.rmw_keep(self.reg(Self::TSF_AND_RING_CTRL), 0x03e7_ffff, 0);
 
-        // Stock `whal_init` (`0x4b1be5cc..0x4b1be638`, `0x4b1bfc20..0x4b1bfe2c`):
-        // priority map, watchdog timers, completion IRQ enables, R2 ring unmask, and core clock.
+        // Stock `whal_hwsch_init` (`0x4b1b315c..0x4b1b3228`):
+        // - `FES_CTRL (+0x011c)`: set `bit[9]` (`0x200`).
+        // - `TSF_AND_RING_CTRL (+0x0118)`: set `bit[21]` (`0x0020_0000`).
+        // - `WMAC + 0x2b220 (+0x1220)`: set `bit[3]` (`0x8`).
+        io.rmw_keep(self.reg(Self::FES_CTRL), 0x2fff_fdff, 1u32 << 9);
+        io.rmw_keep(self.reg(Self::TSF_AND_RING_CTRL), 0x03c7_ffff, 1u32 << 21);
+        io.rmw_keep(self.reg(Self::R1_SCHED_ENABLE_MISC), 0x0000_0017, 1u32 << 3);
+
+        // Stock `whal_init` (`0x4b1be5cc..0x4b1be638`, `0x4b1bfc20..0x4b1bfe00`):
+        // priority map, watchdog timers, NAV/CCA, R2 ring unmask, and core clock.
+        // NEVER write `0x0000_ffff` to `+0x023c` (`SCH_PAUSE_CMD_RING`): bits[15:0] PAUSE rings!
         io.write32(self.reg(Self::RING_PRI_MAP0), 0x1111_1111);
         io.write32(self.reg(Self::RING_PRI_MAP1), 0x1111_1111);
         io.write32(self.reg(Self::RING_WDOG_CFG0), 0x0000_0100);
         io.write32(self.reg(Self::RING_WDOG_CFG1), 0x0000_01f4);
-        io.write32(self.reg(Self::RING_STATUS_IRQ_EN), 0x0000_ffff);
         io.write32(self.reg(Self::NAV_CCA_CTRL), 0x0000_0140);
         io.write32(self.reg(Self::R2_RING_UNMASK0), 0x0000_fffe);
         io.write32(self.reg(Self::R2_RING_UNMASK1), 0x0000_fffe);
@@ -2000,14 +2018,14 @@ impl HwschController {
         // Enable selected FES rings:
         // - `HWSCH+0x0138[15:0]` is active-HIGH (`1 = ENABLE`, `0x4b1a7e90..0x4b1a7ea8`).
         // - `HWSCH+0x0264[31:16]` is INVERTED active-LOW (`0 = ENABLE`, `1 = PAUSE/DISABLE`,
-        //   verified `0x4b199a14..0x4b199a34`: `r3 = 0xffff_0000 ^ (cur[13:0] | (mask << 16))`),
-        //   while `bits[13:0]` hold `HWSCH` enable bits (`0x0603`, `0x4b1be270..0x4b1be2b4`).
+        //   verified `0x4b199a14..0x4b199a34`), `bits[15:13]` MUST be `0` (clear pause request,
+        //   `0x4b1bfe50..0x4b1bfe6c`), and `bits[12:0]` include `0x0603` (`0x4b1be270..0x4b1be2b4`).
         io.rmw_keep(
             self.reg(Self::RING_ENABLE_MASK0),
             !0x0000_ffff,
             u32::from(ring_enable_mask),
         );
-        let cur_lo = (io.read32(self.reg(Self::SCHED_CMD_RING_EN)) & 0x0000_3fff)
+        let cur_lo = (io.read32(self.reg(Self::SCHED_CMD_RING_EN)) & 0x0000_1fff)
             | Self::SCHED_CMD_RING_EN_LO_DEFAULT;
         let inv_hi = (!u32::from(ring_enable_mask) & 0x0000_ffff) << 16;
         io.write32(self.reg(Self::SCHED_CMD_RING_EN), inv_hi | cur_lo);
@@ -2016,7 +2034,48 @@ impl HwschController {
 
         // Master scheduler enable (`HWSCH+0x0108` bit 0).
         io.rmw_keep(self.reg(Self::SCHED_ENABLE), 0xffff_fffe, 0x0000_0001);
+
+        // Unpause all 16 CMD rings via exact stock `whal_hwsch_resume` (`0x4b1a6a38..0x4b1a6ac8`).
+        let _ = self.resume_all_rings(io, Self::DEFAULT_RESUME_POLLS);
+    }
+
+    /// Execute exact stock `whal_hwsch_resume` (`0x4b1a6a38..0x4b1a6ac8`) + W1C clear of any
+    /// latched paused ring bits (`0x4b19993c`) so `HWSCH` actively fetches enabled CMD rings.
+    ///
+    /// Returns `true` when `SCH_PAUSE_DONE` (`+0x0240 bit[0]`) acknowledged within `max_polls`.
+    pub fn resume_all_rings<IO: RegIo>(&self, io: &mut IO, max_polls: u32) -> bool {
+        // Ensure pause-request `bits[15:13]` in `SCHED_CMD_RING_EN` (`+0x0264`) are cleared.
+        io.rmw_keep(self.reg(Self::SCHED_CMD_RING_EN), !0x0000_e000, 0);
+
+        // Stock `0x4b1a6a6c..0x4b1a6a80`: clear `+0x0240 = 0`, then write `0x8000_0000` to
+        // `+0x023c` (`SCH_PAUSE_CMD_RING`) twice (matching `r1 != 0` nested-pause release).
+        io.write32(self.reg(Self::SCH_PAUSE_DONE), 0);
+        io.write32(
+            self.reg(Self::SCH_PAUSE_CMD_RING),
+            Self::SCH_UNPAUSE_ALL_COMMIT,
+        );
+        io.write32_barrier(
+            self.reg(Self::SCH_PAUSE_CMD_RING),
+            Self::SCH_UNPAUSE_ALL_COMMIT,
+        );
+
+        let mut polls = 0u32;
+        let mut ack = false;
+        while polls < max_polls {
+            if (io.read32(self.reg(Self::SCH_PAUSE_DONE)) & 1) != 0 {
+                ack = true;
+                break;
+            }
+            polls += 1;
+        }
+
+        // Stock `0x4b19993c`: W1C clear any residual paused/error ring bits in `+0x0234`.
+        let paused = io.read32(self.reg(Self::RING_PAUSED_STATUS)) & 0x0000_ffff;
+        if paused != 0 {
+            io.write32(self.reg(Self::RING_PAUSED_STATUS), paused);
+        }
         io.barrier();
+        ack
     }
 
     /// Program the real `HWSCH` CMD ring (`r = 0..16`) base, size (entry count), mode, per-ring
