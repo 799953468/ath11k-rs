@@ -4546,9 +4546,24 @@ pub fn handle_txfd_irq(irq_num: u32) {
                     write_volatile(addr_of_mut!((*st).state), PhyBasebandState::RxActive as u32);
                 } else if irq_num == NVIC_IRQ_TXFD_END {
                     // IRQ 128 (`TX_END`, `m3_fw.elf 0x21D58 -> 0x3209C`):
-                    // Cancel TX watchdog and restore RX AGC/CCA state.
+                    // Cancel TX watchdog; if a TX PPDU is in flight, also emit `TXFD_MAC_TX_DONE_ACK`
+                    // + `PCSS_DMAC0 ch 7` (`PHYTX_PKT_END`) so `WMAC TXPCU`/`HWSCH` never stalls in
+                    // `R2_FES_STATUS = 0x804A` waiting for `PHYTX_PKT_END`, and restore RX state.
                     disarm_tx_wdog();
                     write_mmio(TXFD_IRQ_STATUS, 0x0000_0100);
+                    let was_in_flight = read_volatile(addr_of_mut!((*tx).tx_in_flight)) != 0;
+                    if was_in_flight {
+                        write_mmio(TXFD_MAC_TX_DONE_ACK, 1);
+                        dmac_wait_channel_idle(PCSS_DMAC0_BASE, 7);
+                        write_volatile(
+                            addr_of_mut!((*tx).phytx_pkt_end_words[0]),
+                            PHYTX_PKT_END_OK_WORD,
+                        );
+                        dmac_trigger_channel(PCSS_DMAC0_BASE, 7);
+                        let d_cnt = read_volatile(addr_of_mut!((*tx).tx_done_cnt)).wrapping_add(1);
+                        write_volatile(addr_of_mut!((*tx).tx_done_cnt), d_cnt);
+                        write_volatile(addr_of_mut!((*tx).tx_storm_streak), 0);
+                    }
                     write_volatile(addr_of_mut!((*tx).tx_in_flight), 0);
                     write_volatile(addr_of_mut!((*st).state), PhyBasebandState::RxActive as u32);
                 }

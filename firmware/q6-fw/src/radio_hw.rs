@@ -251,10 +251,10 @@ mod ipq8074_impl {
     fn init_lmac_instance(io: &mut PhysMmio, mac: WmacId, default_mac: [u8; 6]) {
         let hwsch = HwschController::new(mac);
         hwsch.init_fes_scheduler(io, 0x030f);
-        let _ = hwsch.set_edca_backoff_timer(io, 0, 15);
-        let _ = hwsch.set_edca_backoff_timer(io, 1, 31);
-        let _ = hwsch.set_edca_backoff_timer(io, 2, 7);
-        let _ = hwsch.set_edca_backoff_timer(io, 3, 3);
+        let _ = hwsch.set_edca_backoff_timer(io, 0, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 1, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 2, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 3, 0);
 
         let rxpcu = RxPcuController::new(mac);
         rxpcu.set_mac_and_bssid(io, default_mac, default_mac);
@@ -1960,10 +1960,10 @@ mod ipq8074_impl {
             HWSCH_STATUS_RING_DWORDS,
             u64::from(st_shadow),
         );
-        let _ = hwsch.set_edca_backoff_timer(io, 0, 15);
-        let _ = hwsch.set_edca_backoff_timer(io, 1, 31);
-        let _ = hwsch.set_edca_backoff_timer(io, 2, 7);
-        let _ = hwsch.set_edca_backoff_timer(io, 3, 3);
+        let _ = hwsch.set_edca_backoff_timer(io, 0, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 1, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 2, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 3, 0);
 
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         let bcn_intval = unsafe { (*RADIO_STATE.0.get()).macs[mac_idx].bcn_intval_tu };
@@ -2093,7 +2093,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx5 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx6 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
@@ -3303,21 +3303,33 @@ mod ipq8074_impl {
                     }
 
                     if need_bcn {
-                        let _ = submit_1chain_cmd_type2_frame(
-                            &mut io,
-                            mac_idx,
-                            HWSCH_RING_BEACON,
-                            bcn_tlv_paddr(mac_idx),
-                            bcn_paddr,
-                            bcn_len,
-                            bcn_vdev,
-                            true,
-                            true,
-                            0x0080,
-                            bcn_seq,
-                            [0xff; 6],
-                            bcn_ta,
-                        );
+                        // Never overwrite the shared `bcn_tlv_paddr(mac_idx)` buffer while an
+                        // earlier Ring 8 Beacon entry is still pending in `HWSCH` (`hw_tp != sw_hp`).
+                        let bcn_hw_tp =
+                            hwsch.read_cmd_ring_tp(&io, HWSCH_RING_BEACON).unwrap_or(0)
+                                % HWSCH_CMD_RING_ENTRIES;
+                        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                        let bcn_sw_hp = unsafe {
+                            (*RADIO_STATE.0.get()).macs[mac_idx].hwsch_bcn_hp
+                                % HWSCH_CMD_RING_ENTRIES
+                        };
+                        if bcn_hw_tp == bcn_sw_hp {
+                            let _ = submit_1chain_cmd_type2_frame(
+                                &mut io,
+                                mac_idx,
+                                HWSCH_RING_BEACON,
+                                bcn_tlv_paddr(mac_idx),
+                                bcn_paddr,
+                                bcn_len,
+                                bcn_vdev,
+                                true,
+                                true,
+                                0x0080,
+                                bcn_seq,
+                                [0xff; 6],
+                                bcn_ta,
+                            );
+                        }
                     }
                 }
 
@@ -4595,10 +4607,10 @@ mod ipq8074_impl {
             HWSCH_STATUS_RING_DWORDS,
             u64::from(status_shadow_paddr(mac_idx)),
         );
-        let _ = hwsch.set_edca_backoff_timer(io, 0, 15);
-        let _ = hwsch.set_edca_backoff_timer(io, 1, 31);
-        let _ = hwsch.set_edca_backoff_timer(io, 2, 7);
-        let _ = hwsch.set_edca_backoff_timer(io, 3, 3);
+        let _ = hwsch.set_edca_backoff_timer(io, 0, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 1, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 2, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 3, 0);
 
         let txpcu = TxPcuController::new(mac);
         txpcu.configure_ota_tx(io, is_5ghz);
