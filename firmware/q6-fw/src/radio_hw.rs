@@ -636,6 +636,8 @@ mod ipq8074_impl {
     };
     #[cfg(feature = "experimental_ota_tx_1chain")]
     use ath11k_wcss_hw::rf_cal::DirectPhysicalMmio;
+    #[cfg(feature = "hk09_5g_phya1")]
+    use ath11k_wcss_hw::umac_lmac_hw::diagnose_rxdma_local_pkt_reject;
     use ath11k_wcss_hw::umac_lmac_hw::{
         self, parse_rxdma_local_pkt_buffer, CryptoController, HttRxRingSelectionCfg,
         HttSringSetupParams, HwCipherType, HwPeerEntry, OleTranslationMode, PhysMmio, RegIo,
@@ -723,6 +725,14 @@ mod ipq8074_impl {
     const BCN_TMPL_SLOT_SIZE: u32 = 0x0800;
     const MAX_BCN_SLOTS: usize = 4;
 
+    /// FW-owned `RXDMA0` 128-byte `RX_MSDU_LINK` descriptor pool (`r18 == 3`, `R0 = +0x0208`,
+    /// `BUF_SIZE = +0x0260 = 0x80`, `wal_rx_setup 0x4b1e6618..0x4b1e6720`), strictly inside
+    /// `0x4b95_a000..=0x4b95_afff` (`4 KiB` = `2` MACs * `16` entries * `128` B).
+    const RXDMA_LOCAL_LINK_BUF_BASE: u32 = 0x4b95_a000; // 4 KiB (`..=0x4b95_afff`, 2 * 2 KiB)
+    const RXDMA_LOCAL_LINK_POOL_STRIDE: u32 = 0x0800;
+    const RXDMA_LOCAL_LINK_ENTRIES: u16 = 16;
+    const RXDMA_LOCAL_LINK_BUF_SIZE: u32 = 128;
+
     #[cfg(feature = "experimental_ota_tx_1chain")]
     const TX_TLV_CHAIN_DDR_BASE: u32 = 0x4b95_b000; // 8 KiB (`..=0x4b95_cfff`, 4 * 2 KiB)
     #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -742,11 +752,15 @@ mod ipq8074_impl {
     #[cfg(feature = "experimental_ota_tx_1chain")]
     const HWSCH_STATUS_SHADOW_DDR_BASE: u32 = 0x4b96_0000; // 256 B (`..=0x4b96_00ff`)
 
-    const RXDMA_SHADOW_DDR_BASE: u32 = 0x4b96_0100; // 256 B (`..=0x4b96_01ff`)
+    const RXDMA_SHADOW_DDR_BASE: u32 = 0x4b96_0100; // 256 B (`..=0x4b96_01ff`, 2 * 32 B)
+    const RXDMA_LOCAL_LINK_RING_BASE: u32 = 0x4b96_0200; // 512 B (`..=0x4b96_03ff`, 2 * 256 B)
+    const RXDMA_LOCAL_LINK_RING_STRIDE: u32 = 0x0100;
     const RXDMA_LOCAL_PKT_RING_BASE: u32 = 0x4b96_0400; // 1 KiB (`..=0x4b96_07ff`, 2 * 512 B)
     const RXDMA_LOCAL_PKT_RING_STRIDE: u32 = 0x0200;
     const RXDMA_FW_DEST_RING_BASE: u32 = 0x4b96_0800; // 2 KiB (`..=0x4b96_0fff`, 2 * 1024 B)
     const RXDMA_FW_DEST_RING_STRIDE: u32 = 0x0400;
+    const RXDMA_LOCAL_STATUS_RING_BASE: u32 = 0x4b96_1000; // 512 B (`..=0x4b96_11ff`, 2 * 256 B)
+    const RXDMA_LOCAL_STATUS_RING_STRIDE: u32 = 0x0100;
     const RXDMA_LOCAL_PKT_BUF_BASE: u32 = 0x4b96_2000; // 96 KiB (`..=0x4b97_9fff`, 2 * 48 KiB)
     const RXDMA_LOCAL_PKT_POOL_STRIDE: u32 = 0xc000;
     const RXDMA_RING_ENTRIES: u16 = 24;
@@ -758,6 +772,14 @@ mod ipq8074_impl {
     const MGMT_TX_MULTI_SLOT_DDR_BASE: u32 = 0x4b97_a000;
     const MGMT_TX_SLOTS_PER_MAC: usize = 4;
     const MGMT_TX_SLOT_STRIDE: u32 = 0x0800;
+
+    /// FW-owned `RXDMA0` `LOCAL_STATUS` buffer pool (`r18 == 0`, `R0 = +0x0150`, `BUF_SIZE = +0x01a8`,
+    /// `wal_rx_setup 0x4b1e5afc..0x4b1e5d04`), strictly inside `0x4b97_e000..=0x4b97_ffff`
+    /// (`8 KiB` = `2` MACs * `16` entries * `256` B, eliminating 4-entry burst starvation).
+    const RXDMA_LOCAL_STATUS_BUF_BASE: u32 = 0x4b97_e000; // 8 KiB (`..=0x4b97_ffff`, 2 * 4 KiB)
+    const RXDMA_LOCAL_STATUS_POOL_STRIDE: u32 = 0x1000;
+    const RXDMA_LOCAL_STATUS_ENTRIES: u16 = 16;
+    const RXDMA_LOCAL_STATUS_BUF_SIZE: u32 = 256;
 
     #[cfg(feature = "experimental_ota_tx_1chain")]
     const HWSCH_RING_BEACON: u8 = 8;
@@ -780,11 +802,24 @@ mod ipq8074_impl {
         TQM_PEER_QDESC_DDR_BASE + (TQM_PEER_QDESC_SLOTS as u32) * 128 <= PEER_TABLE_DDR_BASE
     );
     const _: () = assert!(
+        RXDMA_LOCAL_LINK_BUF_BASE + 2 * RXDMA_LOCAL_LINK_POOL_STRIDE <= 0x4b95_b000
+    );
+    const _: () = assert!(
+        RXDMA_LOCAL_LINK_RING_BASE + 2 * RXDMA_LOCAL_LINK_RING_STRIDE <= RXDMA_LOCAL_PKT_RING_BASE
+    );
+    const _: () = assert!(
+        RXDMA_LOCAL_STATUS_RING_BASE + 2 * RXDMA_LOCAL_STATUS_RING_STRIDE
+            <= RXDMA_LOCAL_PKT_BUF_BASE
+    );
+    const _: () = assert!(
         RXDMA_LOCAL_PKT_BUF_BASE + 2 * RXDMA_LOCAL_PKT_POOL_STRIDE <= MGMT_TX_MULTI_SLOT_DDR_BASE
     );
     const _: () = assert!(
-        MGMT_TX_MULTI_SLOT_DDR_BASE + (2 * MGMT_TX_SLOTS_PER_MAC as u32) * MGMT_TX_SLOT_STRIDE - 1
-            <= STOCK_POOL_MAX
+        MGMT_TX_MULTI_SLOT_DDR_BASE + (2 * MGMT_TX_SLOTS_PER_MAC as u32) * MGMT_TX_SLOT_STRIDE
+            <= RXDMA_LOCAL_STATUS_BUF_BASE
+    );
+    const _: () = assert!(
+        RXDMA_LOCAL_STATUS_BUF_BASE + 2 * RXDMA_LOCAL_STATUS_POOL_STRIDE - 1 <= STOCK_POOL_MAX
     );
 
     #[derive(Clone, Copy)]
@@ -801,10 +836,24 @@ mod ipq8074_impl {
         bcn_intval_tu: u32,
         mac_addr: [u8; 6],
         rx_local_hp_entries: u16,
+        rx_link_hp_entries: u16,
+        rx_status_hp_entries: u16,
         rx_fw_dest_tp_dw: u16,
         rx_zero_desc_retries: u16,
+        /// Zero-leak circular free-queue of consumed `LOCAL_PKT` pool slot indices (`0..24`).
+        free_pkt_q: [u8; 32],
+        free_pkt_head: u8,
+        free_pkt_tail: u8,
+        /// Zero-leak circular free-queue of consumed `LOCAL_LINK_DESC` pool slot indices (`0..16`).
+        free_link_q: [u8; 32],
+        free_link_head: u8,
+        free_link_tail: u8,
         rx_pkts: u32,
         rx_bytes: u32,
+        #[cfg(feature = "hk09_5g_phya1")]
+        rx_last_mgmt_fc_len: u32,
+        #[cfg(feature = "hk09_5g_phya1")]
+        rx_first_reject_diag: u32,
         mgmt_tx_slot_next: u8,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         tx_armed: bool,
@@ -850,10 +899,22 @@ mod ipq8074_impl {
                 bcn_intval_tu: 100,
                 mac_addr: default_mac,
                 rx_local_hp_entries: 0,
+                rx_link_hp_entries: 0,
+                rx_status_hp_entries: 0,
                 rx_fw_dest_tp_dw: 0,
                 rx_zero_desc_retries: 0,
+                free_pkt_q: [0; 32],
+                free_pkt_head: 0,
+                free_pkt_tail: 0,
+                free_link_q: [0; 32],
+                free_link_head: 0,
+                free_link_tail: 0,
                 rx_pkts: 0,
                 rx_bytes: 0,
+                #[cfg(feature = "hk09_5g_phya1")]
+                rx_last_mgmt_fc_len: 0,
+                #[cfg(feature = "hk09_5g_phya1")]
+                rx_first_reject_diag: 0,
                 mgmt_tx_slot_next: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 tx_armed: false,
@@ -1009,6 +1070,26 @@ mod ipq8074_impl {
         RXDMA_LOCAL_PKT_BUF_BASE + (mac_idx as u32) * RXDMA_LOCAL_PKT_POOL_STRIDE
     }
 
+    #[inline]
+    fn rxdma_local_link_ring_paddr(mac_idx: usize) -> u32 {
+        RXDMA_LOCAL_LINK_RING_BASE + (mac_idx as u32) * RXDMA_LOCAL_LINK_RING_STRIDE
+    }
+
+    #[inline]
+    fn rxdma_local_link_buf_pool_paddr(mac_idx: usize) -> u32 {
+        RXDMA_LOCAL_LINK_BUF_BASE + (mac_idx as u32) * RXDMA_LOCAL_LINK_POOL_STRIDE
+    }
+
+    #[inline]
+    fn rxdma_local_status_ring_paddr(mac_idx: usize) -> u32 {
+        RXDMA_LOCAL_STATUS_RING_BASE + (mac_idx as u32) * RXDMA_LOCAL_STATUS_RING_STRIDE
+    }
+
+    #[inline]
+    fn rxdma_local_status_buf_pool_paddr(mac_idx: usize) -> u32 {
+        RXDMA_LOCAL_STATUS_BUF_BASE + (mac_idx as u32) * RXDMA_LOCAL_STATUS_POOL_STRIDE
+    }
+
     #[cfg(feature = "experimental_ota_tx_1chain")]
     #[inline]
     fn bcn_cmd_ring_paddr(mac_idx: usize) -> u32 {
@@ -1108,48 +1189,240 @@ mod ipq8074_impl {
         let _ = smem::write_crash_reason_smem(msg.as_slice());
     }
 
-    fn repost_local_pkt_buf(io: &mut PhysMmio, mac_idx: usize, buf_paddr: u32, cookie: u32) {
+    fn flush_free_local_pkt_ring(io: &mut PhysMmio, mac_idx: usize) {
         let rxdma = RxdmaController::new(mac_idx_to_wmac(mac_idx));
-        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-        let slot = unsafe {
-            (*RADIO_STATE.0.get()).macs[mac_idx].rx_local_hp_entries % RXDMA_RING_ENTRIES
-        };
-        let next_hp_entries = (slot + 1) % RXDMA_RING_ENTRIES;
-
-        // Verify hardware `LOCAL_PKT TP` has freed `slot` so we never overwrite an unconsumed entry.
         let hw_tp_entries =
             (rxdma.read_ring_tp(io, RxdmaRingKind::LocalPkt) / 2) % RXDMA_RING_ENTRIES;
-        if next_hp_entries == hw_tp_entries {
+        let pool_base = rxdma_local_buf_pool_paddr(mac_idx);
+        let ring_paddr = rxdma_local_pkt_ring_paddr(mac_idx);
+        let mut advanced = false;
+        let mut new_hp = 0u16;
+
+        let mut guard = 0u16;
+        while guard < RXDMA_RING_ENTRIES {
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            let (slot, next_hp, pool_idx_opt) = unsafe {
+                let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+                let slot = st.rx_local_hp_entries % RXDMA_RING_ENTRIES;
+                let next_hp = (slot + 1) % RXDMA_RING_ENTRIES;
+                if next_hp == hw_tp_entries || st.free_pkt_head == st.free_pkt_tail {
+                    (slot, next_hp, None)
+                } else {
+                    let q_idx = usize::from(st.free_pkt_head & 31);
+                    let pool_idx = st.free_pkt_q[q_idx];
+                    st.free_pkt_head = st.free_pkt_head.wrapping_add(1) & 31;
+                    st.rx_local_hp_entries = next_hp;
+                    (slot, next_hp, Some(pool_idx))
+                }
+            };
+            let pool_idx = match pool_idx_opt {
+                Some(v) => v,
+                None => {
+                    break;
+                }
+            };
+            let buf_paddr = pool_base + u32::from(pool_idx) * RXDMA_LOCAL_PKT_BUF_SIZE;
+            let desc = RxLocalPktSrcDesc::new_stock_fw(u64::from(buf_paddr), u32::from(pool_idx), 1);
+            let desc_paddr = ring_paddr + u32::from(slot) * 8;
+            // SAFETY: `desc_paddr` is 8-byte aligned inside `0x4b96_0400..=0x4b96_07ff`.
+            unsafe {
+                ptr::write_volatile(desc_paddr as usize as *mut RxLocalPktSrcDesc, desc);
+            }
+            new_hp = next_hp;
+            advanced = true;
+            guard += 1;
+        }
+
+        if advanced {
+            smem::mem_barrier();
+            rxdma.write_ring_hp(io, RxdmaRingKind::LocalPkt, new_hp * 2);
+        }
+    }
+
+    fn repost_local_pkt_buf(io: &mut PhysMmio, mac_idx: usize, buf_paddr: u32, _cookie: u32) {
+        let pool_base = rxdma_local_buf_pool_paddr(mac_idx);
+        if buf_paddr < pool_base
+            || buf_paddr + RXDMA_LOCAL_PKT_BUF_SIZE > pool_base + RXDMA_LOCAL_PKT_POOL_STRIDE
+        {
             return;
         }
-
-        let desc = RxLocalPktSrcDesc::new(u64::from(buf_paddr), cookie);
-        let desc_paddr = rxdma_local_pkt_ring_paddr(mac_idx) + u32::from(slot) * 8;
-        // SAFETY: `desc_paddr` is 8-byte aligned inside `0x4b96_0400..=0x4b96_07ff`.
-        unsafe {
-            ptr::write_volatile(desc_paddr as usize as *mut RxLocalPktSrcDesc, desc);
-        }
-        smem::mem_barrier();
-
+        let pool_idx = ((buf_paddr - pool_base) / RXDMA_LOCAL_PKT_BUF_SIZE) as u8;
+        // Zero TLV header + first payload bytes strictly AFTER `FW_DEST` consumption so stale
+        // metadata never lingers and in-flight buffers are never touched.
+        zero_ddr(buf_paddr, 0x120);
+        // Enqueue into zero-leak circular free-queue, then flush as many slots as `hw_tp` allows.
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
-            (*RADIO_STATE.0.get()).macs[mac_idx].rx_local_hp_entries = next_hp_entries;
+            let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+            let next_tail = st.free_pkt_tail.wrapping_add(1) & 31;
+            if next_tail != st.free_pkt_head {
+                st.free_pkt_q[usize::from(st.free_pkt_tail & 31)] = pool_idx;
+                st.free_pkt_tail = next_tail;
+            }
         }
-        rxdma.write_ring_hp(io, RxdmaRingKind::LocalPkt, next_hp_entries * 2);
+        flush_free_local_pkt_ring(io, mac_idx);
+    }
+
+    fn flush_free_local_link_ring(io: &mut PhysMmio, mac_idx: usize) {
+        let rxdma = RxdmaController::new(mac_idx_to_wmac(mac_idx));
+        let hw_tp_entries =
+            (rxdma.read_ring_tp(io, RxdmaRingKind::ReoDest) / 2) % RXDMA_LOCAL_LINK_ENTRIES;
+        let link_pool_base = rxdma_local_link_buf_pool_paddr(mac_idx);
+        let ring_paddr = rxdma_local_link_ring_paddr(mac_idx);
+        let mut advanced = false;
+        let mut new_hp = 0u16;
+
+        let mut guard = 0u16;
+        while guard < RXDMA_LOCAL_LINK_ENTRIES {
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            let (slot, next_hp, pool_idx_opt) = unsafe {
+                let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+                let slot = st.rx_link_hp_entries % RXDMA_LOCAL_LINK_ENTRIES;
+                let next_hp = (slot + 1) % RXDMA_LOCAL_LINK_ENTRIES;
+                if next_hp == hw_tp_entries || st.free_link_head == st.free_link_tail {
+                    (slot, next_hp, None)
+                } else {
+                    let q_idx = usize::from(st.free_link_head & 31);
+                    let pool_idx = st.free_link_q[q_idx];
+                    st.free_link_head = st.free_link_head.wrapping_add(1) & 31;
+                    st.rx_link_hp_entries = next_hp;
+                    (slot, next_hp, Some(pool_idx))
+                }
+            };
+            let pool_idx = match pool_idx_opt {
+                Some(v) => v,
+                None => {
+                    break;
+                }
+            };
+            let link_paddr = link_pool_base + u32::from(pool_idx) * RXDMA_LOCAL_LINK_BUF_SIZE;
+            let desc =
+                RxLocalPktSrcDesc::new_stock_fw(u64::from(link_paddr), u32::from(pool_idx), 3);
+            let desc_paddr = ring_paddr + u32::from(slot) * 8;
+            // SAFETY: `desc_paddr` is 8-byte aligned inside `0x4b96_0200..=0x4b96_03ff`.
+            unsafe {
+                ptr::write_volatile(desc_paddr as usize as *mut RxLocalPktSrcDesc, desc);
+            }
+            new_hp = next_hp;
+            advanced = true;
+            guard += 1;
+        }
+
+        if advanced {
+            smem::mem_barrier();
+            rxdma.write_ring_hp(io, RxdmaRingKind::ReoDest, new_hp * 2);
+        }
+    }
+
+    fn repost_local_link_buf(io: &mut PhysMmio, mac_idx: usize, link_paddr: u32, _cookie: u32) {
+        let link_pool_base = rxdma_local_link_buf_pool_paddr(mac_idx);
+        if link_paddr < link_pool_base
+            || link_paddr + RXDMA_LOCAL_LINK_BUF_SIZE
+                > link_pool_base + RXDMA_LOCAL_LINK_POOL_STRIDE
+        {
+            return;
+        }
+        let pool_idx = ((link_paddr - link_pool_base) / RXDMA_LOCAL_LINK_BUF_SIZE) as u8;
+        // Re-zero 128-byte `RX_MSDU_LINK` descriptor and stamp stock `0x4b1a03e8` `0x61` owner byte
+        // strictly AFTER `FW_DEST` consumption.
+        zero_ddr(link_paddr, RXDMA_LOCAL_LINK_BUF_SIZE as usize);
+        // SAFETY: `link_paddr` is verified inside `0x4b95_a000..=0x4b95_afff`.
+        unsafe {
+            ptr::write_volatile(link_paddr as usize as *mut u8, 0x61);
+        }
+        // Enqueue into zero-leak circular free-queue, then flush as many slots as `hw_tp` allows.
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+            let next_tail = st.free_link_tail.wrapping_add(1) & 31;
+            if next_tail != st.free_link_head {
+                st.free_link_q[usize::from(st.free_link_tail & 31)] = pool_idx;
+                st.free_link_tail = next_tail;
+            }
+        }
+        flush_free_local_link_ring(io, mac_idx);
+    }
+
+    fn refill_local_status_ring(io: &mut PhysMmio, mac_idx: usize) {
+        let rxdma = RxdmaController::new(mac_idx_to_wmac(mac_idx));
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        let mut hp = unsafe {
+            (*RADIO_STATE.0.get()).macs[mac_idx].rx_status_hp_entries % RXDMA_LOCAL_STATUS_ENTRIES
+        };
+        let hw_tp =
+            (rxdma.read_ring_tp(io, RxdmaRingKind::LocalDesc) / 2) % RXDMA_LOCAL_STATUS_ENTRIES;
+        let pool_base = rxdma_local_status_buf_pool_paddr(mac_idx);
+        let ring_paddr = rxdma_local_status_ring_paddr(mac_idx);
+        let mut advanced = false;
+
+        let mut guard = 0u16;
+        while guard < RXDMA_LOCAL_STATUS_ENTRIES {
+            let next_hp = (hp + 1) % RXDMA_LOCAL_STATUS_ENTRIES;
+            if next_hp == hw_tp {
+                break;
+            }
+            let buf_paddr = pool_base + u32::from(hp) * RXDMA_LOCAL_STATUS_BUF_SIZE;
+            let desc = RxLocalPktSrcDesc::new_stock_fw(u64::from(buf_paddr), u32::from(hp), 0);
+            let desc_paddr = ring_paddr + u32::from(hp) * 8;
+            // SAFETY: `desc_paddr` is 8-byte aligned inside `0x4b96_1000..=0x4b96_11ff`.
+            unsafe {
+                ptr::write_volatile(desc_paddr as usize as *mut RxLocalPktSrcDesc, desc);
+            }
+            hp = next_hp;
+            advanced = true;
+            guard += 1;
+        }
+
+        if advanced {
+            smem::mem_barrier();
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                (*RADIO_STATE.0.get()).macs[mac_idx].rx_status_hp_entries = hp;
+            }
+            rxdma.write_ring_hp(io, RxdmaRingKind::LocalDesc, hp * 2);
+        }
     }
 
     fn arm_fw_local_rxdma(io: &mut PhysMmio, mac_idx: usize) {
         let local_ring_paddr = rxdma_local_pkt_ring_paddr(mac_idx);
         let fw_dest_ring_paddr = rxdma_fw_dest_ring_paddr(mac_idx);
-        let local_shadow_paddr = RXDMA_SHADOW_DDR_BASE + (mac_idx as u32) * 16;
+        let link_ring_paddr = rxdma_local_link_ring_paddr(mac_idx);
+        let status_ring_paddr = rxdma_local_status_ring_paddr(mac_idx);
+        let local_shadow_paddr = RXDMA_SHADOW_DDR_BASE + (mac_idx as u32) * 32;
         let fw_dest_shadow_paddr = local_shadow_paddr + 8;
+        let link_shadow_paddr = local_shadow_paddr + 16;
+        let status_shadow_paddr = local_shadow_paddr + 24;
         let pool_base = rxdma_local_buf_pool_paddr(mac_idx);
+        let link_pool_base = rxdma_local_link_buf_pool_paddr(mac_idx);
+        let status_pool_base = rxdma_local_status_buf_pool_paddr(mac_idx);
 
         zero_ddr(local_ring_paddr, (RXDMA_RING_ENTRIES as usize) * 8);
         zero_ddr(fw_dest_ring_paddr, (RXDMA_RING_ENTRIES as usize) * 32);
-        zero_ddr(local_shadow_paddr, 16);
+        zero_ddr(link_ring_paddr, (RXDMA_LOCAL_LINK_ENTRIES as usize) * 8);
+        zero_ddr(status_ring_paddr, (RXDMA_LOCAL_STATUS_ENTRIES as usize) * 8);
+        zero_ddr(link_pool_base, RXDMA_LOCAL_LINK_POOL_STRIDE as usize);
+        zero_ddr(status_pool_base, RXDMA_LOCAL_STATUS_POOL_STRIDE as usize);
+        zero_ddr(pool_base, RXDMA_LOCAL_PKT_POOL_STRIDE as usize);
+        zero_ddr(local_shadow_paddr, 32);
 
+        // Arm ALL FOUR stock FW-owned `RXDMA0` rings (`wal_rx_init 0x4b2110a0` mask `0x0001_000b`):
+        // 1. `LocalDesc` (`+0x0150` / `+0x2018`, `r18 == 0` STATUS_BUF SRC)
+        // 2. `LocalPkt` (`+0x0070` / `+0x2008`, `r18 == 1` PKT_BUF SRC)
+        // 3. `LocalLinkDesc` (`+0x0208` / `+0x2028`, `r18 == 3` 128 B RX_MSDU_LINK SRC)
+        // 4. `FwDest` (`+0x0314` / `+0x2040`, `r17 == 0` FW_DEST DST)
         let rxdma = RxdmaController::new(mac_idx_to_wmac(mac_idx));
+        rxdma.setup_ring(
+            io,
+            &RxdmaRingConfig {
+                kind: RxdmaRingKind::LocalDesc,
+                ring_id: 0,
+                base_paddr: u64::from(status_ring_paddr),
+                ring_size_dwords: RXDMA_LOCAL_STATUS_ENTRIES * 2,
+                entry_size_dwords: 2,
+                ptr_writeback_paddr: u64::from(status_shadow_paddr),
+                misc_flags: 0x0000_0040,
+            },
+        );
         rxdma.setup_ring(
             io,
             &RxdmaRingConfig {
@@ -1159,6 +1432,18 @@ mod ipq8074_impl {
                 ring_size_dwords: RXDMA_RING_ENTRIES * 2,
                 entry_size_dwords: 2,
                 ptr_writeback_paddr: u64::from(local_shadow_paddr),
+                misc_flags: 0x0000_0040,
+            },
+        );
+        rxdma.setup_ring_as_src(
+            io,
+            &RxdmaRingConfig {
+                kind: RxdmaRingKind::ReoDest,
+                ring_id: 3,
+                base_paddr: u64::from(link_ring_paddr),
+                ring_size_dwords: RXDMA_LOCAL_LINK_ENTRIES * 2,
+                entry_size_dwords: 2,
+                ptr_writeback_paddr: u64::from(link_shadow_paddr),
                 misc_flags: 0x0000_0040,
             },
         );
@@ -1175,16 +1460,52 @@ mod ipq8074_impl {
             },
         );
 
-        // Enable RXDMA0 local-pkt engine BEFORE advancing `LOCAL_PKT` HP (matching stock
-        // `wal_rx_setup`), then populate all `RXDMA_RING_ENTRIES - 1` (`23`) descriptors in DDR
-        // and advance `LOCAL_PKT HP` (`46`) once after a memory barrier.
+        // Enable RXDMA0 local-pkt engine (`+0x00c8..dc`, `+0x03c4`, `+0x03dc = 0x0924_9249`,
+        // `+0x03e0 = 0x0000_1249`, `+0x03c8 = 2`, `+0x03e8 |= 1`) + aux buffer sizes (`+0x01a8`,
+        // `+0x0260`) BEFORE advancing SRC ring HPs (matching stock `wal_rx_setup`).
+        rxdma.configure_local_aux_buf_sizes(
+            io,
+            RXDMA_LOCAL_STATUS_BUF_SIZE,
+            RXDMA_LOCAL_LINK_BUF_SIZE,
+        );
         rxdma.enable_rxdma0_local_fw_rx(io, RXDMA_LOCAL_PKT_BUF_SIZE);
+
+        let status_post = RXDMA_LOCAL_STATUS_ENTRIES - 1;
+        let mut s_slot = 0u16;
+        while s_slot < status_post {
+            let buf_paddr = status_pool_base + u32::from(s_slot) * RXDMA_LOCAL_STATUS_BUF_SIZE;
+            let desc = RxLocalPktSrcDesc::new_stock_fw(u64::from(buf_paddr), u32::from(s_slot), 0);
+            let desc_paddr = status_ring_paddr + u32::from(s_slot) * 8;
+            // SAFETY: `desc_paddr` is 8-byte aligned inside `0x4b96_1000..=0x4b96_11ff`.
+            unsafe {
+                ptr::write_volatile(desc_paddr as usize as *mut RxLocalPktSrcDesc, desc);
+            }
+            s_slot += 1;
+        }
+
+        let link_post = RXDMA_LOCAL_LINK_ENTRIES - 1;
+        let mut l_slot = 0u16;
+        while l_slot < link_post {
+            let link_paddr = link_pool_base + u32::from(l_slot) * RXDMA_LOCAL_LINK_BUF_SIZE;
+            // Stamp stock `0x4b1a03e8` `0x61` owner/header byte into each 128-byte `RX_MSDU_LINK`.
+            // SAFETY: `link_paddr` is 128-byte aligned inside `0x4b95_a000..=0x4b95_afff`.
+            unsafe {
+                ptr::write_volatile(link_paddr as usize as *mut u8, 0x61);
+            }
+            let desc = RxLocalPktSrcDesc::new_stock_fw(u64::from(link_paddr), u32::from(l_slot), 3);
+            let desc_paddr = link_ring_paddr + u32::from(l_slot) * 8;
+            // SAFETY: `desc_paddr` is 8-byte aligned inside `0x4b96_0200..=0x4b96_03ff`.
+            unsafe {
+                ptr::write_volatile(desc_paddr as usize as *mut RxLocalPktSrcDesc, desc);
+            }
+            l_slot += 1;
+        }
 
         let post_count = RXDMA_RING_ENTRIES - 1;
         let mut slot = 0u16;
         while slot < post_count {
             let buf_paddr = pool_base + u32::from(slot) * RXDMA_LOCAL_PKT_BUF_SIZE;
-            let desc = RxLocalPktSrcDesc::new(u64::from(buf_paddr), u32::from(slot));
+            let desc = RxLocalPktSrcDesc::new_stock_fw(u64::from(buf_paddr), u32::from(slot), 1);
             let desc_paddr = local_ring_paddr + u32::from(slot) * 8;
             // SAFETY: `desc_paddr` is 8-byte aligned inside `0x4b96_0400..=0x4b96_07ff`.
             unsafe {
@@ -1198,9 +1519,26 @@ mod ipq8074_impl {
         unsafe {
             let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
             st.rx_local_hp_entries = post_count;
+            st.rx_link_hp_entries = link_post;
+            st.rx_status_hp_entries = status_post;
             st.rx_fw_dest_tp_dw = 0;
             st.rx_zero_desc_retries = 0;
+            // Seed the single unposted tail slot of each ring (`post_count` / `link_post`) into
+            // the circular free-queues so 100% of pool slots stay tracked with zero leaks!
+            st.free_pkt_q[0] = post_count as u8;
+            st.free_pkt_head = 0;
+            st.free_pkt_tail = 1;
+            st.free_link_q[0] = link_post as u8;
+            st.free_link_head = 0;
+            st.free_link_tail = 1;
+            #[cfg(feature = "hk09_5g_phya1")]
+            {
+                st.rx_last_mgmt_fc_len = 0;
+                st.rx_first_reject_diag = 0;
+            }
         }
+        rxdma.write_ring_hp(io, RxdmaRingKind::LocalDesc, status_post * 2);
+        rxdma.write_ring_hp(io, RxdmaRingKind::ReoDest, link_post * 2);
         rxdma.write_ring_hp(io, RxdmaRingKind::LocalPkt, post_count * 2);
     }
 
@@ -1454,7 +1792,7 @@ mod ipq8074_impl {
         #[cfg(feature = "experimental_ota_tx_1chain")]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.3tx1 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx9y m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx10d m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")
@@ -1829,17 +2167,38 @@ mod ipq8074_impl {
             // 2. Enable WMAC MIB cycle/CCA/RX counters & HWSCH scheduler clock (`+0x2a024`,
             //    `+0x2a108`, `+0x2c50c/1c/50/7c/8c`, `+0x0c284`) without resetting WMAC or TX PA.
             rxpcu.enable_mib_counters_and_hwsch_clk(&mut io);
+        }
 
-            // 3. Arm FW-owned `RXDMA0` `LOCAL_PKT` + `FW_DEST` strictly inside `0x4b96_0100..=0x4b97_9fff`.
+        // 3. Configure MAC/BSSID + run stock `whal_rx_pcu_flush` (`+0x0a220 PHY_OFF` -> `+0x063c8`
+        //    pause -> `+0x0c46c` flush -> restore `+0x063c8 |= 2`) & FW-only `RXOLE`/`RXPCU` filters
+        //    BEFORE arming/resetting the 4 FW-owned `RXDMA0` SRNG rings so warm reload never leaves
+        //    `RXDMA0` wedged or clears `+0x063c8` after `arm_fw_local_rxdma`!
+        rxpcu.set_mac_and_bssid(&mut io, mac_addr, bssid);
+        rxpcu.enable_nss_safe_fw_mgmt_rx(&mut io, 0x0f);
+
+        if need_rx_arm {
+            // 4. Pause `RXPCU` (`+0x15000 bit[15]=1`), quiesce `RXDMA0` (`+0x063e8 &= !1`,
+            //    `+0x063c8 &= 1`), reset & re-arm all 4 FW-owned `RXDMA0` rings (`MISC=0 ->
+            //    HP=0,TP=0 -> BASE/SIZE/ID -> MISC=0x40`, `+0x03dc/+0x03e0`, `+0x03c8=2`,
+            //    `+0x03e8|=1`), then unpause `RXPCU` (`+0x15000 bit[15]=0`).
+            io.rmw_keep(
+                rxpcu.wmac_reg(RxPcuController::RXPCU_PAUSE_WMAC_OFF),
+                !(1u32 << 15),
+                1u32 << 15,
+            );
+            let rxdma = RxdmaController::new(wmac);
+            rxdma.disable_rxdma0_for_reset(&mut io);
             arm_fw_local_rxdma(&mut io, mac_idx);
+            io.rmw_keep(
+                rxpcu.wmac_reg(RxPcuController::RXPCU_PAUSE_WMAC_OFF),
+                !(1u32 << 15),
+                0,
+            );
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             unsafe {
                 (*RADIO_STATE.0.get()).macs[mac_idx].rx_armed = true;
             }
         }
-
-        rxpcu.set_mac_and_bssid(&mut io, mac_addr, bssid);
-        rxpcu.enable_nss_safe_fw_mgmt_rx(&mut io, 0x0f);
 
         // `0.4rx9g` (`#269`): arm 2.4 GHz 802.11b CCK RX (`IRQ 32` + `PCSS_DMAC1`) via Ring 0
         // `opcode 4` strictly AFTER `SFM` + `RXDMA0` + `enable_nss_safe_fw_mgmt_rx` are live!
@@ -2321,13 +2680,22 @@ mod ipq8074_impl {
             };
 
             if rx_armed {
+                refill_local_status_ring(&mut io, rx_mac);
+                flush_free_local_link_ring(&mut io, rx_mac);
+                flush_free_local_pkt_ring(&mut io, rx_mac);
                 let rxdma = RxdmaController::new(mac_idx_to_wmac(rx_mac));
                 let ring_dwords = RXDMA_RING_ENTRIES * 8;
-                let hp_dw = rxdma.read_ring_hp(&io, RxdmaRingKind::FwDest);
+                let mut cur_tp_dw = tp_dw;
+                let mut drained = 0u8;
 
-                if hp_dw != tp_dw && hp_dw < ring_dwords && (tp_dw % 8) == 0 {
+                while drained < 4 {
+                    let hp_dw = rxdma.read_ring_hp(&io, RxdmaRingKind::FwDest);
+                    if hp_dw == cur_tp_dw || hp_dw >= ring_dwords || (cur_tp_dw % 8) != 0 {
+                        break;
+                    }
+                    drained += 1;
                     smem::mem_barrier();
-                    let desc_idx = tp_dw / 8;
+                    let desc_idx = cur_tp_dw / 8;
                     let desc_paddr = rxdma_fw_dest_ring_paddr(rx_mac) + u32::from(desc_idx) * 32;
                     // SAFETY: `desc_paddr` is 32-byte aligned inside `0x4b96_0800..=0x4b96_0fff`.
                     let desc =
@@ -2350,24 +2718,23 @@ mod ipq8074_impl {
                             }
                         };
                         if !retry_exceeded {
-                            rx_mac += 1;
-                            continue;
+                            break;
                         }
                         zero_ddr(desc_paddr, 32);
-                        let next_tp = (tp_dw + 8) % ring_dwords;
+                        let next_tp = (cur_tp_dw + 8) % ring_dwords;
                         rxdma.write_ring_tp(&mut io, RxdmaRingKind::FwDest, next_tp);
                         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
                         unsafe {
                             (*RADIO_STATE.0.get()).macs[rx_mac].rx_fw_dest_tp_dw = next_tp;
                         }
-                        rx_mac += 1;
+                        cur_tp_dw = next_tp;
                         continue;
                     }
 
                     // Clear consumed descriptor in DDR before advancing `FW_DEST_TP` so wraparound
                     // can never re-read a stale `buf_paddr` and double-repost a live buffer.
                     zero_ddr(desc_paddr, 32);
-                    let next_tp = (tp_dw + 8) % ring_dwords;
+                    let next_tp = (cur_tp_dw + 8) % ring_dwords;
                     rxdma.write_ring_tp(&mut io, RxdmaRingKind::FwDest, next_tp);
                     // SAFETY: Single-threaded bare-metal Q6 T0 execution.
                     unsafe {
@@ -2375,14 +2742,101 @@ mod ipq8074_impl {
                         st.rx_zero_desc_retries = 0;
                         st.rx_fw_dest_tp_dw = next_tp;
                     }
+                    cur_tp_dw = next_tp;
 
                     let pool_start = rxdma_local_buf_pool_paddr(rx_mac);
                     let pool_end = pool_start + RXDMA_LOCAL_PKT_POOL_STRIDE;
-                    if buf_paddr64 >= u64::from(pool_start)
+                    let link_start = rxdma_local_link_buf_pool_paddr(rx_mac);
+                    let link_end = link_start + RXDMA_LOCAL_LINK_POOL_STRIDE;
+
+                    // Hawkeye `FW_DEST` (`hal_reo_entrance_ring`) points to a 128-byte `RX_MSDU_LINK`
+                    // (`struct hal_rx_msdu_link`: 4B desc_hdr + 8B next_link + 4B info0 + 16B pn[4]
+                    // = 0x20 header, followed by 6 × 16B `hal_rx_msdu_details` at `+0x20 + i*16`).
+                    // Walk any chained `next_link` (`+0x04..+0x0b`) so ZERO link or pkt buffers leak.
+                    let mut pkt_paddr_opt: Option<(u32, u32, u16)> = None;
+                    let mut links_to_repost: [(u32, u32); 4] = [(0, 0); 4];
+                    let mut links_to_repost_cnt = 0usize;
+
+                    if buf_paddr64 >= u64::from(link_start)
+                        && buf_paddr64 + u64::from(RXDMA_LOCAL_LINK_BUF_SIZE)
+                            <= u64::from(link_end)
+                    {
+                        let mut cur_link_paddr = buf_paddr64 as u32;
+                        let mut cur_link_cookie = (desc.buf_paddr_hi_and_cookie >> 11) & 0x07ff;
+                        let mut chain_depth = 0usize;
+                        while chain_depth < 4 {
+                            // Read optional chained `next_msdu_link_desc_addr_info` (`+0x04..+0x0b`).
+                            // SAFETY: `cur_link_paddr` is verified inside `0x4b95_a000..=0x4b95_afff`.
+                            let (next_lo, next_hi) = unsafe {
+                                let lo = ptr::read_volatile((cur_link_paddr + 4) as usize as *const u32);
+                                let hi = ptr::read_volatile((cur_link_paddr + 8) as usize as *const u32);
+                                (lo, hi)
+                            };
+                            // Scan all 6 `hal_rx_msdu_details` slots (`+0x20 + i*16`, 16 B each).
+                            let mut msdu_idx = 0u32;
+                            while msdu_idx < 6 {
+                                let entry_off = 0x20 + msdu_idx * 16;
+                                // SAFETY: `cur_link_paddr + entry_off` is 4-byte aligned inside `0x4b95_a000..=0x4b95_afff`.
+                                let (m_lo, m_hi, m_info0) = unsafe {
+                                    let lo = ptr::read_volatile(
+                                        (cur_link_paddr + entry_off) as usize as *const u32,
+                                    );
+                                    let hi = ptr::read_volatile(
+                                        (cur_link_paddr + entry_off + 4) as usize as *const u32,
+                                    );
+                                    let info0 = ptr::read_volatile(
+                                        (cur_link_paddr + entry_off + 8) as usize as *const u32,
+                                    );
+                                    (lo, hi, info0)
+                                };
+                                let m_paddr = u64::from(m_lo) | (u64::from(m_hi & 0xff) << 32);
+                                if m_paddr >= u64::from(pool_start)
+                                    && m_paddr + u64::from(RXDMA_LOCAL_PKT_BUF_SIZE)
+                                        <= u64::from(pool_end)
+                                {
+                                    let m_cookie = (m_hi >> 11) & 0x07ff;
+                                    let len_hint = ((m_info0 >> 3) & 0x3fff) as u16;
+                                    if pkt_paddr_opt.is_none() {
+                                        pkt_paddr_opt = Some((m_paddr as u32, m_cookie, len_hint));
+                                    } else {
+                                        // Recycle any chained MSDU buffer so no `LOCAL_PKT` slot leaks.
+                                        repost_local_pkt_buf(
+                                            &mut io,
+                                            rx_mac,
+                                            m_paddr as u32,
+                                            m_cookie,
+                                        );
+                                    }
+                                }
+                                msdu_idx += 1;
+                            }
+                            links_to_repost[links_to_repost_cnt] =
+                                (cur_link_paddr, cur_link_cookie);
+                            links_to_repost_cnt += 1;
+
+                            let next_paddr64 =
+                                u64::from(next_lo) | (u64::from(next_hi & 0xff) << 32);
+                            if next_paddr64 >= u64::from(link_start)
+                                && next_paddr64 + u64::from(RXDMA_LOCAL_LINK_BUF_SIZE)
+                                    <= u64::from(link_end)
+                                && (next_paddr64 as u32) != cur_link_paddr
+                            {
+                                cur_link_paddr = next_paddr64 as u32;
+                                cur_link_cookie = (next_hi >> 11) & 0x07ff;
+                                chain_depth += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    } else if buf_paddr64 >= u64::from(pool_start)
                         && buf_paddr64 + u64::from(RXDMA_LOCAL_PKT_BUF_SIZE) <= u64::from(pool_end)
                     {
-                        let buf_paddr = buf_paddr64 as u32;
-                        let cookie = desc.sw_cookie();
+                        let cookie = (desc.buf_paddr_hi_and_cookie >> 11) & 0x07ff;
+                        pkt_paddr_opt = Some((buf_paddr64 as u32, cookie, desc.msdu_len_hint()));
+                    }
+
+                    let mut result_meta: Option<OtaRxMgmtMeta> = None;
+                    if let Some((buf_paddr, cookie, len_hint)) = pkt_paddr_opt {
                         // SAFETY: Verified inside `0x4b96_2000..=0x4b97_9fff`.
                         let pkt_buf = unsafe {
                             slice::from_raw_parts(
@@ -2390,8 +2844,12 @@ mod ipq8074_impl {
                                 RXDMA_LOCAL_PKT_BUF_SIZE as usize,
                             )
                         };
-                        let parsed = parse_rxdma_local_pkt_buffer(pkt_buf, desc.msdu_len_hint());
-                        let mut result_meta: Option<OtaRxMgmtMeta> = None;
+                        let hint = if len_hint > 0 {
+                            len_hint
+                        } else {
+                            desc.msdu_len_hint()
+                        };
+                        let parsed = parse_rxdma_local_pkt_buffer(pkt_buf, hint);
 
                         if let Some(info) = parsed {
                             let copy_len = info.frame_len_no_fcs.min(out_frame.len());
@@ -2405,6 +2863,11 @@ mod ipq8074_impl {
                                     let st = &mut (*RADIO_STATE.0.get()).macs[rx_mac];
                                     st.rx_pkts = st.rx_pkts.saturating_add(1);
                                     st.rx_bytes = st.rx_bytes.saturating_add(copy_len as u32);
+                                    #[cfg(feature = "hk09_5g_phya1")]
+                                    {
+                                        st.rx_last_mgmt_fc_len = (u32::from(info.frame_ctl) << 16)
+                                            | ((copy_len as u32) & 0xffff);
+                                    }
                                     st.rx_pkts
                                 };
                                 if new_pkts == 1 || (new_pkts & 0x3f) == 0 {
@@ -2423,12 +2886,69 @@ mod ipq8074_impl {
                                     frame_len: copy_len,
                                 });
                             }
+                        } else {
+                            #[cfg(feature = "hk09_5g_phya1")]
+                            {
+                                let diag = diagnose_rxdma_local_pkt_reject(pkt_buf, hint);
+                                // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                                unsafe {
+                                    let st = &mut (*RADIO_STATE.0.get()).macs[rx_mac];
+                                    if st.rx_first_reject_diag == 0 && diag != 0 {
+                                        st.rx_first_reject_diag = diag;
+                                    }
+                                }
+                            }
                         }
 
                         repost_local_pkt_buf(&mut io, rx_mac, buf_paddr, cookie);
+                    } else {
+                        #[cfg(feature = "hk09_5g_phya1")]
+                        {
+                            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                            unsafe {
+                                let st = &mut (*RADIO_STATE.0.get()).macs[rx_mac];
+                                if st.rx_first_reject_diag == 0 {
+                                    st.rx_first_reject_diag =
+                                        0xE000_0000 | (desc.buf_paddr_lo & 0x0fff_ffff);
+                                }
+                            }
+                        }
+                    }
 
-                        if result_meta.is_some() {
-                            return result_meta;
+                    let mut lr_idx = 0usize;
+                    while lr_idx < links_to_repost_cnt {
+                        let (link_paddr, link_cookie) = links_to_repost[lr_idx];
+                        repost_local_link_buf(&mut io, rx_mac, link_paddr, link_cookie);
+                        lr_idx += 1;
+                    }
+
+                    if result_meta.is_some() {
+                        return result_meta;
+                    }
+                }
+
+                // Emergency zero-starvation reclaim: ONLY if `FW_DEST` is completely drained
+                // (`hp == tp`) AND `LOCAL_LINK_DESC` is truly empty (`hp == hw_tp`) with an empty
+                // `free_link_q` (e.g. HW silently dropped internal link descriptors without emitting
+                // `FW_DEST`), deterministically refill `LOCAL_LINK_DESC` slots up to `hw_tp - 1`.
+                let fw_hp_after = rxdma.read_ring_hp(&io, RxdmaRingKind::FwDest);
+                if fw_hp_after == cur_tp_dw {
+                    let link_hw_tp =
+                        (rxdma.read_ring_tp(&io, RxdmaRingKind::ReoDest) / 2) % RXDMA_LOCAL_LINK_ENTRIES;
+                    // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                    let need_link_reclaim = unsafe {
+                        let st = &(*RADIO_STATE.0.get()).macs[rx_mac];
+                        (st.rx_link_hp_entries % RXDMA_LOCAL_LINK_ENTRIES) == link_hw_tp
+                            && st.free_link_head == st.free_link_tail
+                    };
+                    if need_link_reclaim {
+                        let link_pool_base = rxdma_local_link_buf_pool_paddr(rx_mac);
+                        let mut k = 0u16;
+                        while k < RXDMA_LOCAL_LINK_ENTRIES - 1 {
+                            let slot = (link_hw_tp + k) % RXDMA_LOCAL_LINK_ENTRIES;
+                            let lp = link_pool_base + u32::from(slot) * RXDMA_LOCAL_LINK_BUF_SIZE;
+                            repost_local_link_buf(&mut io, rx_mac, lp, u32::from(slot));
+                            k += 1;
                         }
                     }
                 }
@@ -2582,11 +3102,15 @@ mod ipq8074_impl {
         write_u32_le_slice(pdev_stats_buf, 0x74, freq_bw); // stateless_tid_alloc_failure: (freq<<16)|bw
         #[cfg(feature = "hk09_5g_phya1")]
         let slot_78 = if pdev_id == 2 {
-            // `0.4rx9y` (`#349`): mirror `WMAC2` `((+0x0C508 << 16) | +0x0C50C)` (`RXPCU` drop/filter
-            // counters 0 & 1, replacing constant `0x2318_C631` at `+0x0D138`), keeping `mac0` untouched!
-            let c508 = io.read32(wmac.phys_base() + 0x0c508) & 0xffff;
-            let c50c = io.read32(wmac.phys_base() + 0x0c50c) & 0xffff;
-            (c508 << 16) | c50c
+            // `0.4rx9z`: mirror `WMAC2` FW aux ring HP/TP bytes
+            // `(link_hp<<24 | link_tp<<16 | stat_hp<<8 | stat_tp)` (`+0x2028/+0x2018`) into
+            // `mac1 +0x78` (replacing proven-zero `+0x0C508/+0x0C50C`), keeping `mac0` untouched!
+            let rxdma = RxdmaController::new(wmac);
+            let l_hp = u32::from(rxdma.read_ring_hp(&io, RxdmaRingKind::ReoDest)) & 0xff;
+            let l_tp = u32::from(rxdma.read_ring_tp(&io, RxdmaRingKind::ReoDest)) & 0xff;
+            let s_hp = u32::from(rxdma.read_ring_hp(&io, RxdmaRingKind::LocalDesc)) & 0xff;
+            let s_tp = u32::from(rxdma.read_ring_tp(&io, RxdmaRingKind::LocalDesc)) & 0xff;
+            (l_hp << 24) | (l_tp << 16) | (s_hp << 8) | s_tp
         } else {
             phy_xray.phyrf_chain_adc_map
         };
@@ -2629,9 +3153,23 @@ mod ipq8074_impl {
         write_u32_le_slice(pdev_stats_buf, 0xcc, rx_bytes); // loc_mpdus: FW captured rx_bytes
         #[cfg(feature = "hk09_5g_phya1")]
         let (slot_d4, slot_dc) = if pdev_id == 2 {
-            // `0.4rx9o` (`#305`): mirror `WMAC2` `((+0x0D160 << 16) | +0x0D15C)` (`u16` FCS-err / MPDU cnts)
-            // into `mac1 +0xd4` and `WMAC2 + 0x0D0B4` (`RXPCU_R1` pipeline debug stat 0) into `mac1 +0xdc`.
-            (lmac_xray.rxpcu_mpdu_fcs_cnt, lmac_xray.rxpcu_debug_stat0)
+            // `0.4rx10a`: mirror `WMAC2` `((+0x0D160 << 16) | +0x0D15C)` (`u16` FCS-err / MPDU cnts)
+            // into `mac1 +0xd4`, and into `mac1 +0xdc` latch `(last_fc << 16) | last_len` once
+            // `loc_msdus > 0`, else the first `LOCAL_PKT` reject diagnostic word (`reason<<28 |
+            // len<<16 | w_0114`), falling back to `WMAC2 + 0x0D0B4` before any `FW_DEST` pop.
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            let (last_fc_len, first_reject) = unsafe {
+                let st = &(*RADIO_STATE.0.get()).macs[mac_idx];
+                (st.rx_last_mgmt_fc_len, st.rx_first_reject_diag)
+            };
+            let diag_dc = if rx_pkts > 0 && last_fc_len != 0 {
+                last_fc_len
+            } else if first_reject != 0 {
+                first_reject
+            } else {
+                lmac_xray.rxpcu_debug_stat0
+            };
+            (lmac_xray.rxpcu_mpdu_fcs_cnt, diag_dc)
         } else {
             (lmac_xray.my_bss_rx_count, lmac_xray.rxdma0_local_hdr_off0)
         };

@@ -8,14 +8,14 @@ use std::vec::Vec;
 
 use ath11k_wcss_hw::lmac::WmacId;
 use ath11k_wcss_hw::umac_lmac_hw::{
-    build_hwsch_cmd_type2_tx, drain_hwsch_status_ring, hw_tlv_header, init_umac_datapath,
-    pack_mac_addr_lo_hi, parse_rxdma_local_pkt_buffer, reo_reg, rx_local_pkt_off, tcl_reg, tqm_reg,
-    unpack_mac_addr_lo_hi, wbm_umcmn_reg, CryptoController, FesResponseType, HwCipherType,
-    HwPeerEntry, HwschController, HwschSchedulerCmd, HwschTxFrameParams, OleTranslationMode,
-    PdgFesBuilder, PdgFesSetupDesc, PpduBw, PpduPktType, RegIo, ReoController, RxFwDestDesc,
-    RxLocalPktSrcDesc, RxOleController, RxPcuController, RxdmaController, RxdmaRingConfig,
-    RxdmaRingKind, TclController, TqmController, TsfTimerId, TxOleController, TxPcuController,
-    WbmController, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+    build_hwsch_cmd_type2_tx, diagnose_rxdma_local_pkt_reject, drain_hwsch_status_ring,
+    hw_tlv_header, init_umac_datapath, pack_mac_addr_lo_hi, parse_rxdma_local_pkt_buffer, reo_reg,
+    rx_local_pkt_off, tcl_reg, tqm_reg, unpack_mac_addr_lo_hi, wbm_umcmn_reg, CryptoController,
+    FesResponseType, HwCipherType, HwPeerEntry, HwschController, HwschSchedulerCmd,
+    HwschTxFrameParams, OleTranslationMode, PdgFesBuilder, PdgFesSetupDesc, PpduBw, PpduPktType,
+    RegIo, ReoController, RxFwDestDesc, RxLocalPktSrcDesc, RxOleController, RxPcuController,
+    RxdmaController, RxdmaRingConfig, RxdmaRingKind, TclController, TqmController, TsfTimerId,
+    TxOleController, TxPcuController, WbmController, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
 };
 use ath11k_wcss_hw::HwError;
 
@@ -517,11 +517,33 @@ fn pdg_fes_builder_and_rxdma_htt_setup() {
     assert_eq!(io.last_write(0x0ca8_8010), Some(0));
     assert_eq!(io.last_write(0x0ca8_8014), Some(0));
 
-    // Verify RXDMA0 local FW RX enable (`+0x00c8`, `+0x03c4`, `+0x03c8 = 2`, `+0x03e8 |= 1`).
+    // Verify RXDMA0 local FW RX enable (`+0x00c8`, `+0x03c4`, `+0x03dc/+0x03e0`, `+0x03c8 = 2`, `+0x03e8 |= 1`).
     rxdma.enable_rxdma0_local_fw_rx(&mut io, 2048);
     assert_eq!(io.last_write(0x0ca8_60c8), Some(2048));
+    assert_eq!(io.last_write(0x0ca8_63dc), Some(0x0924_9249));
+    assert_eq!(io.last_write(0x0ca8_63e0), Some(0x0000_1249));
     assert_eq!(io.last_write(0x0ca8_63c8), Some(2));
     assert_eq!(io.last_write(0x0ca8_63e8), Some(1));
+
+    // Verify FW-owned aux RXDMA0 rings (`+0x0208/+0x2028` as SRC & `+0x01a8/+0x0260`).
+    let link_cfg = RxdmaRingConfig {
+        kind: RxdmaRingKind::ReoDest,
+        ring_id: 3,
+        base_paddr: 0x4b96_0200,
+        ring_size_dwords: 32,
+        entry_size_dwords: 2,
+        ptr_writeback_paddr: 0x4b96_0110,
+        misc_flags: 0x0000_0040,
+    };
+    rxdma.setup_ring_as_src(&mut io, &link_cfg);
+    assert_eq!(io.last_write(0x0ca8_6208 + 0x14), Some(0x4b96_0110));
+    assert_eq!(io.last_write(0x0ca8_6208 + 0x2c), Some(0));
+    rxdma.configure_local_aux_buf_sizes(&mut io, 1024, 128);
+    assert_eq!(io.last_write(0x0ca8_61a8), Some(1024));
+    assert_eq!(io.last_write(0x0ca8_6260), Some(128));
+    let stock_desc = RxLocalPktSrcDesc::new_stock_fw(0x4b95_a000, 5, 3);
+    assert_eq!(stock_desc.paddr_lo, 0x4b95_a000);
+    assert_eq!(stock_desc.paddr_hi_and_cookie, 0x68c0_2a00);
 
     // Verify RXPCU OTA mgmt RX unpause (`+0x15000 bit 15 = 0`) & TLV enables (`+0x15060/+0x15064`).
     io.preload(0x0ca9_5000, 1 << 15);
@@ -629,8 +651,49 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(parsed.frame_ctl, 0x0040);
     assert_eq!(parsed.tsf_l32, 0x0011_2233);
 
-    // Reject FCS-error frames
+    // Reject FCS-error frames (`rx_attention.info1` +0x0c BIT(31))
     rx_buf[rx_local_pkt_off::RX_ATTENTION_INFO1..rx_local_pkt_off::RX_ATTENTION_INFO1 + 4]
         .copy_from_slice(&rx_local_pkt_off::FCS_ERR_BIT.to_le_bytes());
     assert!(parse_rxdma_local_pkt_buffer(&rx_buf, 40).is_none());
+    assert_eq!(diagnose_rxdma_local_pkt_reject(&rx_buf, 40) >> 28, 0x2);
+
+    // Real IPQ8074 Hawkeye `LOCAL_PKT` buffer (`HDR_OFF0 = 0x0114_00f4`, verified live `#365`):
+    // - `+0x000c` (`rx_attention.info1`) has `BIT(24)` set (`ENCRYPT_REQUIRED`) and `BIT(31) = 0`
+    // - `+0x0010` (`rx_attention` dword 2) & `+0x00f0` (`rx_mpdu_end` dword 2) have random non-zero
+    //   metadata (`BIT(31)` / `BIT(19)` set) — MUST NOT trigger false FCS drop!
+    // - `+0x001c` (`rx_msdu_start.info1`) has `msdu_len = 232` (incl. 4 B FCS)
+    // - `+0x00f4` (`RX_HDR_STATUS`) holds non-zero header status metadata
+    // - `+0x0114` (`msdu_payload[]`) starts with real 802.11 Beacon (`0x80 0x00`)
+    let mut hk_buf = [0u8; 512];
+    hk_buf[rx_local_pkt_off::RX_ATTENTION_INFO1..rx_local_pkt_off::RX_ATTENTION_INFO1 + 4]
+        .copy_from_slice(&0x0100_0103u32.to_le_bytes()); // BIT(24) set, BIT(31)=0
+    hk_buf[0x0010..0x0014].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    hk_buf[0x00f0..0x00f4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    hk_buf[rx_local_pkt_off::RX_MSDU_START_INFO1..rx_local_pkt_off::RX_MSDU_START_INFO1 + 4]
+        .copy_from_slice(&232u32.to_le_bytes());
+    hk_buf[rx_local_pkt_off::RX_PKT_HDR_DEFAULT..rx_local_pkt_off::RX_PKT_HDR_DEFAULT + 4]
+        .copy_from_slice(&0x0000_7012u32.to_le_bytes());
+    hk_buf[rx_local_pkt_off::RX_PKT_HDR_ALT] = 0x80; // Beacon
+    hk_buf[rx_local_pkt_off::RX_PKT_HDR_ALT + 1] = 0x00;
+    hk_buf[rx_local_pkt_off::RX_PKT_HDR_ALT + 4..rx_local_pkt_off::RX_PKT_HDR_ALT + 10]
+        .copy_from_slice(&[0xff; 6]);
+    let parsed_hk =
+        parse_rxdma_local_pkt_buffer(&hk_buf, 232).expect("valid Hawkeye +0x114 232B Beacon");
+    assert_eq!(parsed_hk.payload_offset, rx_local_pkt_off::RX_PKT_HDR_ALT);
+    assert_eq!(parsed_hk.frame_len_no_fcs, 228);
+    assert_eq!(parsed_hk.frame_ctl, 0x0080);
+    assert_eq!(diagnose_rxdma_local_pkt_reject(&hk_buf, 232), 0);
+    // Also works when `msdu_len_hint == 0` via `+0x001c` fallback
+    let parsed_hk_no_hint = parse_rxdma_local_pkt_buffer(&hk_buf, 0)
+        .expect("valid Hawkeye +0x114 Beacon via +0x1c fallback");
+    assert_eq!(parsed_hk_no_hint.frame_len_no_fcs, 228);
+
+    // Non-management Data frame (`0x0808`) at `+0x0114` must be rejected with reason `0x4`
+    hk_buf[rx_local_pkt_off::RX_PKT_HDR_ALT] = 0x08;
+    hk_buf[rx_local_pkt_off::RX_PKT_HDR_ALT + 1] = 0x08;
+    assert!(parse_rxdma_local_pkt_buffer(&hk_buf, 148).is_none());
+    assert_eq!(
+        diagnose_rxdma_local_pkt_reject(&hk_buf, 148),
+        0x4094_0808 // reason=4, raw_len=148 (0x094), w_pkt=0x0808
+    );
 }

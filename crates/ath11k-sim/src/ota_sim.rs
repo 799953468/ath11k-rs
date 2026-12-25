@@ -511,8 +511,9 @@ pub fn encode_wmi_mgmt_rx_event(meta: &WmiMgmtRxMeta, frame_no_fcs: &[u8]) -> Si
         off += 4;
     }
 
-    // TLV 2: WMI_TAG_ARRAY_BYTE (0x0011), len = frame_len (4B-padded)
-    let tlv2_hdr = (u32::from(WMI_TAG_ARRAY_BYTE) << 16) | (frame_len as u32);
+    // TLV 2: WMI_TAG_ARRAY_BYTE (0x0011) — 4-byte-aligned `padded_len` required by Linux
+    // `ath11k_wmi_tlv_iter` (exact unpadded `frame_len` is carried in `wmi_mgmt_rx_hdr.buf_len`).
+    let tlv2_hdr = (u32::from(WMI_TAG_ARRAY_BYTE) << 16) | (padded_len as u32);
     buf[off..off + 4].copy_from_slice(&tlv2_hdr.to_le_bytes());
     off += 4;
     buf[off..off + frame_len].copy_from_slice(frame_no_fcs);
@@ -626,20 +627,21 @@ pub fn validate_wmi_mgmt_rx_event(wire: &[u8]) -> SimResult<ValidatedWmiMgmtRxEv
         });
     }
 
-    // Validate TLV 2: tag 0x0011, len == buf_len
+    // Validate TLV 2: tag 0x0011, 4-byte-aligned `padded_len = (buf_len + 3) & !3`
+    // matching Linux `ath11k_wmi_tlv_iter` exact framing rules.
+    let padded_len = (buf_len + 3) & !3;
     let tlv2 = read_u32(84);
     let tlv2_tag = (tlv2 >> 16) as u16;
     let tlv2_len = (tlv2 & 0xffff) as usize;
-    if tlv2_tag != WMI_TAG_ARRAY_BYTE || tlv2_len != buf_len {
+    if tlv2_tag != WMI_TAG_ARRAY_BYTE || tlv2_len != padded_len || !tlv2_len.is_multiple_of(4) {
         return Err(SimError::Protocol {
             context: "validate_wmi_mgmt_rx_event",
             detail: format!(
-                "TLV2 mismatch: tag=0x{tlv2_tag:04x} len={tlv2_len} (expected 0x0011 / {buf_len})"
+                "TLV2 mismatch: tag=0x{tlv2_tag:04x} len={tlv2_len} (expected 0x0011 / 4B-aligned {padded_len} for buf_len={buf_len})"
             ),
         });
     }
 
-    let padded_len = (buf_len + 3) & !3;
     if 88 + padded_len != wire.len() {
         return Err(SimError::Protocol {
             context: "validate_wmi_mgmt_rx_event",
@@ -1375,16 +1377,16 @@ impl OtaSystemSim {
         // 2. Hardware populates exact Hawkeye `RXDMA0` `LOCAL_PKT` metadata + raw frame + FCS.
         let mut pkt_buf = vec![0u8; SIM_RXDMA_BUF_SIZE as usize];
         let total_frame_len = frame_with_fcs.len();
-        if rx_local_pkt_off::RX_PKT_HDR_DEFAULT + total_frame_len > pkt_buf.len() {
+        if rx_local_pkt_off::RX_PKT_HDR_ALT + total_frame_len > pkt_buf.len() {
             return Err(SimError::Protocol {
                 context: "inject_ota_rx_and_emit_wmi",
                 detail: "frame exceeds LOCAL_PKT 2048 B buffer".to_string(),
             });
         }
-        // RX_ATTENTION_INFO1 (+0x0c): fcs_err = 0
+        // RX_ATTENTION_INFO1 (+0x0c): fcs_err (BIT(31)) = 0
         pkt_buf[rx_local_pkt_off::RX_ATTENTION_INFO1..rx_local_pkt_off::RX_ATTENTION_INFO1 + 4]
             .copy_from_slice(&0u32.to_le_bytes());
-        // RX_MSDU_START_INFO1 (+0x20): raw length including 4B FCS
+        // RX_MSDU_START_INFO1 (+0x1c): raw length including 4B FCS
         pkt_buf[rx_local_pkt_off::RX_MSDU_START_INFO1..rx_local_pkt_off::RX_MSDU_START_INFO1 + 4]
             .copy_from_slice(&(total_frame_len as u32).to_le_bytes());
         // RX_MSDU_END_TSF (+0xd0): lower 32-bit TSF
@@ -1393,12 +1395,12 @@ impl OtaSystemSim {
         // RX_MSDU_END_PHY_META (+0xd4): signed RSSI in byte 0
         pkt_buf[rx_local_pkt_off::RX_MSDU_END_PHY_META..rx_local_pkt_off::RX_MSDU_END_PHY_META + 4]
             .copy_from_slice(&u32::from(rssi_dbm as u8).to_le_bytes());
-        // RX_MPDU_END (+0xe8): raw length including 4B FCS
-        pkt_buf[rx_local_pkt_off::RX_MPDU_END..rx_local_pkt_off::RX_MPDU_END + 4]
-            .copy_from_slice(&(total_frame_len as u32).to_le_bytes());
-        // Raw 802.11 Management frame + 4B FCS at `+0x00f4`
-        pkt_buf[rx_local_pkt_off::RX_PKT_HDR_DEFAULT
-            ..rx_local_pkt_off::RX_PKT_HDR_DEFAULT + total_frame_len]
+        // RX_MPDU_END_INFO1 (+0xec): 0
+        pkt_buf[rx_local_pkt_off::RX_MPDU_END_INFO1..rx_local_pkt_off::RX_MPDU_END_INFO1 + 4]
+            .copy_from_slice(&0u32.to_le_bytes());
+        // Raw 802.11 Management frame + 4B FCS at `+0x0114` (`RXDMA0 + 0x00d0 hi16 = rx_packet_offset`)
+        pkt_buf
+            [rx_local_pkt_off::RX_PKT_HDR_ALT..rx_local_pkt_off::RX_PKT_HDR_ALT + total_frame_len]
             .copy_from_slice(frame_with_fcs);
 
         self.bus

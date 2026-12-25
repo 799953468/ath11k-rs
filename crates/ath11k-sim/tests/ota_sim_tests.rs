@@ -2592,3 +2592,51 @@ fn hk09_0_4rx9_cck_irq32_dmac1_robe_tlv_to_wmac2_rxpcu_and_wmi_mgmt_rx() {
     assert!(sim.bus.verify_zero_pa_tx_muted(phyb, wmac2).is_ok());
     assert!(sim.bus.verify_steady_state_safety().is_ok());
 }
+
+#[test]
+fn wmi_mgmt_rx_array_byte_tlv_len_is_4byte_aligned_for_unaligned_frames() {
+    use ath11k_sim::ota_sim::{
+        encode_wmi_mgmt_rx_event, validate_wmi_mgmt_rx_event, WmiMgmtRxMeta,
+    };
+
+    let meta = WmiMgmtRxMeta {
+        pdev_id: 2,
+        channel: 1,
+        freq_mhz: 2412,
+        rssi_dbm: -55,
+        snr_db: 41,
+        rate_kbps: 1000,
+        phy_mode: 2,
+        tsf_l32: 0x1234_5678,
+        tsf_u32: 0,
+    };
+
+    // Exact unaligned real OTA lengths observed on QNAP 301w in `#369` (`47 B`, `229 B`, `326 B`).
+    for &frame_len in &[47usize, 229usize, 326usize, 332usize] {
+        let mut frame = vec![0x00u8; frame_len];
+        frame[0] = 0x80; // IEEE 802.11 Beacon
+        frame[4..10].copy_from_slice(&[0xff; 6]);
+
+        let wire =
+            encode_wmi_mgmt_rx_event(&meta, &frame).expect("encode_wmi_mgmt_rx_event must succeed");
+        let tlv2_hdr = u32::from_le_bytes([wire[84], wire[85], wire[86], wire[87]]);
+        let tlv2_len = (tlv2_hdr & 0xffff) as usize;
+        let expected_padded = (frame_len + 3) & !3;
+        assert_eq!(tlv2_hdr >> 16, 0x0011);
+        assert_eq!(tlv2_len, expected_padded);
+        assert_eq!(tlv2_len % 4, 0);
+
+        let validated = validate_wmi_mgmt_rx_event(&wire)
+            .expect("validate_wmi_mgmt_rx_event must accept 4B-padded TLV2");
+        assert_eq!(validated.frame_no_fcs.len(), frame_len);
+        assert_eq!(validated.frame_no_fcs, frame);
+
+        // Unaligned TLV2 header (old `0.4rx10c` bug) must be rejected when `frame_len % 4 != 0`.
+        if frame_len % 4 != 0 {
+            let mut bad_wire = wire.clone();
+            let bad_tlv2 = (0x0011u32 << 16) | (frame_len as u32);
+            bad_wire[84..88].copy_from_slice(&bad_tlv2.to_le_bytes());
+            assert!(validate_wmi_mgmt_rx_event(&bad_wire).is_err());
+        }
+    }
+}

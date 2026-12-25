@@ -920,6 +920,10 @@ impl RxdmaController {
     pub const LOCAL_PKT_HDR_OFF1: u32 = 0x00d4;
     pub const LOCAL_PKT_HDR_OFF2: u32 = 0x00d8;
     pub const LOCAL_PKT_HDR_OFF3: u32 = 0x00dc;
+    /// Stock `wal_rx_setup` (`0x4b1e5ffc`, `0x4b1e61d0`) FW-owned `LOCAL_STATUS` (`r18 == 0`,
+    /// `R0 = +0x0150`) and `LOCAL_LINK_DESC` (`r18 == 3`, `R0 = +0x0208`) buffer size registers.
+    pub const LOCAL_STATUS_BUF_SIZE: u32 = 0x01a8;
+    pub const LOCAL_LINK_DESC_BUF_SIZE: u32 = 0x0260;
     /// Host/Remote RX buffer size & TLV offsets (`whal_recv_setup_filter_ring` `0x4b19f590..0x4b19f63c`:
     /// `WMAC + 0x6138` = `RXDMA0 + 0x0138`, `WMAC + 0x6140..0x614c` = `RXDMA0 + 0x0140..0x014c`),
     /// completely separate from Q6 `LOCAL_PKT` (`+0x00c8..0x00dc`) and `REMOTE_PKT_BUF` R0 (`+0x00e0..0x0134`)!
@@ -931,9 +935,17 @@ impl RxdmaController {
     pub const RXDMA0_MISC_CFG: u32 = 0x0138;
     pub const RXDMA0_REO_ROUTE_CTL0: u32 = 0x013c;
     pub const RXDMA0_REO_ROUTE_CTL1: u32 = 0x014c;
-    /// Stock `whal_recv.c` (`0x4b19e21c..0x4b19e288`) local-pkt watermark & mode/enable regs.
+    /// Stock `whal_recv.c` (`0x4b19e21c..0x4b19e288`) & `wal_rx_setup` (`0x4b1e6058..0x4b1e60b8`)
+    /// local-pkt watermark, FW destination-ring map (`+0x03dc/+0x03e0`), and mode/enable regs.
     pub const RXDMA_WATERMARK_EN: u32 = 0x03c4;
     pub const RXDMA_MODE_CFG: u32 = 0x03c8;
+    /// `RXDMA0 + 0x03dc` / `+0x03e0`: 15 x 3-bit `LOCAL_PKT` destination-ring routing map
+    /// (`wal_rx_setup 0x4b1e6068..0x4b1e60b8`: `0x0924_9249` / `0x0000_1249` routes all 15 slots
+    /// to `1 = FW_DEST` `+0x0314`; Host/NSS `REMOTE_PKT` map at `+0x03d4/+0x03d8` is untouched).
+    pub const LOCAL_DST_RING_MAP0: u32 = 0x03dc;
+    pub const LOCAL_DST_RING_MAP1: u32 = 0x03e0;
+    pub const LOCAL_DST_RING_MAP0_FW: u32 = 0x0924_9249;
+    pub const LOCAL_DST_RING_MAP1_FW: u32 = 0x0000_1249;
     pub const RXDMA0_ENABLE: u32 = 0x03e8;
     /// Stock `ring_selection_cfg` (`0x4b1fcda4..0x4b1fce44`) RXDMA0 TLV filter mask (`bit[0..6]`).
     pub const RXDMA0_RX_FILTER_TLV_CFG: u32 = 0x0434;
@@ -993,8 +1005,24 @@ impl RxdmaController {
     ///   for SRC rings, or `DST_HP_ADDR_LSB/MSB` (`+0x1c/+0x20`) + clears `+0x3c = 0` for DST rings.
     /// - Enables the ring via `MISC` (`+0x10`) last with a memory barrier.
     pub fn setup_ring<IO: RegIo>(&self, io: &mut IO, cfg: &RxdmaRingConfig) {
+        self.setup_ring_mode(io, cfg, cfg.kind.is_dst_ring());
+    }
+
+    /// Program `RXDMA0 + 0x0208` / R2 `+0x2028` explicitly as a SW-produced **SRC** ring
+    /// (`r18 == 3` `LOCAL_LINK_DESC` 128-byte `RX_MSDU_LINK` ring in stock `wal_rx_setup`
+    /// `0x4b1e61cc..0x4b1e61d4` + `0x4b1e6618..0x4b1e6720`), using `SRC_TP_ADDR_LSB/MSB`
+    /// (`+0x14/+0x18`) + `SRC_DONE_CLEAR` (`+0x2c = 0`).
+    pub fn setup_ring_as_src<IO: RegIo>(&self, io: &mut IO, cfg: &RxdmaRingConfig) {
+        self.setup_ring_mode(io, cfg, false);
+    }
+
+    fn setup_ring_mode<IO: RegIo>(&self, io: &mut IO, cfg: &RxdmaRingConfig, is_dst: bool) {
         let r0 = self.ring_r0_base_lsb(cfg.kind);
         let (hp_reg, tp_reg) = self.ring_r2_hp_tp(cfg.kind);
+
+        // Disable & reset SRNG prefetch/FIFO state before reprogramming BASE/SIZE/HP/TP
+        // so warm `q6wcss` reload always starts cleanly from `HP=0, TP=0`.
+        io.write32_barrier(r0 + r0_field::MISC, 0);
 
         // Zero HP/TP before enabling ring.
         io.write32(hp_reg, 0);
@@ -1010,7 +1038,7 @@ impl RxdmaController {
         io.write32(r0 + r0_field::BASE_LSB, base_lo);
         io.write32(r0 + r0_field::BASE_MSB, base_msb);
         io.write32(r0 + r0_field::ID, id_val);
-        if cfg.kind.is_dst_ring() {
+        if is_dst {
             io.write32(r0 + r0_field::DST_HP_ADDR_LSB, wb_lo);
             io.write32(r0 + r0_field::DST_HP_ADDR_MSB, wb_hi);
             io.write32(r0 + r0_field::DST_DONE_CLEAR, 0);
@@ -1122,8 +1150,9 @@ impl RxdmaController {
 
     /// Enable `RXDMA0` local packet buffer size (`+0x00c8`), local TLV byte offsets
     /// (`+0x00d0..+0x00dc`, matching `whal_recv_setup_filter_ring 0x4b19f4b8..0x4b19f500`),
-    /// local watermark (`+0x03c4 |= 2`), mode (`+0x03c8 = 2`), and global RXDMA0 enable
-    /// (`+0x03e8 |= 1`) for Q6 OTA Management RX.
+    /// local watermark (`+0x03c4 |= 2`), FW destination-ring routing map (`+0x03dc = 0x0924_9249`,
+    /// `+0x03e0 = 0x0000_1249` from `wal_rx_setup 0x4b1e6068..0x4b1e60b8`), mode (`+0x03c8 = 2`),
+    /// and global RXDMA0 enable (`+0x03e8 |= 1`) for Q6 OTA Management RX.
     pub fn enable_rxdma0_local_fw_rx<IO: RegIo>(&self, io: &mut IO, buf_size_bytes: u32) {
         let base = self.rxdma0_base();
         io.write32(base + Self::LOCAL_PKT_BUF_SIZE, buf_size_bytes);
@@ -1144,8 +1173,43 @@ impl RxdmaController {
             Self::LOCAL_PKT_HDR_OFF3_DEFAULT,
         );
         io.rmw_keep(base + Self::RXDMA_WATERMARK_EN, !0x2, 0x2);
+        io.write32(
+            base + Self::LOCAL_DST_RING_MAP0,
+            Self::LOCAL_DST_RING_MAP0_FW,
+        );
+        io.write32(
+            base + Self::LOCAL_DST_RING_MAP1,
+            Self::LOCAL_DST_RING_MAP1_FW,
+        );
         io.write32(base + Self::RXDMA_MODE_CFG, Self::RXDMA0_MODE_VAL);
         io.rmw_keep(base + Self::RXDMA0_ENABLE, !0x1, 0x1);
+        io.barrier();
+    }
+
+    /// Quiesce FW-owned `RXDMA0` (`+0x03e8 bit[0] = 0`, `+0x03c8 bit[1] = 0`, matching stock
+    /// `0x4b19e21c..0x4b19e254`) before resetting and reprogramming FW SRNGs on warm reload.
+    /// Strictly touches `RXDMA0` — NEVER touches host/NSS `RXDMA1` (`+0x36000`).
+    pub fn disable_rxdma0_for_reset<IO: RegIo>(&self, io: &mut IO) {
+        let base = self.rxdma0_base();
+        io.rmw_keep(base + Self::RXDMA0_ENABLE, !0x1, 0);
+        io.rmw_keep(base + Self::RXDMA_MODE_CFG, 0x0000_0001, 0);
+        io.barrier();
+    }
+
+    /// Program FW-owned `LOCAL_STATUS` (`+0x01a8`, `r18 == 0`) and `LOCAL_LINK_DESC` (`+0x0260`,
+    /// `r18 == 3`, `128` B) buffer sizes (`wal_rx_setup 0x4b1e5ffc` & `0x4b1e61d0`).
+    pub fn configure_local_aux_buf_sizes<IO: RegIo>(
+        &self,
+        io: &mut IO,
+        status_buf_size_bytes: u32,
+        link_desc_buf_size_bytes: u32,
+    ) {
+        let base = self.rxdma0_base();
+        io.write32(base + Self::LOCAL_STATUS_BUF_SIZE, status_buf_size_bytes);
+        io.write32(
+            base + Self::LOCAL_LINK_DESC_BUF_SIZE,
+            link_desc_buf_size_bytes,
+        );
         io.barrier();
     }
 
@@ -1200,6 +1264,20 @@ impl RxLocalPktSrcDesc {
             paddr_hi_and_cookie: (((paddr >> 32) as u32) & 0xff) | ((cookie & 0x000f_ffff) << 12),
         }
     }
+
+    /// Construct an exact stock `q6_fw.elf` `0x4b1a03f4` FW-owned `RXDMA0` SRC descriptor
+    /// (`RBM = 2` at `bits[10:8]`, 11-bit `cookie` at `bits[21:11]`, 2-bit `pool_id` at
+    /// `bits[23:22]` where `0 = LocalStatus`, `1 = LocalPkt`, `3 = LocalLinkDesc`, and `0x68`
+    /// signature at `bits[31:24]`).
+    pub const fn new_stock_fw(paddr: u64, cookie: u32, pool_id: u8) -> Self {
+        Self {
+            paddr_lo: paddr as u32,
+            paddr_hi_and_cookie: (((paddr >> 32) as u32) & 0xff)
+                | 0x6800_0200
+                | (((pool_id & 0x03) as u32) << 22)
+                | ((cookie & 0x07ff) << 11),
+        }
+    }
 }
 
 /// Exact 32-byte (`8`-dword) `RX_DEST_RING_FW_DEST` hardware descriptor (`hal_reo_entrance_ring`).
@@ -1249,20 +1327,33 @@ pub struct ParsedRxMgmtFrame {
     pub frame_ctl: u16,
 }
 
-/// Exact `LOCAL_PKT` buffer sub-struct offsets (`base_hdr = 0x08`, `docs/ipq8074-ota-txrx-re.md` Sec 3.4).
+/// Exact `LOCAL_PKT` buffer sub-struct offsets (`base_hdr = 0x08`, `RXDMA0 + 0x00d0..0x00dc` =
+/// `0x0114_00f4`, `0x00e8_0018`, `0x00a0_007c`, `0x0000_0008`).
+///
+/// Verified on live IPQ8074 silicon (`#365`, `DIAG = 0x20E8_0080`): in `LOCAL_PKT` mode `RXDMA0`
+/// packs raw TLV bodies directly at the configured offsets without a 4-byte TLV tag prefix
+/// (`0x0018 - 0x0008 = 16 B` = 4-dword `rx_attention` body; `0x00f4 - 0x00e8 = 12 B` = 3-dword
+/// `rx_mpdu_end` body; raw 802.11 payload starts directly at `+0x0114`).
 pub mod rx_local_pkt_off {
     pub const RX_ATTENTION: usize = 0x0008;
+    /// `rx_attention` dword 1 (`+0x08 + 4 = +0x0c`): `BIT(31) = RX_ATTENTION_INFO1_FCS_ERR`.
     pub const RX_ATTENTION_INFO1: usize = 0x000c;
     pub const RX_MSDU_START: usize = 0x0018;
-    pub const RX_MSDU_START_INFO1: usize = 0x0020;
+    /// `rx_msdu_start_ipq8074` dword 1 (`+0x18 + 4 = +0x1c`): `GENMASK(13, 0) = msdu_length`.
+    pub const RX_MSDU_START_INFO1: usize = 0x001c;
     pub const RX_MPDU_START: usize = 0x007c;
     pub const RX_MSDU_END: usize = 0x00a0;
     pub const RX_MSDU_END_TSF: usize = 0x00d0;
     pub const RX_MSDU_END_PHY_META: usize = 0x00d4;
     pub const RX_MPDU_END: usize = 0x00e8;
+    /// `rx_mpdu_end` dword 1 (`+0xe8 + 4 = +0xec`).
+    pub const RX_MPDU_END_INFO1: usize = 0x00ec;
+    /// `RXDMA0 + 0x00d0 lo16 = 0x00f4` (`RX_HDR_STATUS` 32 B; also legacy unit-test offset).
     pub const RX_PKT_HDR_DEFAULT: usize = 0x00f4;
+    /// `RXDMA0 + 0x00d0 hi16 = 0x0114` (`RX_PACKET` raw 802.11 `msdu_payload[]`).
     pub const RX_PKT_HDR_ALT: usize = 0x0114;
-    pub const FCS_ERR_BIT: u32 = 1 << 24;
+    /// `RX_ATTENTION_INFO1_FCS_ERR = BIT(31)` (Linux `ath11k/rx_desc.h`).
+    pub const FCS_ERR_BIT: u32 = 1 << 31;
 }
 
 #[inline]
@@ -1270,9 +1361,102 @@ fn read_u32_le_slice(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
+#[inline]
+fn is_valid_80211_mgmt_hdr(buf: &[u8], off: usize) -> bool {
+    if off + 24 > buf.len() {
+        return false;
+    }
+    let fc = u16::from_le_bytes([buf[off], buf[off + 1]]);
+    // Protocol version (bits[1:0]) == 0, Type (bits[3:2]) == 0 (Management),
+    // Subtype (bits[7:4]) in 0x0..=0xE (0xF is reserved).
+    if (fc & 0x000f) != 0x0000 || ((fc >> 4) & 0x000f) == 0x000f {
+        return false;
+    }
+    // Reject all-zero unpopulated memory (fc=0, dur=0, addr1=00:00:00:00:00:00).
+    if fc != 0 {
+        return true;
+    }
+    let mut i = 2usize;
+    while i < 10 {
+        if buf[off + i] != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn find_rxdma_mgmt_payload_offset(buf: &[u8]) -> Option<usize> {
+    let pkt_off = rx_local_pkt_off::RX_PKT_HDR_ALT;
+    if is_valid_80211_mgmt_hdr(buf, pkt_off) {
+        return Some(pkt_off);
+    }
+    // Support optional 2-byte L3 alignment padding (`buf[0x114..0x116] == [0, 0]`).
+    if buf[pkt_off] == 0 && buf[pkt_off + 1] == 0 && is_valid_80211_mgmt_hdr(buf, pkt_off + 2) {
+        return Some(pkt_off + 2);
+    }
+    // Legacy/unit-test fallback at `+0x00f4` ONLY when `+0x0114..+0x0118` is unpopulated zero,
+    // so non-management Data/Control frames sitting at `+0x0114` can never be misclassified.
+    if buf[pkt_off] == 0
+        && buf[pkt_off + 1] == 0
+        && buf[pkt_off + 2] == 0
+        && buf[pkt_off + 3] == 0
+        && is_valid_80211_mgmt_hdr(buf, rx_local_pkt_off::RX_PKT_HDR_DEFAULT)
+    {
+        return Some(rx_local_pkt_off::RX_PKT_HDR_DEFAULT);
+    }
+    None
+}
+
+#[inline]
+fn resolve_rxdma_raw_len(buf: &[u8], msdu_len_hint: u16) -> usize {
+    let hint = usize::from(msdu_len_hint);
+    let max_payload = buf.len().saturating_sub(rx_local_pkt_off::RX_PKT_HDR_ALT);
+    // Prefer silicon-verified `RX_MSDU_LINK` `hal_rx_msdu_details.info0[16:3]` (`msdu_len_hint`)
+    // whenever valid (`24..=max_payload`), falling back to `rx_msdu_start.info1` (`+0x001c`).
+    if hint >= 24 && hint <= max_payload {
+        return hint;
+    }
+    (read_u32_le_slice(buf, rx_local_pkt_off::RX_MSDU_START_INFO1) & 0x3fff) as usize
+}
+
+/// Compact 32-bit diagnostic word explaining why [`parse_rxdma_local_pkt_buffer`] rejected a
+/// `LOCAL_PKT` buffer (`bits[31:28]` = reject reason `1..=5`, `bits[27:16]` = 12-bit `raw_len`,
+/// `bits[15:0]` = first 16 bits at `+0x0114`). Returns `0` when the buffer is valid.
+pub fn diagnose_rxdma_local_pkt_reject(buf: &[u8], msdu_len_hint: u16) -> u32 {
+    if buf.len() < rx_local_pkt_off::RX_PKT_HDR_ALT + 24 {
+        return 0x1000_0000;
+    }
+    let w_pkt = u16::from_le_bytes([
+        buf[rx_local_pkt_off::RX_PKT_HDR_ALT],
+        buf[rx_local_pkt_off::RX_PKT_HDR_ALT + 1],
+    ]);
+    let attn_info1 = read_u32_le_slice(buf, rx_local_pkt_off::RX_ATTENTION_INFO1);
+    if (attn_info1 & rx_local_pkt_off::FCS_ERR_BIT) != 0 {
+        return 0x2000_0000 | (u32::from(msdu_len_hint & 0x0fff) << 16) | u32::from(w_pkt);
+    }
+    let raw_len = resolve_rxdma_raw_len(buf, msdu_len_hint);
+    if raw_len < 24 {
+        return 0x3000_0000 | (((raw_len as u32) & 0x0fff) << 16) | u32::from(w_pkt);
+    }
+    let payload_offset = match find_rxdma_mgmt_payload_offset(buf) {
+        Some(off) => off,
+        None => {
+            return 0x4000_0000 | (((raw_len as u32) & 0x0fff) << 16) | u32::from(w_pkt);
+        }
+    };
+    let frame_len_no_fcs = if raw_len >= 28 { raw_len - 4 } else { raw_len };
+    if payload_offset + frame_len_no_fcs > buf.len() {
+        return 0x5000_0000 | (((raw_len as u32) & 0x0fff) << 16) | u32::from(w_pkt);
+    }
+    0
+}
+
 /// Parse an `RXDMA0` `LOCAL_PKT` buffer (`>= 0x114 + 24` B) into an FCS-stripped 802.11
-/// Management frame slice descriptor. Rejects frames with `fcs_err == 1`, non-management
-/// frames (`(frame_ctl & 0x0c) != 0`), or lengths shorter than a valid 802.11 mgmt header (`24 B`).
+/// Management frame slice descriptor. Rejects frames with `fcs_err == 1` (`rx_attention.info1`
+/// `+0x0c bit[31]`), non-management frames (`(frame_ctl & 0x0f) != 0`), or lengths shorter than
+/// a valid 802.11 mgmt header (`24 B`).
 pub fn parse_rxdma_local_pkt_buffer(buf: &[u8], msdu_len_hint: u16) -> Option<ParsedRxMgmtFrame> {
     if buf.len() < rx_local_pkt_off::RX_PKT_HDR_ALT + 24 {
         return None;
@@ -1283,37 +1467,16 @@ pub fn parse_rxdma_local_pkt_buffer(buf: &[u8], msdu_len_hint: u16) -> Option<Pa
         return None;
     }
 
-    let msdu_len =
-        (read_u32_le_slice(buf, rx_local_pkt_off::RX_MSDU_START_INFO1) & 0x3fff) as usize;
-    let mpdu_len = (read_u32_le_slice(buf, rx_local_pkt_off::RX_MPDU_END) & 0x3fff) as usize;
-    let raw_len = if msdu_len >= 28 {
-        msdu_len
-    } else if mpdu_len >= 28 {
-        mpdu_len
-    } else {
-        usize::from(msdu_len_hint)
-    };
-    if raw_len < 28 {
+    let raw_len = resolve_rxdma_raw_len(buf, msdu_len_hint);
+    if raw_len < 24 {
         return None;
     }
 
-    // Strip trailing 4-byte 802.11 FCS (`raw_len - 4`).
-    let frame_len_no_fcs = raw_len - 4;
+    // Strip trailing 4-byte 802.11 FCS when present (`raw_len >= 28`); preserve 24..27 B frames if
+    // hardware already trimmed FCS.
+    let frame_len_no_fcs = if raw_len >= 28 { raw_len - 4 } else { raw_len };
 
-    // Locate raw 802.11 Management header at default `+0xf4` (or `+0x114` if l3 padding active).
-    let mut payload_offset = rx_local_pkt_off::RX_PKT_HDR_DEFAULT;
-    let fc_default = u16::from_le_bytes([buf[payload_offset], buf[payload_offset + 1]]);
-    let is_mgmt_default = (fc_default & 0x000f) == 0x0000; // proto ver 0, type 0 (Mgmt)
-    if !is_mgmt_default {
-        let alt_off = rx_local_pkt_off::RX_PKT_HDR_ALT;
-        let fc_alt = u16::from_le_bytes([buf[alt_off], buf[alt_off + 1]]);
-        if (fc_alt & 0x000f) == 0x0000 {
-            payload_offset = alt_off;
-        } else {
-            return None;
-        }
-    }
-
+    let payload_offset = find_rxdma_mgmt_payload_offset(buf)?;
     if payload_offset + frame_len_no_fcs > buf.len() {
         return None;
     }
@@ -2469,6 +2632,9 @@ impl RxPcuController {
             }
             flush_polls += 1;
         }
+        // Exact stock `whal_rx_pcu_flush` (`0x4b19ca40..0x4b19ca64`): restore `WMAC + 0x063c8 bit[1] = 1`
+        // (`RXDMA0` mode = 2) BEFORE clearing `RXPCU` flush bit[16], so `RXDMA0` never stays wedged!
+        io.rmw_keep(self.wmac_reg(0x063c8), 0x0000_0001, 0x0000_0002);
         io.rmw_keep(flush_reg, 0x0006_ffff, 0);
 
         // 3. Configure FW-owned (`LOCAL_PKT`/`FW_DEST`, `ring_id == 1`) RXOLE routing, TLV enable,

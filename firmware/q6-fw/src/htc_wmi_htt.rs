@@ -937,7 +937,7 @@ impl HtcWmiHttEngine {
         // critical control replies (`WMI_MGMT_TX_COMPLETION`, `WMI_PEER_DELETE_RESP`, etc.).
         if self.wmi_ready_sent {
             let mut ota_rx_count = 0usize;
-            while ota_rx_count < 2
+            while ota_rx_count < 4
                 && t2h_retry_is_empty()
                 && ce_dma.t2h_free_slots(CE_WMI_T2H) >= CE2_MGMT_RX_RESERVE_SLOTS
             {
@@ -1313,8 +1313,10 @@ impl HtcWmiHttEngine {
         write_u32_le(&mut buf, off + 0x40, meta.pdev_id); // 1 = 5 GHz, 2 = 2.4 GHz
         off += 68;
 
-        // TLV 2: WMI_TAG_ARRAY_BYTE (0x0011), len = frame_len (4B-padded)
-        write_u32_le(&mut buf, off, tlv_hdr(WMI_TAG_ARRAY_BYTE, frame_len as u16));
+        // TLV 2: WMI_TAG_ARRAY_BYTE (0x0011) — WMI TLV framing requires 4-byte-aligned `padded_len`
+        // so Linux `ath11k_wmi_tlv_iter` advances cleanly to the end of the packet (while
+        // `wmi_mgmt_rx_hdr.buf_len` at `off + 0x10` carries the exact unpadded `frame_len`).
+        write_u32_le(&mut buf, off, tlv_hdr(WMI_TAG_ARRAY_BYTE, padded_len as u16));
         off += 4;
         buf[off..off + frame_len].copy_from_slice(&frame[..frame_len]);
 
