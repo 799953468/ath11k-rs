@@ -2510,32 +2510,87 @@ pub fn build_hwsch_cmd_type2_tx(
     // +0x004: WIFIDUMMY_E (tag=0x06d, len=0)
     write_u32_le_buf(out, 0x004, hw_tlv_header(0x06d, 0, 0));
 
-    // +0x008: WIFITX_FES_SETUP_E (tag=0x08a, len=36)
+    // +0x008: WIFITX_FES_SETUP_E (tag=0x08a, len=36, verified `0x4b1abf74..0x4b1ac020` & `0x4b1adaa4..0x4b1adbc8`)
     write_u32_le_buf(out, 0x008, hw_tlv_header(0x08a, 36, 0));
     write_u32_le_buf(out, 0x00c, schedule_id);
-    write_u32_le_buf(out, 0x010, 1u32); // number_of_users = 1
-    write_u32_le_buf(out, 0x014, 0x0000_0001); // 20 MHz BW mask
-    write_u32_le_buf(out, 0x018, u32::from(params.vdev_id));
+    // word1: `number_of_users (1) << 23 | fes_control_mode (1) << 21 | (ring_idx & 0x1f) << 16`
+    write_u32_le_buf(
+        out,
+        0x010,
+        (1u32 << 23) | (1u32 << 21) | (u32::from(params.ring_idx & 0x1f) << 16),
+    );
+    // word2: stock `0x4b1adb60` & `0x4b1adbc8` (`bit[9] | bit[8]`)
+    write_u32_le_buf(out, 0x014, (1u32 << 9) | (1u32 << 8));
+    write_u32_le_buf(out, 0x018, 0);
+    // word4: stock `0x4b1ac008` (`bit[18] = 1`)
+    write_u32_le_buf(out, 0x01c, 1u32 << 18);
+    // word5..word8: stock `0x4b1adb74..0x4b1adba8` per-BW attempt/stream LUT
+    write_u32_le_buf(out, 0x020, 0x0000_4101);
+    write_u32_le_buf(out, 0x024, 0x0004_1041);
+    write_u32_le_buf(out, 0x028, 0x0104_1041);
+    write_u32_le_buf(out, 0x02c, 0x0000_1041);
 
     // +0x030..+0x03b: WIFIDUMMY_E (len=8)
     write_u32_le_buf(out, 0x030, hw_tlv_header(0x06d, 8, 0));
 
-    // +0x03c: WIFIPCU_PPDU_SETUP_INIT_E (tag=0x077, len=312)
+    // +0x03c: WIFIPCU_PPDU_SETUP_INIT_E (tag=0x077, len=312, verified `0x4b1acc70..0x4b1acd48`, `0x4b1af570..0x4b1af66c`)
     write_u32_le_buf(out, 0x03c, hw_tlv_header(0x077, 312, 0));
-    let pcu_init_w0 = (response_type & 0x1f) | if params.is_beacon { 1u32 << 17 } else { 0 };
+    let pcu_init_w0 =
+        (1u32 << 26) | (response_type & 0x1f) | if params.is_beacon { 1u32 << 17 } else { 0 };
     write_u32_le_buf(out, 0x040, pcu_init_w0);
+    write_u32_le_buf(out, 0x044, 0xffff_ffff); // stock `0x4b1acd04..0x4b1acd30` TXOP/max-BW duration default
     write_u32_le_buf(out, 0x040 + 0x14, pkt_type | (rate_code << 8));
-    write_u32_le_buf(out, 0x040 + 0x18, chain_mask & 0x7);
-    write_u32_le_buf(out, 0x040 + 0x1c, 0x0640_0001); // verified `0x4b1b0c44`
-
-    // +0x178: WIFIPDG_FES_SETUP_E (tag=0x075, len=132)
-    write_u32_le_buf(out, 0x178, hw_tlv_header(0x075, 132, 0));
-    write_u32_le_buf(out, 0x17c, (response_type << 16) | pkt_type);
+    write_u32_le_buf(out, 0x040 + 0x18, chain_mask);
+    write_u32_le_buf(out, 0x040 + 0x1c, 0x0641_0001); // stock `0x4b1b0c44` | `0x4b1acd0c bit[16]`
+                                                      // BW20 rate/power entry inside `WIFIPCU_PPDU_SETUP_INIT_E` (`+0x064..+0x070`, stock `0x4b1af570..0x4b1af66c`)
+    write_u32_le_buf(out, 0x064, chain_mask << 1);
     write_u32_le_buf(
         out,
-        0x17c + 0x04,
-        (chain_mask << 16) | (rate_code << 8) | tpc,
+        0x068,
+        (chain_mask << 19) | ((tpc & 0xff) << 8) | (tpc & 0xff),
     );
+    write_u32_le_buf(
+        out,
+        0x06c,
+        ((tpc & 0xff) << 20)
+            | ((tpc & 0xff) << 12)
+            | ((rate_code & 0x0f) << 8)
+            | ((pkt_type & 0x07) << 4),
+    );
+    write_u32_le_buf(
+        out,
+        0x070,
+        (chain_mask << 16) | ((tpc & 0xff) << 8) | (tpc & 0xff),
+    );
+
+    // +0x178: WIFIPDG_FES_SETUP_E (tag=0x075, len=132, verified `0x4b1acc18..0x4b1acca4`, `0x4b1af3d8`, `0x4b1af710..0x4b1af984`)
+    write_u32_le_buf(out, 0x178, hw_tlv_header(0x075, 132, 0));
+    let pdg_response_bits = if params.is_beacon || params.no_ack {
+        0x00u32
+    } else {
+        0x20u32
+    };
+    // word0 (`+0x17c`): `num_users (1) << 25 | bit[10] | response_type (bits[7:3])`
+    write_u32_le_buf(out, 0x17c, (1u32 << 25) | (1u32 << 10) | pdg_response_bits);
+    // word1 (`+0x180`): `bw20_en = bit[1]` (`0x0000_0002`, stock `0x4b1af3d8`)
+    write_u32_le_buf(out, 0x180, 1u32 << 1);
+    // BW20 24-byte `pdg_fes_setup` rate/power entry (`+0x18c..+0x1a3`, stock `0x4b1af8d0..0x4b1af970`)
+    write_u32_le_buf(out, 0x18c, ((pkt_type & 0x07) << 25) | (chain_mask << 1));
+    write_u32_le_buf(
+        out,
+        0x194,
+        (chain_mask << 24) | ((tpc & 0xff) << 8) | ((rate_code & 0x07) << 4),
+    );
+    write_u32_le_buf(
+        out,
+        0x198,
+        ((tpc & 0xff) << 16) | ((rate_code & 0x0f) << 10),
+    );
+    write_u32_le_buf(out, 0x19c, 1u32 << 12);
+    // word29 (`+0x1f0`): stock `0x4b1af8c4..0x4b1af8e8` (`0x2c0`)
+    write_u32_le_buf(out, 0x1f0, 0x0000_02c0);
+    // word31 (`+0x1f8`): `user_bitmap_lo = 1 << 0` (stock `0x4b1af728`)
+    write_u32_le_buf(out, 0x1f8, 0x0000_0001);
 
     // +0x200: WIFISCH_WAIT_INSTR_E (tag=0x19c, len=0)
     write_u32_le_buf(out, 0x200, hw_tlv_header(0x19c, 0, 0));
@@ -2588,7 +2643,7 @@ pub fn build_hwsch_cmd_type2_tx(
     write_u32_le_buf(
         out,
         0x3c4,
-        (((msdu_link_paddr >> 32) as u32) & 0xff) | ((mpdu_len_with_fcs & 0x3fff) << 4),
+        (((msdu_link_paddr >> 32) as u32) & 0xff) | ((mpdu_len_with_fcs & 0x3fff) << 8),
     );
     write_u32_le_buf(
         out,

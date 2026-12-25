@@ -743,6 +743,27 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
         tlv_buf[0x47f],
     ]);
     assert_eq!(hdr_end, hw_tlv_header(0x183, 0, 0));
+    // Verify stock-aligned `WIFITX_FES_SETUP_E`, `WIFIPCU_PPDU_SETUP_INIT_E`, and
+    // `WIFIPDG_FES_SETUP_E` fields (`0.5tx9`).
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_le_bytes([
+            tlv_buf[off],
+            tlv_buf[off + 1],
+            tlv_buf[off + 2],
+            tlv_buf[off + 3],
+        ])
+    };
+    assert_eq!(read_u32(0x010), 0x00a8_0000); // num_users=1 << 23 | fes_ctrl=1 << 21 | ring8 << 16
+    assert_eq!(read_u32(0x014), 0x0000_0300);
+    assert_eq!(read_u32(0x01c), 0x0004_0000);
+    assert_eq!(read_u32(0x020), 0x0000_4101);
+    assert_eq!(read_u32(0x044), 0xffff_ffff);
+    assert_eq!(read_u32(0x05c), 0x0641_0001);
+    assert_eq!(read_u32(0x17c), 0x0200_0400); // num_users=1 << 25 | bit[10] | no-ack
+    assert_eq!(read_u32(0x180), 0x0000_0002); // bw20_en = bit[1]
+    assert_eq!(read_u32(0x19c), 0x0000_1000);
+    assert_eq!(read_u32(0x1f0), 0x0000_02c0);
+    assert_eq!(read_u32(0x1f8), 0x0000_0001); // user_bitmap_lo = user 0
 
     // Drain HWSCH status ring containing WIFISCH_CMD_STATUS_E (0x0c3, 12 B)
     let mut status_ring = [0u32; 32];

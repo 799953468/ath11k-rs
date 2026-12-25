@@ -2093,7 +2093,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx8 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx9 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
@@ -3996,10 +3996,10 @@ mod ipq8074_impl {
             let ring_en_hi = (hwsch.read_cmd_ring_en_reg(&io) >> 16) & 0xffff;
             let sch_fsm_xray = hwsch.read_sch_fsm_xray(&io);
             // Zero-blind-spot Stage C TX pipeline X-rays:
-            // `+0x50`: `(TXDMA_IRQ_STATUS[15:0] << 16) | R2_SCHED_RING_STATUS[15:0]` (`+0x03054` | `+0x2c574`)
+            // `+0x50`: `(R0_SCH_ERR_STATUS[15:0] << 16) | R2_RING8_FSM_STATUS[15:0]` (`+0x2a26c` | `+0x2e098`)
             // `+0x54`: `(TXPCU_TX_ENABLE[31:16] << 16) | PDG_CTRL[15:0]` (`+0x0f01c` | `+0x00010`)
-            let txdma_sch_xray = ((io.read32(wmac.phys_base() + 0x03054) & 0xffff) << 16)
-                | (io.read32(hwsch.reg(HwschController::R2_SCHED_RING_STATUS)) & 0xffff);
+            let txdma_sch_xray = ((io.read32(wmac.phys_base() + 0x2a26c) & 0xffff) << 16)
+                | (io.read32(wmac.phys_base() + 0x2e098) & 0xffff);
             let txpcu_pdg_xray = (io.read32(wmac.phys_base() + 0x0f01c) & 0xffff_0000)
                 | (io.read32(wmac.phys_base() + 0x00010) & 0xffff);
 
