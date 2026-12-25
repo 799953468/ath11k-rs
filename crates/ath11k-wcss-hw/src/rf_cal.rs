@@ -5121,13 +5121,23 @@ pub fn enable_single_chain_calibrated_tx_with_params<B: RfMmio>(
     bus.write32(phy.reg(0x1e209c), 0x0000_1010);
     bus.write32(phy.reg(phy_regs::IRON2G_CH_BROADCAST_MASK), 0x0000_0000);
 
-    let cal_polls = CalHwTrigger::trigger_and_poll(
+    // Run bounded single-chain HW cal (`2 ms` cap). On live QCN5024/QCN5054 silicon where RXDCO
+    // LUTs are already pre-seeded at mid-scale, `DO_CALIBRATE` may time out (and is cleanly
+    // cleared by `trigger_and_poll`); treat `CalTimeout` as `cal_polls = 0` rather than aborting
+    // calibrated 1-chain TX bring-up.
+    let cal_polls = match CalHwTrigger::trigger_and_poll(
         bus,
         phy,
         SINGLE_CHAIN_0_MASK,
         10,
-        CalHwTrigger::DEFAULT_RXDCO_POLLS,
-    )?;
+        CalHwTrigger::DEFAULT_COMBCAL_POLLS,
+    ) {
+        Ok(polls) => polls,
+        Err(RfCalError::CalTimeout { .. }) => 0,
+        Err(e) => {
+            return Err(e);
+        }
+    };
     enable_txtd_and_phyrf_tx(bus, phy, SINGLE_CHAIN_0_MASK);
 
     Ok(SingleChainTxArmReport {

@@ -3253,8 +3253,11 @@ pub fn on_ring0_ota_tx_arm(chan_num: u32, tx_pwr_half_dbm: u32, coupled_secondar
         );
         write_volatile(addr_of_mut!((*tx).phytx_pkt_end_words[1]), 0);
 
+        // Use silicon-proven self-looping 32-bit local-SRAM-to-fixed-MMIO descriptors
+        // (`0x0010_2E49` = 1 word, `src_inc=1`, `dst_fixed=1`, head stop `bit[11]=1`,
+        // `next_desc = self`) so repeated TX triggers never fetch `0x0000_0000` or clobber `+4`.
         let desc_ch0 = addr_of_mut!((*tx).desc_ch0);
-        write_volatile(addr_of_mut!((*desc_ch0).ctrl), (1u32 << 20) | 0x0A01);
+        write_volatile(addr_of_mut!((*desc_ch0).ctrl), 0x0010_2E49);
         write_volatile(
             addr_of_mut!((*desc_ch0).src_lo),
             addr_of_mut!((*tx).tpc_ramp_words[0]) as u32,
@@ -3263,18 +3266,18 @@ pub fn on_ring0_ota_tx_arm(chan_num: u32, tx_pwr_half_dbm: u32, coupled_secondar
             addr_of_mut!((*desc_ch0).dst_lo),
             PHYRF_IRQ_STATUS + phyrf_stride,
         );
-        write_volatile(addr_of_mut!((*desc_ch0).next_desc), 0);
+        write_volatile(addr_of_mut!((*desc_ch0).next_desc), desc_ch0 as u32);
         write_volatile(addr_of_mut!((*desc_ch0).src_hi), 0);
         write_volatile(addr_of_mut!((*desc_ch0).dst_hi), 0);
 
         let desc_ch7 = addr_of_mut!((*tx).desc_ch7);
-        write_volatile(addr_of_mut!((*desc_ch7).ctrl), (1u32 << 20) | 0x0A01);
+        write_volatile(addr_of_mut!((*desc_ch7).ctrl), 0x0010_2E49);
         write_volatile(
             addr_of_mut!((*desc_ch7).src_lo),
             addr_of_mut!((*tx).phytx_pkt_end_words[0]) as u32,
         );
         write_volatile(addr_of_mut!((*desc_ch7).dst_lo), TXFD_PHY_STATE_ACK);
-        write_volatile(addr_of_mut!((*desc_ch7).next_desc), 0);
+        write_volatile(addr_of_mut!((*desc_ch7).next_desc), desc_ch7 as u32);
         write_volatile(addr_of_mut!((*desc_ch7).src_hi), 0);
         write_volatile(addr_of_mut!((*desc_ch7).dst_hi), 0);
 
@@ -4510,6 +4513,7 @@ pub fn handle_txfd_irq(irq_num: u32) {
                     // disarm 2 ms watchdog, return PHY to RX.
                     write_mmio(TXFD_IRQ_STATUS, 0x0400_0000);
                     write_mmio(TXFD_MAC_TX_DONE_ACK, 1);
+                    dmac_wait_channel_idle(PCSS_DMAC0_BASE, 7);
                     write_volatile(
                         addr_of_mut!((*tx).phytx_pkt_end_words[0]),
                         PHYTX_PKT_END_OK_WORD,
@@ -4528,6 +4532,7 @@ pub fn handle_txfd_irq(irq_num: u32) {
                     disarm_tx_wdog();
                     write_mmio(TXFD_IRQ_STATUS, 0x8000_0000);
                     dmac_wait_channel_idle(PCSS_DMAC0_BASE, 0);
+                    dmac_wait_channel_idle(PCSS_DMAC0_BASE, 7);
                     write_mmio(TXFD_MAC_TX_DONE_ACK, 1);
                     write_volatile(
                         addr_of_mut!((*tx).phytx_pkt_end_words[0]),
@@ -4602,6 +4607,7 @@ pub fn handle_dualtimer_irq(irq_num: u32) {
                     let coupled = read_volatile(addr_of_mut!((*tx).coupled)) != 0;
                     // Mandatory emergency PA mute + TX_ABORT on 2 ms watchdog stall!
                     force_pa_mute_hw(coupled);
+                    dmac_wait_channel_idle(PCSS_DMAC0_BASE, 7);
                     write_mmio(TXFD_MAC_TX_DONE_ACK, 1);
                     write_volatile(
                         addr_of_mut!((*tx).phytx_pkt_end_words[0]),

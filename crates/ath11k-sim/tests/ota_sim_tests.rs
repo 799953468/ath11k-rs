@@ -2918,6 +2918,16 @@ fn stage_c_dual_band_1chain_tx_enforces_10dbm_cap_dpd_bypass_txfd_ini_and_pa_rem
     let txpcu2 = TxPcuController::new(WmacId::Wmac2);
     txpcu0.configure_ota_tx_single_chain(&mut sim.bus, true);
     txpcu2.configure_ota_tx_single_chain(&mut sim.bus, false);
+    assert_eq!(
+        sim.bus.peek_reg(txpcu0.reg(TxPcuController::MISC_ENABLE)),
+        0x0000_ffff,
+        "TXPCU +0x0d18 (WMAC0 +0x0fd18) must keep 0xFFFF so PHY_ON/OFF_ACK latches work"
+    );
+    assert_eq!(
+        sim.bus.peek_reg(txpcu2.reg(TxPcuController::MISC_ENABLE)),
+        0x0000_ffff,
+        "TXPCU +0x0d18 (WMAC2 +0x0fd18) must keep 0xFFFF so PHY_ON/OFF_ACK latches work"
+    );
 
     mute_tx_pa_coupled(&mut sim.bus, PhyId::PhyA0_5gHi, PhyId::PhyA1_5gLo);
     mute_tx_pa_coupled(&mut sim.bus, PhyId::PhyB_2g, PhyId::PhyB_2g);

@@ -3844,7 +3844,10 @@ impl TxPcuController {
             Self::TX_ENABLE_BIT,
         );
         io.write32(self.reg(Self::USER_ENABLE), 0x0000_0001);
-        io.write32(self.reg(Self::MISC_ENABLE), 0x0000_0001);
+        // Stock `q6_fw.elf` (`0x4b1aa2a0..0x4b1aa2b0`, `0x4b1bdf18`): `TXPCU + 0x0d18`
+        // (`WMAC + 0x0fd18`) is the PHY_ON/OFF event-enable mask (`0x0000_ffff`); clearing
+        // bits `[15:1]` would suppress `PHY_ON_ACK` (`bit[3]`) & `PHY_OFF_ACK` (`bit[1]`).
+        io.write32(self.reg(Self::MISC_ENABLE), 0x0000_ffff);
         io.write32(self.ampi_reg(Self::AMPI_PHY_IF_ENABLE), ampi_slot_sifs);
         io.write32_barrier(self.ampi_reg(Self::AMPI_LANE_MASK), 0xffff_ffff);
     }

@@ -1709,35 +1709,57 @@ impl HtcWmiHttEngine {
                 }
             }
             WMI_BCN_TMPL_CMDID => {
-                // TLV 1 (`0x0067`, 4+52B = 56B): vdev_id at +0x04, buf_len at +0x34.
-                // TLV 2 (`0x0069`, 4+8B  = 12B): wmi_bcn_prb_info at +0x38..+0x43.
-                // TLV 3 (`0x0011`, 4+N B): raw 802.11 Beacon frame starting at +0x48!
-                if tlv_stream.len() >= 0x48 {
+                // Linux 7.3.x `ath11k.ko` (`ath11k_wmi_bcn_tmpl`):
+                // TLV 1 (`0x0067`, typically 4+52B = 56B): vdev_id at +0x04, buf_len at +0x34.
+                // TLV 2 (`0x0069`, 4+8B = 12B): wmi_bcn_prb_info.
+                // TLV 3 (`0x0011`, 4+N B): raw 802.11 Beacon frame.
+                // Walk TLV headers dynamically so kernel struct growth never misaligns TLV 3.
+                if tlv_stream.len() >= 12 {
+                    let tlv1_hdr = read_u32_le(tlv_stream, 0);
+                    let tlv1_len = (tlv1_hdr & 0xffff) as usize;
                     let vdev_id = read_u32_le(tlv_stream, 0x04);
-                    let buf_len = read_u32_le(tlv_stream, 0x34) as usize;
-                    let tlv3_hdr = read_u32_le(tlv_stream, 0x44);
-                    let tlv3_tag = ((tlv3_hdr >> 16) & 0xffff) as u16;
-                    let tlv3_len = (tlv3_hdr & 0xffff) as usize;
-                    let avail = tlv_stream.len().saturating_sub(0x48);
-                    let frame_len = if tlv3_tag == WMI_TAG_ARRAY_BYTE {
-                        buf_len.min(tlv3_len).min(avail)
+                    let hdr_buf_len = if tlv1_len >= 52 && tlv_stream.len() >= 0x38 {
+                        read_u32_le(tlv_stream, 0x34) as usize
                     } else {
-                        buf_len.min(avail)
+                        0
                     };
-                    if frame_len > 0 {
+
+                    let mut cur = 4usize.saturating_add((tlv1_len + 3) & !3);
+                    let mut bcn_slice: &[u8] = &[];
+                    while cur + 4 <= tlv_stream.len() {
+                        let th = read_u32_le(tlv_stream, cur);
+                        let tag = ((th >> 16) & 0xffff) as u16;
+                        let len = (th & 0xffff) as usize;
+                        let body = cur + 4;
+                        let next = body.saturating_add((len + 3) & !3);
+                        if tag == WMI_TAG_ARRAY_BYTE {
+                            let avail = tlv_stream.len().saturating_sub(body);
+                            let take = if hdr_buf_len > 0 {
+                                hdr_buf_len.min(len).min(avail)
+                            } else {
+                                len.min(avail)
+                            };
+                            if take > 0 {
+                                bcn_slice = &tlv_stream[body..body + take];
+                            }
+                            break;
+                        }
+                        if next <= cur {
+                            break;
+                        }
+                        cur = next;
+                    }
+                    if !bcn_slice.is_empty() {
                         let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                        radio_hw::on_bcn_tmpl(
-                            pdev_id,
-                            vdev_id,
-                            &tlv_stream[0x48..0x48 + frame_len],
-                        );
+                        radio_hw::on_bcn_tmpl(pdev_id, vdev_id, bcn_slice);
                     }
                 }
             }
             WMI_MGMT_TX_SEND_CMDID => {
-                // TLV 1 (`0x01a6`, 4+32B = 36B): vdev_id +0x04, desc_id +0x08, chanfreq +0x0c,
-                //   paddr_lo +0x10, paddr_hi +0x14, frame_len +0x18, buf_len +0x1c.
-                // TLV 2 (`0x0011`, at +0x24): inline preview bytes (`<= 64` B) starting at +0x28.
+                // TLV 1 (`0x01a6`, typically 4+32B = 36B): vdev_id +0x04, desc_id +0x08,
+                //   chanfreq +0x0c, paddr_lo +0x10, paddr_hi +0x14, frame_len +0x18, buf_len +0x1c.
+                // TLV 2 (`0x0011`): inline preview bytes (`<= 64` B), located dynamically by
+                //   walking TLV 1's header length so variable TLV 1 sizes never shift the payload.
                 // Full 802.11 mgmt frames (180-400 B Probe Resp / Assoc Resp / EAPOL) reside in Host
                 // DDR at `paddr_lo` (`frame_len` bytes) and MUST be copied out before completion!
                 let vdev_id = if tlv_stream.len() >= 0x08 {
@@ -1765,16 +1787,33 @@ impl HtcWmiHttEngine {
                 } else {
                     0
                 };
+                let hdr_buf_len = if tlv_stream.len() >= 0x20 {
+                    read_u32_le(tlv_stream, 0x1c) as usize
+                } else {
+                    0
+                };
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
 
-                let inline_bytes: &[u8] = if tlv_stream.len() >= 0x28 {
-                    let buf_len = read_u32_le(tlv_stream, 0x1c) as usize;
-                    let avail = tlv_stream.len().saturating_sub(0x28);
-                    let copy_len = buf_len.min(avail);
-                    &tlv_stream[0x28..0x28 + copy_len]
-                } else {
-                    &[]
-                };
+                let mut inline_bytes: &[u8] = &[];
+                if tlv_stream.len() >= 4 {
+                    let tlv1_len = (read_u32_le(tlv_stream, 0) & 0xffff) as usize;
+                    let tlv2_off = 4usize.saturating_add((tlv1_len + 3) & !3);
+                    if tlv2_off + 4 <= tlv_stream.len() {
+                        let t2 = read_u32_le(tlv_stream, tlv2_off);
+                        let t2_tag = ((t2 >> 16) & 0xffff) as u16;
+                        let t2_len = (t2 & 0xffff) as usize;
+                        if t2_tag == WMI_TAG_ARRAY_BYTE {
+                            let body = tlv2_off + 4;
+                            let avail = tlv_stream.len().saturating_sub(body);
+                            let copy_len = if hdr_buf_len > 0 {
+                                hdr_buf_len.min(t2_len).min(avail)
+                            } else {
+                                t2_len.min(avail)
+                            };
+                            inline_bytes = &tlv_stream[body..body + copy_len];
+                        }
+                    }
+                }
                 let mut deferred_hw_comp = false;
                 if frame_len >= 24 || inline_bytes.len() >= 24 {
                     deferred_hw_comp = radio_hw::on_mgmt_tx(
@@ -1890,14 +1929,24 @@ impl HtcWmiHttEngine {
                     0
                 };
 
-                // TLV 2 (`WMI_TAG_ARRAY_BYTE`, 0x0011) sits at `tlv_stream + 0x68` (bytes at +0x6c).
-                let key_bytes: &[u8] = if tlv_stream.len() >= 0x6c && key_len > 0 {
-                    let avail = tlv_stream.len().saturating_sub(0x6c);
-                    let take = key_len.min(avail).min(32);
-                    &tlv_stream[0x6c..0x6c + take]
-                } else {
-                    &[]
-                };
+                // Locate TLV 2 (`WMI_TAG_ARRAY_BYTE`, 0x0011) dynamically by walking TLV 1's length
+                // (typically `+0x68`, bytes at `+0x6c` when `tlv1_len == 100`).
+                let mut key_bytes: &[u8] = &[];
+                if tlv_stream.len() >= 4 && key_len > 0 {
+                    let tlv1_len = (read_u32_le(tlv_stream, 0) & 0xffff) as usize;
+                    let tlv2_off = 4usize.saturating_add((tlv1_len + 3) & !3);
+                    if tlv2_off + 4 <= tlv_stream.len() {
+                        let t2 = read_u32_le(tlv_stream, tlv2_off);
+                        let t2_tag = ((t2 >> 16) & 0xffff) as u16;
+                        let t2_len = (t2 & 0xffff) as usize;
+                        if t2_tag == WMI_TAG_ARRAY_BYTE {
+                            let body = tlv2_off + 4;
+                            let avail = tlv_stream.len().saturating_sub(body);
+                            let take = key_len.min(t2_len).min(avail).min(32);
+                            key_bytes = &tlv_stream[body..body + take];
+                        }
+                    }
+                }
                 let mut mac6 = [0u8; 6];
                 mac6.copy_from_slice(&peer_mac[0..6]);
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
