@@ -839,7 +839,16 @@ mod ipq8074_impl {
     #[cfg(feature = "experimental_ota_tx_1chain")]
     const HWSCH_STATUS_RING_DWORDS: u32 = 0x0400;
     #[cfg(feature = "experimental_ota_tx_1chain")]
-    const HWSCH_STATUS_SHADOW_DDR_BASE: u32 = 0x4b96_0000; // 256 B (`..=0x4b96_00ff`)
+    const HWSCH_STATUS_SHADOW_DDR_BASE: u32 = 0x4b96_0000; // 256 B (`..=0x4b96_00ff`: +0x00 status shadow, +0x40 aux SRNG TP shadow)
+    /// Second `HWSCH` hardware SRC SRNG (`WMAC + 0x2a3c4`, `whal_hwsch_init_rings 0x4b35fdc0..0x4b35fe80`,
+    /// `32` entries × `12` dwords = `1536` B = `0x600` B per MAC, 32-byte aligned) placed cleanly inside
+    /// the unused gap `0x4b96_1200..=0x4b96_1dff` (`< RXDMA_LOCAL_PKT_BUF_BASE 0x4b96_2000`).
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const HWSCH_AUX_SRNG_DDR_BASE: u32 = 0x4b96_1200; // 3 KiB (`..=0x4b96_1dff`, 2 * 1536 B)
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const HWSCH_AUX_SRNG_STRIDE: u32 = 0x0600;
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const HWSCH_AUX_SRNG_SHADOW_DDR_BASE: u32 = 0x4b96_0040; // 32 B (`..=0x4b96_005f`, 2 * 16 B)
 
     const RXDMA_SHADOW_DDR_BASE: u32 = 0x4b96_0100; // 256 B (`..=0x4b96_01ff`, 2 * 32 B)
     const RXDMA_LOCAL_LINK_RING_BASE: u32 = 0x4b96_0200; // 512 B (`..=0x4b96_03ff`, 2 * 256 B)
@@ -928,6 +937,17 @@ mod ipq8074_impl {
         RXDMA_LOCAL_STATUS_RING_BASE + 2 * RXDMA_LOCAL_STATUS_RING_STRIDE
             <= RXDMA_LOCAL_PKT_BUF_BASE
     );
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const _: () = assert!(
+        RXDMA_LOCAL_STATUS_RING_BASE + 2 * RXDMA_LOCAL_STATUS_RING_STRIDE
+            <= HWSCH_AUX_SRNG_DDR_BASE
+    );
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const _: () = assert!(
+        HWSCH_AUX_SRNG_DDR_BASE + 2 * HWSCH_AUX_SRNG_STRIDE <= RXDMA_LOCAL_PKT_BUF_BASE
+    );
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const _: () = assert!(HWSCH_AUX_SRNG_SHADOW_DDR_BASE + 32 <= RXDMA_SHADOW_DDR_BASE);
     const _: () = assert!(
         RXDMA_LOCAL_PKT_BUF_BASE + 2 * RXDMA_LOCAL_PKT_POOL_STRIDE <= MGMT_TX_MULTI_SLOT_DDR_BASE
     );
@@ -1301,6 +1321,18 @@ mod ipq8074_impl {
     #[inline]
     fn status_shadow_paddr(mac_idx: usize) -> u32 {
         HWSCH_STATUS_SHADOW_DDR_BASE + (mac_idx as u32) * 16
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    #[inline]
+    fn aux_srng_paddr(mac_idx: usize) -> u32 {
+        HWSCH_AUX_SRNG_DDR_BASE + (mac_idx as u32) * HWSCH_AUX_SRNG_STRIDE
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    #[inline]
+    fn aux_srng_shadow_paddr(mac_idx: usize) -> u32 {
+        HWSCH_AUX_SRNG_SHADOW_DDR_BASE + (mac_idx as u32) * 16
     }
 
     fn copy_to_ddr(dst_paddr: u32, src: &[u8]) {
@@ -1929,16 +1961,20 @@ mod ipq8074_impl {
             m3_loader::arm_ota_tx_1chain(master_phy.phys_base(), chan_num, clamped_half_dbm);
 
         let hwsch = HwschController::new(mac);
-        hwsch.init_fes_scheduler(io, 0x030f);
+        hwsch.init_fes_scheduler(io, 0xffff);
 
         let bcn_ring = bcn_cmd_ring_paddr(mac_idx);
         let mgmt_ring = mgmt_cmd_ring_paddr(mac_idx);
         let st_ring = status_ring_paddr(mac_idx);
         let st_shadow = status_shadow_paddr(mac_idx);
+        let aux_ring = aux_srng_paddr(mac_idx);
+        let aux_shadow = aux_srng_shadow_paddr(mac_idx);
         zero_ddr(bcn_ring, (HWSCH_CMD_RING_ENTRIES as usize) * 40);
         zero_ddr(mgmt_ring, (HWSCH_CMD_RING_ENTRIES as usize) * 40);
         zero_ddr(st_ring, (HWSCH_STATUS_RING_DWORDS as usize) * 4);
         zero_ddr(st_shadow, 16);
+        zero_ddr(aux_ring, HwschController::AUX_SRNG_SIZE_BYTES);
+        zero_ddr(aux_shadow, 16);
 
         let _ = hwsch.setup_cmd_ring(
             io,
@@ -1954,6 +1990,7 @@ mod ipq8074_impl {
             HWSCH_CMD_RING_ENTRIES,
             0,
         );
+        hwsch.setup_aux_status_srng(io, u64::from(aux_ring), u64::from(aux_shadow));
         hwsch.setup_status_ring(
             io,
             u64::from(st_ring),
@@ -2093,7 +2130,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx15 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx16 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
@@ -4066,6 +4103,21 @@ mod ipq8074_impl {
                     | ((u32::from(mgmt_hw_tp) & 0xff) << 16)
                     | (u32::from(status_hw_hp) & 0xffff),
             );
+            // `0.5tx16` 1-shot X-rays (preserving ALL existing `+0x1c..+0x3c`, `+0x50..+0x6c`, `+0x88`):
+            // - `+0x40`: live `TSF1_LO` (`WMAC + 0x2a360`, proves TSF1 hardware clock is actively ticking!)
+            // - `+0x44`: live `HWSCH_R0_WDOG_STATUS` (`WMAC + 0x2a270`: `[28:16]` global, `[15:0]` per-ring)
+            // - `+0x90`: `((RingA_HP & 0xFF) << 24) | ((RingA_TP & 0xFF) << 16) | ((+0x2a358 & 0xFF) << 8) | ((+0x2c508 >> 4) & 0xFF)`
+            let tsf1_lo = hwsch.read_tsf1_lo(&io);
+            let hwsch_wdog = hwsch.read_wdog_status(&io);
+            let (aux_hp, aux_tp) = hwsch.read_aux_srng_hp_tp(&io);
+            let nav_cca_0358 = io.read32(wmac.phys_base() + 0x2a358) & 0xff;
+            let coex_2508 = (io.read32(wmac.phys_base() + 0x2c508) >> 4) & 0xff;
+            let aux_nav_coex = ((u32::from(aux_hp) & 0xff) << 24)
+                | ((u32::from(aux_tp) & 0xff) << 16)
+                | (nav_cca_0358 << 8)
+                | coex_2508;
+            write_u32_le_slice(pdev_stats_buf, 0x40, tsf1_lo);
+            write_u32_le_slice(pdev_stats_buf, 0x44, hwsch_wdog);
             write_u32_le_slice(pdev_stats_buf, 0x50, txdma_sch_xray);
             write_u32_le_slice(pdev_stats_buf, 0x54, hwsch_active_xray);
             write_u32_le_slice(pdev_stats_buf, 0x58, sch_fsm_xray);
@@ -4084,6 +4136,7 @@ mod ipq8074_impl {
             );
             write_u32_le_slice(pdev_stats_buf, 0x6c, hwsch_dbg_mux_xray);
             write_u32_le_slice(pdev_stats_buf, 0x88, txpcu_txole_xray);
+            write_u32_le_slice(pdev_stats_buf, 0x90, aux_nav_coex);
         }
     }
 

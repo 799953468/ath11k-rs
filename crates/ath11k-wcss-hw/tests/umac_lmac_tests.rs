@@ -730,13 +730,13 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(io.last_write(0x0caa_a138), Some(0x06d2_030f));
     assert_eq!(io.last_write(0x0caa_a13c), Some(0xaaaa_aaaa));
     assert_eq!(io.last_write(0x0caa_a14c), Some(0x0000_1400));
-    assert_eq!(io.last_write(0x0caa_a230), Some(0x0000_7d00));
-    assert_eq!(io.last_write(0x0caa_a358), Some(0x0000_0029));
+    assert_eq!(io.last_write(0x0caa_a230), Some(0x0000_01f4));
+    assert_eq!(io.last_write(0x0caa_a358), Some(0x0000_0001));
     assert_eq!(io.last_write(0x0caa_a35c), Some(0x0000_013f));
     assert_eq!(io.last_write(0x0caa_a3c0), Some(0x0000_61a8));
     assert_eq!(io.last_write(0x0caa_c4ec), Some(0x0001_0000));
     assert_eq!(io.last_write(0x0caa_c4f4), Some(0x0002_0000));
-    assert_eq!(io.last_write(0x0caa_c508), Some(0x0000_0180));
+    assert_eq!(io.last_write(0x0caa_c508), Some(0x0000_0000));
     assert_eq!(io.last_write(0x0caa_c5b8), Some(0x000e_0fa0));
     assert_eq!(io.last_write(0x0caa_e020), Some(0x0000_0100));
     assert_eq!(io.last_write(0x0caa_a264), Some(0xfcf0_0603));
@@ -744,11 +744,31 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert!(hwsch.write_cmd_ring_hp(&mut io, 8, 1).is_ok());
     assert_eq!(io.last_write(0x0caa_f000 + 8 * 4), Some(1));
 
+    hwsch.setup_aux_status_srng(&mut io, 0x4b96_1200, 0x4b96_0040);
+    assert_eq!(io.last_write(0x0caa_a3c4), Some(0x4b96_1200));
+    assert_eq!(io.last_write(0x0caa_a3c8), Some(0x0001_8000));
+    assert_eq!(io.last_write(0x0caa_a3cc), Some(0x0000_000c));
+    assert_eq!(io.last_write(0x0caa_a3d4), Some(0x0000_0043));
+    assert_eq!(io.last_write(0x0caa_a3d8), Some(0x4b96_0040));
+    assert_eq!(io.last_write(0x0caa_a3e8), Some(0x0040_000c));
+    assert_eq!(io.last_write(0x0caa_a3f0), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_f088), Some(0));
+    assert_eq!(io.last_write(0x0caa_f08c), Some(0));
+
     hwsch.setup_status_ring(&mut io, 0x4b97_0000, 0x800, 0x4b97_4000);
     assert_eq!(io.last_write(0x0caa_a220), Some(0x4b97_0000));
     assert_eq!(io.last_write(0x0caa_a224), Some(0x800));
     assert_eq!(io.last_write(0x0caa_a228), Some(0x0029_0014));
     assert_eq!(io.last_write(0x0caa_f080), Some(0));
+
+    // Verify TXPCU/PDG/TXDMA/RXPCU Stage C single-chain TX setup clears PDG COEX bit[3] & sets stock regs.
+    let txpcu = TxPcuController::new(WmacId::Wmac0);
+    io.preload(0x0ca8_0010, 0x0000_0008);
+    txpcu.configure_ota_tx_single_chain(&mut io, true);
+    assert_eq!(io.last_write(0x0ca8_0010), Some(0x0000_6000));
+    assert_eq!(io.last_write(0x0ca8_3050), Some(0x0000_01f4));
+    assert_eq!(io.last_write(0x0ca8_c51c), Some(0x0001_ffff));
+    assert_eq!(io.last_write(0x0ca8_c520), Some(0x000f_fffd));
 
     // Build exact cmd_type = 2 Beacon TX TLV chain.
     let mut tlv_buf = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];

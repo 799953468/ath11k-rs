@@ -1902,12 +1902,34 @@ impl HwschController {
     pub const TSF2_CTRL: u32 = 0x0308;
     pub const TBTT_TIMER_CTRL: u32 = 0x033c;
     pub const SWBA_CTRL: u32 = 0x0354;
-    /// Stock `whal_init` (`0x4b1be830..0x4b1be878`, `WMAC + 0x2a358`: enable `bit[0] = 1`).
+    /// Stock `whal_init` (`0x4b1be830..0x4b1be878`, `WMAC + 0x2a358`: clear bits[7:0], set `bit[0] = 1`).
     pub const NAV_CCA_MISC_0358: u32 = 0x0358;
     pub const NAV_CCA_CTRL: u32 = 0x035c;
+    /// Live 64-bit hardware `TSF1` counter (`WMAC + 0x2a360/+0x2a364`, verified `0x4b356fcc..0x4b3570d8`).
+    pub const TSF1_LIVE_LO: u32 = 0x0360;
+    pub const TSF1_LIVE_HI: u32 = 0x0364;
+    /// Live `HWSCH_R0_WDOG_STATUS` (`WMAC + 0x2a270`: `[28:16]` global WDOG, `[15:0]` per-ring WDOG, `0x4b1d1a78`).
+    pub const R0_WDOG_STATUS: u32 = 0x0270;
     pub const CMD_RING_ENTRY_SIZE_BYTES: u32 = 0x03b8;
     /// Stock `whal_chan_cfg` (`0x4b1a2350..0x4b1a23a0`, `WMAC + 0x2a3c0 = 0x0000_61a8`).
     pub const SCHED_TIMER_LIMIT_03C0: u32 = 0x03c0;
+    /// Stock `whal_hwsch_init_rings` (`0x4b35fdc0..0x4b35fe80`, `gp+0x1f90 = 0x0020_000c`):
+    /// Second `HWSCH` hardware SRC SRNG (`32` entries × `12` dwords = `384` dwords = `1536` B,
+    /// `HP = WMAC + 0x2f088`, `TP = WMAC + 0x2f08c`) at `WMAC + 0x2a3c4..+0x2a3f0`.
+    pub const AUX_SRNG_BASE_LSB: u32 = 0x03c4;
+    pub const AUX_SRNG_BASE_MSB: u32 = 0x03c8;
+    pub const AUX_SRNG_ENTRY_SIZE: u32 = 0x03cc;
+    pub const AUX_SRNG_MISC: u32 = 0x03d4;
+    pub const AUX_SRNG_TP_ADDR_LSB: u32 = 0x03d8;
+    pub const AUX_SRNG_TP_ADDR_MSB: u32 = 0x03dc;
+    pub const AUX_SRNG_WATERMARK: u32 = 0x03e8;
+    pub const AUX_SRNG_INTR_CLR: u32 = 0x03f0;
+    pub const AUX_SRNG_NUM_ENTRIES: u32 = 32;
+    pub const AUX_SRNG_ENTRY_DWORDS: u32 = 12;
+    pub const AUX_SRNG_SIZE_DWORDS: u32 = Self::AUX_SRNG_NUM_ENTRIES * Self::AUX_SRNG_ENTRY_DWORDS;
+    pub const AUX_SRNG_SIZE_BYTES: usize = (Self::AUX_SRNG_SIZE_DWORDS as usize) * 4;
+    pub const AUX_SRNG_MISC_ENABLE: u32 = 0x0000_0043;
+    pub const AUX_SRNG_WATERMARK_DEFAULT: u32 = 0x0040_000c;
 
     /// Static R2 per-ring burst/timeout config (`16` rings x `8` bytes = `0x2468..0x24e7`):
     /// Normal non-OBSS-PD TX uses `{0x0100_0000, 0x0006_0000}` for ALL 16 rings (verified from
@@ -1924,7 +1946,9 @@ impl HwschController {
     pub const R2_CMD_RING_CLEAR_24F0: u32 = 0x24f0;
     pub const R2_CMD_RING_FLUSH0: u32 = 0x24f4;
     pub const R2_CMD_RING_FLUSH1: u32 = 0x24fc;
-    /// Stock `whal_init` (`0x4b1be494..0x4b1be4a4`, `WMAC + 0x2c508 = 0x0000_0180`).
+    /// Stock `whal_coex_enable_hwsch_coex` (`0x4b35aefc..0x4b35af58`): `0x0000_0000` when BTCOEX
+    /// is disabled (`0x0000_04c0` when enabled; `whal_init 0x4b1be4a4` boot default `0x0000_0180`
+    /// is overwritten to `0` by COEX-off init so `HWSCH` never blocks on `CXC` TX_ALLOW).
     pub const R2_SCHED_CTRL_2508: u32 = 0x2508;
     pub const R2_RING_ARB_WEIGHT0: u32 = 0x2510;
     pub const R2_RING_ARB_WEIGHT1: u32 = 0x2514;
@@ -1958,11 +1982,14 @@ impl HwschController {
     pub const R2_CMD_MISC_412C: u32 = 0x412c;
     pub const R2_CMD_MISC_4194: u32 = 0x4194;
 
-    /// Real `HWSCH` R2 CMD Ring HP/TP (`WMAC + 0x2f000 + r*4` / `+0x2f040 + r*4`) and Status Ring HP/TP.
+    /// Real `HWSCH` R2 CMD Ring HP/TP (`WMAC + 0x2f000 + r*4` / `+0x2f040 + r*4`), Status Ring HP/TP
+    /// (`+0x2f080/+0x2f084`), and Aux SRC SRNG HP/TP (`+0x2f088/+0x2f08c`, `0x4b1bff18..28`).
     pub const R2_CMD_RING_HP_BASE: u32 = 0x5000;
     pub const R2_CMD_RING_TP_BASE: u32 = 0x5040;
     pub const R2_STATUS_RING_HP: u32 = 0x5080;
     pub const R2_STATUS_RING_TP: u32 = 0x5084;
+    pub const R2_AUX_SRNG_HP: u32 = 0x5088;
+    pub const R2_AUX_SRNG_TP: u32 = 0x508c;
 
     /// Normal non-OBSS-PD defaults (`whal_hwsch_init 0x4b1b3184..c8`, OBSS-PD-off `0x4b199c90..f0`):
     /// NEVER program `0x0100_0001` / `0xf0f0_aaaa` / `0xffff_fffe` (those belong to OBSS-PD Spatial Reuse!).
@@ -2016,7 +2043,8 @@ impl HwschController {
         io.write32(self.reg(Self::RING_IRQ_CLR), 0xffff_ffff);
 
         // Stock `whal_hwsch_init` (`0x4b1b315c..0x4b1b3228`) + `whal_init` (`0x4b1bddb4..0x4b1be890`):
-        // - `HWSCH + 0x0028` (`0x4b3577e0`/`0x4b357848`): clear BTCOEX/quiet HOLD bits `[7:6]`.
+        // - `HWSCH + 0x0028` (`0x4b3577e0`/`0x4b357828`/`0x4b357848`): clear BTCOEX/quiet HOLD
+        //   bits `[7:6]` AND `[2:0]` (`&= 0x0f38`) so COEX never stalls `HWSCH`.
         // - `HWSCH + 0x0020` (`0x4b1be2b8..e0`): slot/SIFS base (`0x1909` 5G / `0x1309` 2.4G).
         // - `HWSCH + 0x0024` (`0x4b1be2f4..fc`): PHY RX delay (`0x005c` = 92 cycles).
         // - `HWSCH + 0x0104` (`0x4b1be320..70`): SIFS cycle countdown (`0x000f_0005` 5G / `0x0007_8005` 2.4G).
@@ -2030,7 +2058,7 @@ impl HwschController {
         // - `IFS_SLOT_CFG0 (+0x0134)`: exact stock `0x1144_0109` (`0x4b1be3c4..0x4b1be41c`).
         // - `RING_PRIO_WEIGHT_013C..+0x0148`: exact stock `0xaaaa_aaaa` (`0x4b1be020`, `0x4b1be254..6c`).
         // - `IFS_SLOT_CFG1 (+0x014c)`: `clock_mhz * sifs_us` (`320 * 16 = 0x1400` 5G / `320 * 10 = 0x0c80` 2.4G).
-        io.rmw_keep(self.reg(0x0028), !((1u32 << 7) | (1u32 << 6)), 0);
+        io.rmw_keep(self.reg(0x0028), 0x0000_0f38, 0);
         let (slot_sifs_0020, sifs_cyc_0104, fes_ctrl_011c) = match self.mac {
             WmacId::Wmac2 => (0x0000_1309u32, 0x0007_8005u32, 0x000f_020du32),
             WmacId::Wmac0 | WmacId::Wmac1 => (0x0000_1909u32, 0x000f_0005u32, 0x000f_0210u32),
@@ -2064,19 +2092,22 @@ impl HwschController {
         io.write32(self.reg(Self::IFS_SLOT_CFG1), sifs_cycles);
         io.write32(self.reg(Self::R2_SCHED_MISC_2590), 0x0808_0809);
 
-        // Stock `whal_hwsch_init` (`0x4b1b31bc..c8`), `whal_init` (`0x4b1be5cc..0x4b1be88c`),
-        // `whal_reset` (`0x4b1c07e0..fc -> 0x4b357380..fc`), and `whal_chan_cfg` (`0x4b1a2350..c0`):
-        // priority map (`0x4444_4444`), watchdog timers (`+0x0230 = 0x7d00`), 320 MHz prescaler
-        // (`+0x035c = 0x013f`), `+0x0358 = 0x29`, `+0x03c0 = 0x61a8`, R2 ring unmask & timers.
+        // Stock `whal_hwsch_init` (`0x4b1b31bc..c8`), `whal_init` (`0x4b1be5cc..0x4b1be88c`,
+        // `0x4b1bfcc0`), `whal_coex_enable_hwsch_coex(mac, 0)` (`0x4b35aefc..0x4b35af58`), and
+        // `whal_chan_cfg` (`0x4b1a2350..c0`):
+        // - priority map (`0x4444_4444`), watchdog timers (`+0x022c = 0x0100`, `+0x0230 = 0x01f4`),
+        // - `+0x0358 = (cur & 0x0100) | 0x0001` (`0x4b1be864..78` clears `bits[7:0]` including
+        //   `bit[5]`/`bit[3]` before setting ONLY `bit[0] = 1`!), 320 MHz prescaler (`+0x035c = 0x013f`),
+        // - `+0x03c0 = 0x61a8`, BTCOEX-off `+0x2508 = 0x0000_0000`, R2 ring unmask & timers.
         // NEVER write `0x0000_ffff` to `+0x023c` (`SCH_PAUSE_CMD_RING`): bits[15:0] PAUSE rings!
         io.write32(self.reg(Self::RING_PRI_MAP0), Self::ARB_WEIGHT1_DEFAULT);
         io.write32(self.reg(Self::RING_PRI_MAP1), Self::ARB_WEIGHT1_DEFAULT);
         io.write32(self.reg(Self::RING_WDOG_CFG0), 0x0000_0100);
-        io.write32(self.reg(Self::RING_WDOG_CFG1), 0x0000_7d00);
-        io.rmw_keep(self.reg(Self::NAV_CCA_MISC_0358), 0x0000_0100, 0x0000_0029);
+        io.write32(self.reg(Self::RING_WDOG_CFG1), 0x0000_01f4);
+        io.rmw_keep(self.reg(Self::NAV_CCA_MISC_0358), 0x0000_0100, 0x0000_0001);
         io.write32(self.reg(Self::NAV_CCA_CTRL), 0x0000_013f);
         io.write32(self.reg(Self::SCHED_TIMER_LIMIT_03C0), 0x0000_61a8);
-        io.write32(self.reg(Self::R2_SCHED_CTRL_2508), 0x0000_0180);
+        io.write32(self.reg(Self::R2_SCHED_CTRL_2508), 0x0000_0000);
         io.write32(self.reg(Self::R2_RING_UNMASK0), 0x0000_fffe);
         io.write32(self.reg(Self::R2_RING_UNMASK1), 0x0000_fffe);
         io.write32(self.reg(Self::R2_SCHED_TIMER_25B8), 0x000e_0fa0);
@@ -2417,6 +2448,59 @@ impl HwschController {
         );
         io.write32(self.reg(Self::R2_STATUS_RING_HP), 0);
         io.write32_barrier(self.reg(Self::R2_STATUS_RING_TP), 0);
+    }
+
+    /// Program the second `HWSCH` hardware SRC SRNG at `WMAC + 0x2a3c4..+0x2a3f0` (`HP=+0x2f088`,
+    /// `TP=+0x2f08c`), verified 100% from stock `whal_hwsch_init_rings` (`0x4b35fdc0..0x4b35fe80`),
+    /// `whal_srng_hw_init` (`0x4b1a42f0..0x4b1a43e0`), and `gp+0x1f90 = 0x0020_000c` (`32` entries
+    /// × `12` dwords = `384` dwords = `1536` B, 32-byte aligned uncached DDR).
+    pub fn setup_aux_status_srng<IO: RegIo>(
+        &self,
+        io: &mut IO,
+        base_paddr: u64,
+        tp_shadow_paddr: u64,
+    ) {
+        io.write32(self.reg(Self::AUX_SRNG_MISC), 0);
+        io.write32(self.reg(Self::R2_AUX_SRNG_HP), 0);
+        io.write32(self.reg(Self::R2_AUX_SRNG_TP), 0);
+        io.write32(self.reg(Self::AUX_SRNG_BASE_LSB), base_paddr as u32);
+        io.write32(
+            self.reg(Self::AUX_SRNG_BASE_MSB),
+            ((Self::AUX_SRNG_SIZE_DWORDS & 0x0000_ffff) << 8)
+                | (((base_paddr >> 32) as u32) & 0xff),
+        );
+        io.write32(
+            self.reg(Self::AUX_SRNG_ENTRY_SIZE),
+            Self::AUX_SRNG_ENTRY_DWORDS,
+        );
+        io.write32(self.reg(Self::AUX_SRNG_TP_ADDR_LSB), tp_shadow_paddr as u32);
+        io.write32(
+            self.reg(Self::AUX_SRNG_TP_ADDR_MSB),
+            ((tp_shadow_paddr >> 32) as u32) & 0xff,
+        );
+        io.write32(
+            self.reg(Self::AUX_SRNG_WATERMARK),
+            Self::AUX_SRNG_WATERMARK_DEFAULT,
+        );
+        io.write32(self.reg(Self::AUX_SRNG_INTR_CLR), 0);
+        io.write32_barrier(self.reg(Self::AUX_SRNG_MISC), Self::AUX_SRNG_MISC_ENABLE);
+    }
+
+    /// Read live `HWSCH` Aux SRC SRNG (`WMAC + 0x2a3c4`) hardware `(HP, TP)` from `+0x2f088/+0x2f08c`.
+    pub fn read_aux_srng_hp_tp<IO: RegIo>(&self, io: &IO) -> (u16, u16) {
+        let hp = (io.read32(self.reg(Self::R2_AUX_SRNG_HP)) & 0xffff) as u16;
+        let tp = (io.read32(self.reg(Self::R2_AUX_SRNG_TP)) & 0xffff) as u16;
+        (hp, tp)
+    }
+
+    /// Read live 32-bit `TSF1_LO` (`WMAC + 0x2a360`, verified `0x4b356fcc`).
+    pub fn read_tsf1_lo<IO: RegIo>(&self, io: &IO) -> u32 {
+        io.read32(self.reg(Self::TSF1_LIVE_LO))
+    }
+
+    /// Read live `HWSCH_R0_WDOG_STATUS` (`WMAC + 0x2a270`, verified `0x4b1d1a78`).
+    pub fn read_wdog_status<IO: RegIo>(&self, io: &IO) -> u32 {
+        io.read32(self.reg(Self::R0_WDOG_STATUS))
     }
 
     /// Read `HWSCH` Status Ring hardware `HP` dword index (`WMAC + 0x2f080`).
@@ -4292,11 +4376,13 @@ impl TxPcuController {
         io.write32(wmac_base + 0x00b8, 0x0000_7f7f);
         io.write32(wmac_base + 0x000bc, 0x0000_6000);
         io.write32(wmac_base + 0x000e8, 0x0000_0001);
-        io.rmw_keep(wmac_base + 0x00010, !0x0000_e000, 0x0000_6000);
+        // Stock `whal_coex_enable_hwsch_coex(mac, 0)` (`0x4b35af2c`): clear `PDG+0x0010 bit[3]`
+        // alongside `bits[15:13] = 0x3` (`0x6000`) so PDG never waits on BTCOEX grant.
+        io.rmw_keep(wmac_base + 0x00010, !0x0000_e008, 0x0000_6000);
         io.rmw_keep(wmac_base + 0x0101c, 0xffff_0000, 0x0000_6d60);
 
         // 2. Stock `whal_init` (`0x4b1bdef0..0x4b1be030`, `0x4b1bfb18..0x4b1bfd14`) `TXDMA`
-        //    (`WMAC + 0x03000`, WDOG `+0x03050 = 0x7d00`), `TXOLE` (`+0x1e004/+0x1e014 = 0x5dc0`),
+        //    (`WMAC + 0x03000`, WDOG `+0x03050 = 0x01f4`), `TXOLE` (`+0x1e004/+0x1e014 = 0x5dc0`),
         //    `TXOLE_PARSER` (`+0x21094 bit[8] = 1`), `CRYPTO` (`+0x27014/18`, `+0x2801c/80`),
         //    and `MAC_MXI_REG` (`+0x30000/+0x30050/+0x3005c = 0xffff_1818`).
         io.write32(wmac_base + 0x03054, 0xffff_ffff);
@@ -4304,7 +4390,7 @@ impl TxPcuController {
         io.write32(wmac_base + 0x04024, 0x0000_0340);
         io.write32(wmac_base + 0x03008, 0x0000_0050);
         io.rmw_keep(wmac_base + 0x0300c, 0xffff_0000, 0x0000_6590);
-        io.write32(wmac_base + 0x03050, 0x0000_7d00);
+        io.write32(wmac_base + 0x03050, 0x0000_01f4);
         io.write32(wmac_base + 0x03088, 0x0000_7fff);
         io.write32(wmac_base + 0x1e004, 0xffff_ffff);
         io.rmw_keep(wmac_base + 0x1e014, 0xffff_0000, 0x0000_5dc0);
@@ -4352,11 +4438,18 @@ impl TxPcuController {
             !Self::TX_ENABLE_BIT,
             Self::TX_ENABLE_BIT,
         );
+        // Stock `whal_hwsch_init_rings` (`0x4b35fd48..0x4b35fd94`):
+        // - `WMAC + 0x0f024`: mask `&= 0x00fc_171f` while keeping `bit[12] | bit[23]` (`0x0080_1000`).
+        // - `WMAC + 0x0c284`: `(cur & 0x0000_ff07) | 0x0000_0008`.
+        // - `WMAC + 0x0c51c = 0x0001_ffff`, `WMAC + 0x0c520 = 0x000f_fffd`.
         io.rmw_keep(
             self.reg(Self::SELFGEN_CTRL0),
-            !((1u32 << 12) | (1u32 << 23)),
+            0x00fc_171f & !((1u32 << 12) | (1u32 << 23)),
             (1u32 << 12) | (1u32 << 23),
         );
+        io.rmw_keep(wmac_base + 0x0c284, 0x0000_ff07, 0x0000_0008);
+        io.write32(wmac_base + 0x0c51c, 0x0001_ffff);
+        io.write32(wmac_base + 0x0c520, 0x000f_fffd);
         io.write32(self.reg(Self::USER_ENABLE), 0x0000_ffff);
         io.write32(self.reg(0x0054), 0x0000_1000);
         io.write32(wmac_base + 0x100d0, 0x0000_000f);
