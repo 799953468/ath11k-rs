@@ -629,7 +629,10 @@ impl QmiLiveService {
                     Some(WLAN_MODE_OFF) => {
                         self.mission_mode_active = false;
                         self.stopped = true;
-                        #[cfg(feature = "hk09_5g_phya1")]
+                        #[cfg(any(
+                            feature = "hk09_5g_phya1",
+                            feature = "experimental_ota_tx_1chain"
+                        ))]
                         {
                             radio_hw::shutdown_on_wlan_mode_off();
                         }

@@ -19,7 +19,8 @@ param(
     [string]$Ipq6018Q6Metadata = "",
     [string]$Ipq6018M3Sig = "",
     [string]$Ipq6018M3Cert = "",
-    [string]$Ipq6018M3Metadata = ""
+    [string]$Ipq6018M3Metadata = "",
+    [switch]$StageCTx1Chain
 )
 
 Set-StrictMode -Version Latest
@@ -224,3 +225,70 @@ foreach ($Dir in @($Dist8074, $Dist6018)) {
 }
 
 Write-Host "`n[OK] All firmware targets built, packed, verified, and boot-simulated successfully." -ForegroundColor Green
+
+# ==============================================================================
+# Optional Stage C (`0.5tx1`) Opt-In 1-Chain <=10 dBm TX Package (OFF by default!)
+# Preserves default `dist/IPQ8074/hw2.0` (v0.2 Zero-PA) completely untouched.
+# ==============================================================================
+if ($StageCTx1Chain) {
+    Write-Host "`n=== [Stage C 0.5tx1] Building opt-in 1-chain <=10 dBm TX package (dist/IPQ8074/hw2.0-hk09-0.5tx1) ===" -ForegroundColor Yellow
+
+    Invoke-Checked -Exe "cargo" -WorkingDirectory $M3Dir -Args @(
+        "build", "--release", "--target", "thumbv7m-none-eabi",
+        "--no-default-features", "--features", "ipq8074,cck_rx,ota_tx_1chain"
+    )
+    $M3ElfTx = Join-Path $M3OutDir "m3_fw_ipq8074_0.5tx1.elf"
+    Copy-Item -Force (Join-Path $M3Dir "target\thumbv7m-none-eabi\release\ath11k-m3-fw") $M3ElfTx
+
+    $PrevBootstrapTx = $env:RUSTC_BOOTSTRAP
+    $env:RUSTC_BOOTSTRAP = "1"
+    try {
+        Invoke-Checked -Exe "cargo" -WorkingDirectory $Q6Dir -Args @(
+            "build", "--release",
+            "--target", $HexTargetJson,
+            "-Z", "json-target-spec",
+            "-Z", "build-std=core,alloc",
+            "--no-default-features", "--features", "ipq8074,hk09_5g_phya1,experimental_ota_tx_1chain"
+        )
+        $Q6ElfTx = Join-Path $Q6OutDir "q6_fw_ipq8074_0.5tx1.elf"
+        Copy-Item -Force (Join-Path $Q6Dir "target\hexagonv55-unknown-none-elf\release\ath11k-q6-fw") $Q6ElfTx
+    }
+    finally {
+        if ($null -eq $PrevBootstrapTx) {
+            Remove-Item Env:RUSTC_BOOTSTRAP -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:RUSTC_BOOTSTRAP = $PrevBootstrapTx
+        }
+    }
+
+    $DistTx = Join-Path $RepoRoot "dist\IPQ8074\hw2.0-hk09-0.5tx1"
+    if (Test-Path $DistTx) {
+        Remove-Item -Recurse -Force $DistTx
+    }
+    New-Item -ItemType Directory -Force -Path $DistTx | Out-Null
+
+    Invoke-Checked -Exe $CliBin -Args @(
+        "pack-mdt", "--mode", "m3-flat",
+        "--input", $M3ElfTx,
+        "--out", $DistTx,
+        "--stem", "m3_fw",
+        "--target", "ipq8074"
+    )
+    Invoke-Checked -Exe $CliBin -Args @(
+        "pack-mdt", "--mode", "elf",
+        "--input", $Q6ElfTx,
+        "--out", $DistTx,
+        "--stem", "q6_fw",
+        "--target", "ipq8074"
+    )
+    Invoke-Checked -Exe $CliBin -Args @(
+        "pack-board",
+        "--in", (Join-Path $RepoRoot "unpacked\IPQ8074\hw2.0\board"),
+        "--out", (Join-Path $DistTx "board-2.bin")
+    )
+
+    Invoke-Checked -Exe $CliBin -Args @("verify", $DistTx)
+    Invoke-Checked -Exe $CliBin -Args @("boot-sim", "--target", "ipq8074", "--fw-dir", $DistTx)
+    Write-Host "`n[OK] Stage C 0.5tx1 opt-in package built & verified at $DistTx" -ForegroundColor Green
+}

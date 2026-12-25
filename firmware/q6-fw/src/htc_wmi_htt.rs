@@ -104,6 +104,7 @@ const WMI_VDEV_DELETE_RESP_EVENTID: u32 = 0x0000_5006;
 const WMI_VDEV_INSTALL_KEY_CMDID: u32 = 0x0000_5009;
 const WMI_PEER_CREATE_CMDID: u32 = 0x0000_6001;
 const WMI_PEER_DELETE_CMDID: u32 = 0x0000_6002;
+const WMI_PEER_SET_PARAM_CMDID: u32 = 0x0000_6004;
 const WMI_PEER_ASSOC_CMDID: u32 = 0x0000_6005;
 const WMI_PEER_ASSOC_CONF_EVENTID: u32 = 0x0000_6006;
 const WMI_PEER_DELETE_RESP_EVENTID: u32 = 0x0000_6007;
@@ -149,8 +150,13 @@ const HTT_H2T_MSG_TYPE_SRING_SETUP: u8 = 0x0b;
 const HTT_H2T_MSG_TYPE_RX_RING_SELECTION_CFG: u8 = 0x0c;
 const HTT_H2T_MSG_TYPE_PPDU_STATS_CFG: u8 = 0x11;
 const HTT_T2H_MSG_TYPE_VERSION_CONF: u32 = 0x0003_0000; // major=3, minor=0, type=0
+const HTT_T2H_MSG_TYPE_PPDU_STATS_IND: u32 = 0x1d;
 const HTT_T2H_MSG_TYPE_PEER_MAP2: u32 = 0x1e;
 const HTT_T2H_MSG_TYPE_PEER_UNMAP2: u32 = 0x1f;
+
+/// Linux `ath11k` `WMI_PEER_SET_PARAM_CMDID` parameter IDs (`wmi.h`).
+const WMI_PEER_AUTHORIZE: u32 = 0x3;
+const WMI_PEER_USE_4ADDR: u32 = 0x6;
 
 /// Poll iterations to wait after `CE1_DST_HP > 0` so `ath11k_hif_start()` finishes enabling IRQs.
 const CE1_READY_SETTLE_POLLS: u32 = 4_000;
@@ -414,6 +420,10 @@ impl VdevRecord {
 #[derive(Clone, Copy)]
 struct PeerRecord {
     active: bool,
+    associated: bool,
+    authorized: bool,
+    use_4addr: bool,
+    pdev_id: u32,
     vdev_id: u8,
     sw_peer_id: u16,
     hw_peer_id: u16,
@@ -424,6 +434,10 @@ impl PeerRecord {
     const fn empty() -> Self {
         Self {
             active: false,
+            associated: false,
+            authorized: false,
+            use_4addr: false,
+            pdev_id: 1,
             vdev_id: 0,
             sw_peer_id: 0,
             hw_peer_id: 0,
@@ -479,6 +493,8 @@ pub struct HtcWmiHttEngine {
     vdevs: [VdevRecord; 16],
     peers: [PeerRecord; MAX_PEERS],
     pending_scans: [PendingScanComplete; 4],
+    ppdu_stats_cfg_mask: [u32; 3],
+    ppdu_stats_seq: u32,
     pending_credits: [u8; 8],
     t2h_drops: u32,
     ce2_mgmt_drops: u32,
@@ -507,6 +523,8 @@ impl HtcWmiHttEngine {
             vdevs: [VdevRecord::empty(); 16],
             peers: [PeerRecord::empty(); MAX_PEERS],
             pending_scans: [PendingScanComplete::empty(); 4],
+            ppdu_stats_cfg_mask: [0; 3],
+            ppdu_stats_seq: 0,
             pending_credits: [0; 8],
             t2h_drops: 0,
             ce2_mgmt_drops: 0,
@@ -575,13 +593,7 @@ impl HtcWmiHttEngine {
 
     /// Emit a standalone 12-byte HTC credit-update frame when host requests credits
     /// (`HTC_FLAG_NEED_CREDIT_UPDATE`) or accumulated unreturned credits reach threshold.
-    fn maybe_flush_credits(
-        &mut self,
-        ce_dma: &mut CeDmaEngine,
-        ce_id: u8,
-        eid: u8,
-        force: bool,
-    ) {
+    fn maybe_flush_credits(&mut self, ce_dma: &mut CeDmaEngine, ce_id: u8, eid: u8, force: bool) {
         let idx = eid as usize;
         if idx >= self.pending_credits.len() || self.pending_credits[idx] == 0 {
             return;
@@ -593,8 +605,7 @@ impl HtcWmiHttEngine {
         self.pending_credits[idx] = 0;
 
         let mut frame = [0u8; HTC_HDR_SIZE + 4];
-        let htc_info =
-            u32::from(eid) | (u32::from(HTC_FLAG_TRAILER_PRESENT) << 8) | (4u32 << 16);
+        let htc_info = u32::from(eid) | (u32::from(HTC_FLAG_TRAILER_PRESENT) << 8) | (4u32 << 16);
         write_u32_le(&mut frame, 0, htc_info);
         write_u32_le(&mut frame, 4, 4); // control_bytes[0] = trailer_len (4 bytes)
         frame[8] = HTC_RECORD_CREDITS;
@@ -627,11 +638,19 @@ impl HtcWmiHttEngine {
         let mut attempts = 0usize;
         while attempts < MAX_PEERS {
             if !self.is_peer_id_active(candidate) {
-                let next_id = if candidate >= max_id { 1 } else { candidate + 1 };
+                let next_id = if candidate >= max_id {
+                    1
+                } else {
+                    candidate + 1
+                };
                 self.next_peer_id = next_id;
                 return Some(candidate);
             }
-            candidate = if candidate >= max_id { 1 } else { candidate + 1 };
+            candidate = if candidate >= max_id {
+                1
+            } else {
+                candidate + 1
+            };
             attempts += 1;
         }
         None
@@ -684,14 +703,20 @@ impl HtcWmiHttEngine {
         None
     }
 
-    fn record_peer(&mut self, vdev_id: u8, sw_peer_id: u16, hw_peer_id: u16, mac: [u8; 6]) {
+    fn record_peer(
+        &mut self,
+        pdev_id: u32,
+        vdev_id: u8,
+        sw_peer_id: u16,
+        hw_peer_id: u16,
+        mac: [u8; 6],
+    ) {
         let mut free_slot = None;
         let mut i = 0usize;
         while i < self.peers.len() {
-            if self.peers[i].active
-                && self.peers[i].vdev_id == vdev_id
-                && self.peers[i].mac == mac
+            if self.peers[i].active && self.peers[i].vdev_id == vdev_id && self.peers[i].mac == mac
             {
+                self.peers[i].pdev_id = pdev_id;
                 self.peers[i].sw_peer_id = sw_peer_id;
                 self.peers[i].hw_peer_id = hw_peer_id;
                 return;
@@ -704,6 +729,10 @@ impl HtcWmiHttEngine {
         if let Some(slot) = free_slot {
             self.peers[slot] = PeerRecord {
                 active: true,
+                associated: false,
+                authorized: false,
+                use_4addr: false,
+                pdev_id,
                 vdev_id,
                 sw_peer_id,
                 hw_peer_id,
@@ -712,16 +741,61 @@ impl HtcWmiHttEngine {
         }
     }
 
-    fn remove_peer(&mut self, vdev_id: u8, mac: [u8; 6]) -> Option<u16> {
+    /// Mark peer associated and return `Some((sw_peer_id, pdev_id, first_assoc))`.
+    fn mark_peer_associated(&mut self, vdev_id: u8, mac: [u8; 6]) -> Option<(u16, u32, bool)> {
         let mut i = 0usize;
         while i < self.peers.len() {
             if self.peers[i].active
                 && self.peers[i].vdev_id == vdev_id
                 && self.peers[i].mac == mac
             {
+                let first_assoc = !self.peers[i].associated;
+                self.peers[i].associated = true;
+                return Some((self.peers[i].sw_peer_id, self.peers[i].pdev_id, first_assoc));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Update peer parameter (`WMI_PEER_AUTHORIZE` / `WMI_PEER_USE_4ADDR`) and return
+    /// `Some((sw_peer_id, pdev_id))`.
+    fn update_peer_param(
+        &mut self,
+        vdev_id: u8,
+        mac: [u8; 6],
+        param_id: u32,
+        param_value: u32,
+    ) -> Option<(u16, u32)> {
+        let mut i = 0usize;
+        while i < self.peers.len() {
+            if self.peers[i].active
+                && self.peers[i].vdev_id == vdev_id
+                && self.peers[i].mac == mac
+            {
+                if param_id == WMI_PEER_AUTHORIZE {
+                    self.peers[i].authorized = param_value != 0;
+                } else if param_id == WMI_PEER_USE_4ADDR {
+                    self.peers[i].use_4addr = param_value != 0;
+                }
+                return Some((self.peers[i].sw_peer_id, self.peers[i].pdev_id));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Remove peer and return `Some((sw_peer_id, pdev_id, was_associated))`.
+    fn remove_peer(&mut self, vdev_id: u8, mac: [u8; 6]) -> Option<(u16, u32, bool)> {
+        let mut i = 0usize;
+        while i < self.peers.len() {
+            if self.peers[i].active && self.peers[i].vdev_id == vdev_id && self.peers[i].mac == mac
+            {
                 let pid = self.peers[i].sw_peer_id;
-                self.peers[i].active = false;
-                return Some(pid);
+                let pdev_id = self.peers[i].pdev_id;
+                let was_associated = self.peers[i].associated;
+                self.peers[i] = PeerRecord::empty();
+                return Some((pid, pdev_id, was_associated));
             }
             i += 1;
         }
@@ -781,11 +855,22 @@ impl HtcWmiHttEngine {
         let mut p = 0usize;
         while p < self.peers.len() {
             if self.peers[p].active {
-                radio_hw::on_peer_delete(self.peers[p].sw_peer_id);
+                radio_hw::on_peer_delete(
+                    self.peers[p].pdev_id,
+                    self.peers[p].sw_peer_id,
+                    self.peers[p].associated,
+                );
             }
             self.peers[p] = PeerRecord::empty();
             p += 1;
         }
+        let mut s = 0usize;
+        while s < self.pending_scans.len() {
+            self.pending_scans[s] = PendingScanComplete::empty();
+            s += 1;
+        }
+        self.ppdu_stats_cfg_mask = [0; 3];
+        self.ppdu_stats_seq = 0;
         self.pending_credits = [0; 8];
         self.t2h_drops = 0;
         self.ce2_mgmt_drops = 0;
@@ -1033,6 +1118,26 @@ impl HtcWmiHttEngine {
                     break;
                 }
             }
+
+            // Drain real hardware `HWSCH` Ring 9 Mgmt TX completions and emit
+            // `WMI_MGMT_TX_COMPLETION_EVENTID` with real TX status & `ppdu_id`.
+            let mut tx_comp_cnt = 0usize;
+            while tx_comp_cnt < 8 {
+                if let Some(comp) = radio_hw::poll_mgmt_tx_completion() {
+                    self.send_wmi_mgmt_tx_completion(
+                        ce_dma,
+                        comp.reply_eid,
+                        comp.desc_id,
+                        comp.status,
+                        comp.pdev_id,
+                        comp.ppdu_id,
+                        comp.ack_rssi,
+                    );
+                    tx_comp_cnt += 1;
+                } else {
+                    break;
+                }
+            }
         }
 
         self.telemetry_ticks = self.telemetry_ticks.wrapping_add(1);
@@ -1157,7 +1262,11 @@ impl HtcWmiHttEngine {
     /// Declares IPQ8074 2-radio DBS (`PHY 0`: 5 GHz 5180..5825 MHz, `PHY 1`: 2.4 GHz 2412..2472 MHz).
     fn send_wmi_service_ready_ext(&mut self, ce_dma: &mut CeDmaEngine) {
         let mut buf = [0u8; WMI_SVC_READY_EXT_TOTAL_LEN];
-        write_htc_hdr(&mut buf, EP_WMI0, WMI_SVC_READY_EXT_TOTAL_LEN - HTC_HDR_SIZE);
+        write_htc_hdr(
+            &mut buf,
+            EP_WMI0,
+            WMI_SVC_READY_EXT_TOTAL_LEN - HTC_HDR_SIZE,
+        );
         write_u32_le(&mut buf, 8, WMI_SERVICE_READY_EXT_EVENTID);
 
         let mut off = 12usize;
@@ -1176,7 +1285,11 @@ impl HtcWmiHttEngine {
         // 3. Tag 0x0012 (WMI_TAG_ARRAY_STRUCT #1: hw_mode_caps), len = 16
         write_u32_le(&mut buf, off, tlv_hdr(WMI_TAG_ARRAY_STRUCT, 16));
         off += 4;
-        write_u32_le(&mut buf, off + 0x00, tlv_hdr(WMI_TAG_HW_MODE_CAPABILITIES, 12));
+        write_u32_le(
+            &mut buf,
+            off + 0x00,
+            tlv_hdr(WMI_TAG_HW_MODE_CAPABILITIES, 12),
+        );
         write_u32_le(&mut buf, off + 0x04, 1); // hw_mode_id = WMI_HOST_HW_MODE_DBS
         write_u32_le(&mut buf, off + 0x08, 0x3); // phy_id_map = 0b11 (2 contiguous PHYs)
         write_u32_le(&mut buf, off + 0x0c, 1); // hw_mode_config_type = WMI_HOST_HW_MODE_DBS
@@ -1201,8 +1314,8 @@ impl HtcWmiHttEngine {
         write_u32_le(&mut buf, off + 0x4c, 0xffaa_ffaa); // he_supp_mcs_5g
         write_u32_le(&mut buf, off + 0x50, 0x0f); // tx_chain_mask_5g
         write_u32_le(&mut buf, off + 0x54, 0x0f); // rx_chain_mask_5g
-        // he_cap_phy_info_5g[0]: byte0=0x0c (HE_PHY_CAP0: 40/80MHz + 160MHz in 5G — mandatory when HT 40MHz enabled!),
-        // byte1=0x20 (LDPC), byte2=0x02 (UL_MU_FULL_MIMO).
+                                                  // he_cap_phy_info_5g[0]: byte0=0x0c (HE_PHY_CAP0: 40/80MHz + 160MHz in 5G — mandatory when HT 40MHz enabled!),
+                                                  // byte1=0x20 (LDPC), byte2=0x02 (UL_MU_FULL_MIMO).
         write_u32_le(&mut buf, off + 0x64, 0x0002_200c);
         write_u32_le(&mut buf, off + 0xc4, 0); // lmac_id
         write_u32_le(&mut buf, off + 0xe0, 5180); // low_5ghz_chan_freq
@@ -1222,8 +1335,8 @@ impl HtcWmiHttEngine {
         write_u32_le(&mut buf, off + 0x2c, 0xffaa_ffaa); // he_supp_mcs_2g
         write_u32_le(&mut buf, off + 0x30, 0x0f); // tx_chain_mask_2g
         write_u32_le(&mut buf, off + 0x34, 0x0f); // rx_chain_mask_2g
-        // he_cap_phy_info_2g[0]: byte0=0x02 (HE_PHY_CAP0: 40MHz in 2G — mandatory when HT 40MHz enabled!),
-        // byte1=0x20 (LDPC).
+                                                  // he_cap_phy_info_2g[0]: byte0=0x02 (HE_PHY_CAP0: 40MHz in 2G — mandatory when HT 40MHz enabled!),
+                                                  // byte1=0x20 (LDPC).
         write_u32_le(&mut buf, off + 0x58, 0x0000_2002);
         write_u32_le(&mut buf, off + 0xc4, 1); // lmac_id
         write_u32_le(&mut buf, off + 0xd8, 2412); // low_2ghz_chan_freq
@@ -1241,14 +1354,22 @@ impl HtcWmiHttEngine {
         off += 4;
 
         // ext_hal_reg_caps[0]: PHY 0 (5 GHz, < 5935 so 6 GHz stays disabled)
-        write_u32_le(&mut buf, off + 0x00, tlv_hdr(WMI_TAG_HAL_REG_CAPABILITIES_EXT, 40));
+        write_u32_le(
+            &mut buf,
+            off + 0x00,
+            tlv_hdr(WMI_TAG_HAL_REG_CAPABILITIES_EXT, 40),
+        );
         write_u32_le(&mut buf, off + 0x04, 0); // phy_id = 0
         write_u32_le(&mut buf, off + 0x24, 5180); // low_5ghz_chan
         write_u32_le(&mut buf, off + 0x28, 5825); // high_5ghz_chan
         off += 44;
 
         // ext_hal_reg_caps[1]: PHY 1 (2.4 GHz)
-        write_u32_le(&mut buf, off + 0x00, tlv_hdr(WMI_TAG_HAL_REG_CAPABILITIES_EXT, 40));
+        write_u32_le(
+            &mut buf,
+            off + 0x00,
+            tlv_hdr(WMI_TAG_HAL_REG_CAPABILITIES_EXT, 40),
+        );
         write_u32_le(&mut buf, off + 0x04, 1); // phy_id = 1
         write_u32_le(&mut buf, off + 0x1c, 2412); // low_2ghz_chan
         write_u32_le(&mut buf, off + 0x20, 2472); // high_2ghz_chan
@@ -1399,11 +1520,39 @@ impl HtcWmiHttEngine {
         // TLV 2: WMI_TAG_ARRAY_BYTE (0x0011) — WMI TLV framing requires 4-byte-aligned `padded_len`
         // so Linux `ath11k_wmi_tlv_iter` advances cleanly to the end of the packet (while
         // `wmi_mgmt_rx_hdr.buf_len` at `off + 0x10` carries the exact unpadded `frame_len`).
-        write_u32_le(&mut buf, off, tlv_hdr(WMI_TAG_ARRAY_BYTE, padded_len as u16));
+        write_u32_le(
+            &mut buf,
+            off,
+            tlv_hdr(WMI_TAG_ARRAY_BYTE, padded_len as u16),
+        );
         off += 4;
         buf[off..off + frame_len].copy_from_slice(&frame[..frame_len]);
 
         let _ = ce_dma.send_t2h(CE_WMI_T2H, &buf[..total_len]);
+    }
+
+    /// Emit `WMI_MGMT_TX_COMPLETION_EVENTID (0x0000_7006)` (`tag 0x01a7`, len 20) on `CE2`.
+    #[allow(clippy::too_many_arguments)]
+    fn send_wmi_mgmt_tx_completion(
+        &mut self,
+        ce_dma: &mut CeDmaEngine,
+        reply_eid: u8,
+        desc_id: u32,
+        status: u32,
+        pdev_id: u32,
+        ppdu_id: u32,
+        ack_rssi: u32,
+    ) {
+        let mut compl = [0u8; HTC_HDR_SIZE + 4 + 4 + 20];
+        write_htc_hdr_full(&mut compl, reply_eid);
+        write_u32_le(&mut compl, 8, WMI_MGMT_TX_COMPLETION_EVENTID);
+        write_u32_le(&mut compl, 12, tlv_hdr(WMI_TAG_MGMT_TX_COMPL_EVENT, 20));
+        write_u32_le(&mut compl, 16, desc_id);
+        write_u32_le(&mut compl, 20, status);
+        write_u32_le(&mut compl, 24, pdev_id);
+        write_u32_le(&mut compl, 28, ppdu_id);
+        write_u32_le(&mut compl, 32, ack_rssi);
+        let _ = self.send_t2h_with_credits(ce_dma, CE_WMI_T2H, reply_eid, &compl);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1521,13 +1670,19 @@ impl HtcWmiHttEngine {
                 };
 
                 let (pdev_id, vdev_mac) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                Self::dispatch_vdev_start(ce_dma, reply_eid, pdev_id, vdev_id, freq_mhz, bw_mhz, bcn_intval, vdev_mac);
+                Self::dispatch_vdev_start(
+                    ce_dma, reply_eid, pdev_id, vdev_id, freq_mhz, bw_mhz, bcn_intval, vdev_mac,
+                );
 
                 // `wmi_tlv_policies[0x28]` in Linux 7.3.9 `ath11k.ko` enforces `min_len == 40` bytes (`10 * u32`).
                 let mut resp = [0u8; HTC_HDR_SIZE + 4 + 4 + 40];
                 write_htc_hdr_full(&mut resp, reply_eid);
                 write_u32_le(&mut resp, 8, WMI_VDEV_START_RESP_EVENTID);
-                write_u32_le(&mut resp, 12, tlv_hdr(WMI_TAG_VDEV_START_RESPONSE_EVENT, 40));
+                write_u32_le(
+                    &mut resp,
+                    12,
+                    tlv_hdr(WMI_TAG_VDEV_START_RESPONSE_EVENT, 40),
+                );
                 write_u32_le(&mut resp, 16, vdev_id);
                 write_u32_le(&mut resp, 20, requestor_id);
                 write_u32_le(&mut resp, 24, if is_restart { 1 } else { 0 });
@@ -1620,11 +1775,13 @@ impl HtcWmiHttEngine {
                 } else {
                     &[]
                 };
+                let mut deferred_hw_comp = false;
                 if frame_len >= 24 || inline_bytes.len() >= 24 {
-                    radio_hw::on_mgmt_tx(
+                    deferred_hw_comp = radio_hw::on_mgmt_tx(
                         pdev_id,
                         vdev_id,
                         desc_id,
+                        reply_eid,
                         paddr_lo,
                         paddr_hi,
                         frame_len,
@@ -1632,17 +1789,12 @@ impl HtcWmiHttEngine {
                     );
                 }
 
-                // Reply `WMI_MGMT_TX_COMPLETION_EVENTID (0x7006)` (`tag 0x01a7`, len 20, status = 0).
-                let mut compl = [0u8; HTC_HDR_SIZE + 4 + 4 + 20];
-                write_htc_hdr_full(&mut compl, reply_eid);
-                write_u32_le(&mut compl, 8, WMI_MGMT_TX_COMPLETION_EVENTID);
-                write_u32_le(&mut compl, 12, tlv_hdr(WMI_TAG_MGMT_TX_COMPL_EVENT, 20));
-                write_u32_le(&mut compl, 16, desc_id);
-                write_u32_le(&mut compl, 20, 0); // status = WMI_MGMT_TX_COMP_TYPE_COMPLETE_OK
-                write_u32_le(&mut compl, 24, pdev_id);
-                write_u32_le(&mut compl, 28, 0); // ppdu_id
-                write_u32_le(&mut compl, 32, 0); // ack_rssi
-                let _ = self.send_t2h_with_credits(ce_dma, CE_WMI_T2H, reply_eid, &compl);
+                // Under passive builds (or when TX is not armed), reply immediately with OK so
+                // hostapd/mac80211 stays responsive; under `experimental_ota_tx_1chain`, real
+                // `HWSCH` Ring 9 completion emits `WMI_MGMT_TX_COMPLETION_EVENTID` via `tick()`.
+                if !deferred_hw_comp {
+                    self.send_wmi_mgmt_tx_completion(ce_dma, reply_eid, desc_id, 0, pdev_id, 0, 0);
+                }
             }
             WMI_VDEV_STOP_CMDID => {
                 let vdev_id = if first_tlv_body.len() >= 4 {
@@ -1683,8 +1835,10 @@ impl HtcWmiHttEngine {
                 while p_idx < self.peers.len() {
                     if self.peers[p_idx].active && self.peers[p_idx].vdev_id == vdev_u8 {
                         let orphan_pid = self.peers[p_idx].sw_peer_id;
-                        self.peers[p_idx].active = false;
-                        radio_hw::on_peer_delete(orphan_pid);
+                        let orphan_pdev = self.peers[p_idx].pdev_id;
+                        let was_assoc = self.peers[p_idx].associated;
+                        self.peers[p_idx] = PeerRecord::empty();
+                        radio_hw::on_peer_delete(orphan_pdev, orphan_pid, was_assoc);
                         let mut unmap2 = [0u8; HTC_HDR_SIZE + 8];
                         write_htc_hdr(&mut unmap2, EP_HTT, 8);
                         write_u32_le(
@@ -1747,7 +1901,9 @@ impl HtcWmiHttEngine {
                 let mut mac6 = [0u8; 6];
                 mac6.copy_from_slice(&peer_mac[0..6]);
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                let sw_peer_id = self.lookup_peer_id((vdev_id & 0xff) as u8, mac6).unwrap_or(0);
+                let sw_peer_id = self
+                    .lookup_peer_id((vdev_id & 0xff) as u8, mac6)
+                    .unwrap_or(0);
                 radio_hw::on_install_key(
                     pdev_id,
                     vdev_id,
@@ -1797,8 +1953,9 @@ impl HtcWmiHttEngine {
                 };
                 let hw_peer_id = peer_id & 0x0fff;
                 let ast_hash = peer_id & 0x0fff;
-                self.record_peer(vdev_id as u8, peer_id, hw_peer_id, mac);
-                radio_hw::on_peer_create(vdev_id as u8, peer_id, hw_peer_id, mac);
+                let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
+                self.record_peer(pdev_id, vdev_id as u8, peer_id, hw_peer_id, mac);
+                radio_hw::on_peer_create(pdev_id, vdev_id as u8, peer_id, hw_peer_id, mac);
 
                 let mut map2 = [0u8; HTC_HDR_SIZE + 20];
                 write_htc_hdr(&mut map2, EP_HTT, 20);
@@ -1821,6 +1978,32 @@ impl HtcWmiHttEngine {
                 write_u32_le(&mut map2, 24, 0);
                 let _ = self.send_t2h_reliable(ce_dma, CE_HTC_HTT_T2H, &map2);
             }
+            WMI_PEER_SET_PARAM_CMDID => {
+                // TLV 1 (`WMI_TAG_PEER_SET_PARAM_CMD = 0x0064`, 20 B):
+                // +0x00 = vdev_id, +0x04..+0x0b = peer_mac, +0x0c = param_id, +0x10 = param_value.
+                if first_tlv_body.len() >= 20 {
+                    let vdev_id = read_u32_le(first_tlv_body, 0);
+                    let mut mac6 = [0u8; 6];
+                    mac6.copy_from_slice(&first_tlv_body[4..10]);
+                    let param_id = read_u32_le(first_tlv_body, 12);
+                    let param_value = read_u32_le(first_tlv_body, 16);
+                    if let Some((sw_peer_id, pdev_id)) = self.update_peer_param(
+                        (vdev_id & 0xff) as u8,
+                        mac6,
+                        param_id,
+                        param_value,
+                    ) {
+                        radio_hw::on_peer_set_param(
+                            pdev_id,
+                            vdev_id,
+                            mac6,
+                            sw_peer_id,
+                            param_id,
+                            param_value,
+                        );
+                    }
+                }
+            }
             WMI_PEER_ASSOC_CMDID => {
                 let mut peer_mac = [0u8; 8];
                 if first_tlv_body.len() >= 8 {
@@ -1833,8 +2016,16 @@ impl HtcWmiHttEngine {
                 };
                 let mut mac6 = [0u8; 6];
                 mac6.copy_from_slice(&peer_mac[0..6]);
-                if let Some(sw_peer_id) = self.lookup_peer_id((vdev_id & 0xff) as u8, mac6) {
-                    radio_hw::on_peer_assoc(vdev_id as u8, sw_peer_id, mac6);
+                if let Some((sw_peer_id, pdev_id, first_assoc)) =
+                    self.mark_peer_associated((vdev_id & 0xff) as u8, mac6)
+                {
+                    radio_hw::on_peer_assoc(
+                        pdev_id,
+                        vdev_id as u8,
+                        sw_peer_id,
+                        mac6,
+                        first_assoc,
+                    );
                 }
                 let mut resp = [0u8; HTC_HDR_SIZE + 4 + 4 + 12];
                 write_htc_hdr_full(&mut resp, reply_eid);
@@ -1886,8 +2077,10 @@ impl HtcWmiHttEngine {
                 }
                 let mut mac6 = [0u8; 6];
                 mac6.copy_from_slice(&peer_mac[0..6]);
-                if let Some(peer_id) = self.remove_peer((vdev_id & 0xff) as u8, mac6) {
-                    radio_hw::on_peer_delete(peer_id);
+                if let Some((peer_id, pdev_id, was_associated)) =
+                    self.remove_peer((vdev_id & 0xff) as u8, mac6)
+                {
+                    radio_hw::on_peer_delete(pdev_id, peer_id, was_associated);
                     // Emit `HTT_T2H_MSG_TYPE_PEER_UNMAP2 (0x1f)` (`word0[31:16] = peer_id`) on CE1.
                     let mut unmap2 = [0u8; HTC_HDR_SIZE + 8];
                     write_htc_hdr(&mut unmap2, EP_HTT, 8);
@@ -2019,15 +2212,9 @@ impl HtcWmiHttEngine {
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
                 let scan_freq = if pdev_id == 2 { 2412 } else { 5180 };
                 self.emit_scan_event(
-                    ce_dma,
-                    reply_eid,
-                    0x2, // WMI_SCAN_EVENT_COMPLETED
+                    ce_dma, reply_eid, 0x2, // WMI_SCAN_EVENT_COMPLETED
                     1,   // reason = WMI_SCAN_REASON_CANCELLED
-                    scan_freq,
-                    requestor,
-                    scan_id,
-                    vdev_id,
-                    pdev_id,
+                    scan_freq, requestor, scan_id, vdev_id, pdev_id,
                 );
             }
             WMI_REQUEST_STATS_CMDID => {
@@ -2051,7 +2238,11 @@ impl HtcWmiHttEngine {
                 let req_pdev_id = if first_tlv_body.len() >= 20 {
                     let p = read_u32_le(first_tlv_body, 16);
                     if p == 0 {
-                        if reply_eid == EP_WMI1 { 2 } else { 1 }
+                        if reply_eid == EP_WMI1 {
+                            2
+                        } else {
+                            1
+                        }
                     } else {
                         p
                     }
@@ -2101,10 +2292,13 @@ impl HtcWmiHttEngine {
                     #[cfg(feature = "hk09_5g_phya1")]
                     {
                         let ce2_free = (ce_dma.t2h_free_slots(CE_WMI_T2H) as u16) & 0x1f;
-                        let retry_ok = if t2h_retry_is_empty() { 1u16 << 13 } else { 0u16 };
-                        let diag16 = retry_ok
-                            | (ce2_free << 8)
-                            | ((self.ce2_mgmt_drops & 0xff) as u16);
+                        let retry_ok = if t2h_retry_is_empty() {
+                            1u16 << 13
+                        } else {
+                            0u16
+                        };
+                        let diag16 =
+                            retry_ok | (ce2_free << 8) | ((self.ce2_mgmt_drops & 0xff) as u16);
                         radio_hw::set_ce2_rx_diag(diag16);
                     }
                     radio_hw::fill_pdev_stats_xray(
@@ -2128,11 +2322,12 @@ impl HtcWmiHttEngine {
                 } else {
                     1
                 };
+                let temp_c = radio_hw::read_pdev_temperature_c(pdev_id);
                 let mut ev = [0u8; HTC_HDR_SIZE + 4 + 4 + 8];
                 write_htc_hdr_full(&mut ev, reply_eid);
                 write_u32_le(&mut ev, 8, WMI_PDEV_TEMPERATURE_EVENTID);
                 write_u32_le(&mut ev, 12, tlv_hdr(WMI_TAG_PDEV_TEMPERATURE_EVENT, 8));
-                write_u32_le(&mut ev, 16, 45); // 45 C
+                write_u32_le(&mut ev, 16, temp_c as u32);
                 write_u32_le(&mut ev, 20, pdev_id);
                 let _ = self.send_t2h_with_credits(ce_dma, CE_WMI_T2H, reply_eid, &ev);
             }
@@ -2205,7 +2400,39 @@ impl HtcWmiHttEngine {
             HTT_H2T_MSG_TYPE_RX_RING_SELECTION_CFG => {
                 radio_hw::on_htt_rx_ring_selection_cfg_raw(payload);
             }
-            HTT_H2T_MSG_TYPE_PPDU_STATS_CFG => {}
+            HTT_H2T_MSG_TYPE_PPDU_STATS_CFG => {
+                if payload.len() >= 8 {
+                    let d0 = read_u32_le(payload, 0);
+                    let mask = read_u32_le(payload, 4);
+                    let pdev_bits = ((d0 >> 8) & 0xff) as u8;
+                    let mut idx = 0usize;
+                    while idx < self.ppdu_stats_cfg_mask.len() {
+                        if pdev_bits == 0
+                            || (pdev_bits & (1u8 << idx)) != 0
+                            || usize::from(pdev_bits) == idx + 1
+                        {
+                            self.ppdu_stats_cfg_mask[idx] = mask;
+                        }
+                        idx += 1;
+                    }
+                    // Emit an initial empty-payload `HTT_T2H_MSG_TYPE_PPDU_STATS_IND (0x1d)`
+                    // heartbeat when telemetry is enabled and CE1 has ample headroom.
+                    if mask != 0 && ce_dma.t2h_free_slots(CE_HTC_HTT_T2H) >= 4 {
+                        let pdev_id = if pdev_bits == 2 { 2u8 } else { 1u8 };
+                        self.ppdu_stats_seq = self.ppdu_stats_seq.wrapping_add(1);
+                        let mut ind = [0u8; HTC_HDR_SIZE + 12];
+                        write_htc_hdr(&mut ind, EP_HTT, 12);
+                        write_u32_le(
+                            &mut ind,
+                            8,
+                            HTT_T2H_MSG_TYPE_PPDU_STATS_IND | (u32::from(pdev_id) << 8),
+                        );
+                        write_u32_le(&mut ind, 12, self.ppdu_stats_seq);
+                        write_u32_le(&mut ind, 16, self.telemetry_ticks);
+                        let _ = self.send_t2h_with_credits(ce_dma, CE_HTC_HTT_T2H, EP_HTT, &ind);
+                    }
+                }
+            }
             _ => {}
         }
 

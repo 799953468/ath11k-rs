@@ -723,3 +723,135 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
         0x4094_0808 // reason=4, raw_len=148 (0x094), w_pkt=0x0808
     );
 }
+
+#[test]
+fn stage_d_dynamic_rxole_fp_data_routing_and_full_htt_sring_decode() {
+    use ath11k_wcss_hw::umac_lmac_hw::{
+        pdev_thermal, HttPpduStatsIndHeader, HttSringSetupParams, HttSringTarget,
+        MacAssocPeerRouter, UmacSringController, UmacSringTarget,
+    };
+
+    // 1. Dynamic peer-counted RXOLE FP Data routing (0 -> 1 -> 2 -> 1 -> 0).
+    let mut io = MockRegIo::new();
+    let rxpcu = RxPcuController::new(WmacId::Wmac2);
+    rxpcu.enable_nss_safe_fw_mgmt_rx(&mut io, 0x0f);
+    assert_eq!(
+        io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_DATA_RING_SEL_OFF)),
+        0xffff_ffff
+    );
+    assert!(!rxpcu.read_rxole_fp_data_routing_enabled(&io));
+
+    let mut router = MacAssocPeerRouter::new(WmacId::Wmac2);
+    assert!(router.on_peer_assoc(&mut io)); // 0 -> 1 enables FP Data (0x0000_30c3 -> Ring 0)
+    assert_eq!(router.assoc_peer_count(), 1);
+    assert!(router.is_fp_data_enabled());
+    assert!(rxpcu.read_rxole_fp_data_routing_enabled(&io));
+    assert_eq!(
+        io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_DATA_RING_SEL_OFF)),
+        !0x0000_30c3
+    );
+    assert_eq!(
+        io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_DATA_BUF_SEL_OFF)),
+        0x0000_0000
+    );
+    // Mgmt slots & CTRL DROP & host-owned REO/RXPCU filters remain completely intact!
+    assert_eq!(
+        io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_MGMT_RING_SEL0_OFF)),
+        RxPcuController::RXOLE_MGMT_RING_FW_WORD
+    );
+    assert_eq!(
+        io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_CTRL_RING_SEL0_OFF)),
+        0xffff_ffff
+    );
+    assert!(!io.was_written(rxpcu.wmac_reg(RxPcuController::RXPCU_TLV_EN0_WMAC_OFF)));
+
+    assert!(!router.on_peer_assoc(&mut io)); // 1 -> 2 stays enabled
+    assert_eq!(router.assoc_peer_count(), 2);
+    assert!(!router.on_peer_delete(&mut io)); // 2 -> 1 stays enabled
+    assert_eq!(router.assoc_peer_count(), 1);
+    assert!(rxpcu.read_rxole_fp_data_routing_enabled(&io));
+    assert!(router.on_peer_delete(&mut io)); // 1 -> 0 restores Mgmt-only DROP-all
+    assert_eq!(router.assoc_peer_count(), 0);
+    assert!(!router.is_fp_data_enabled());
+    assert!(!rxpcu.read_rxole_fp_data_routing_enabled(&io));
+    assert_eq!(
+        io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_DATA_RING_SEL_OFF)),
+        0xffff_ffff
+    );
+
+    // 2. Verify Linux `ath11k` `enum htt_srng_ring_type` + `enum htt_srng_ring_id` decode
+    //    never clobbers `RemotePktBuf` (`+0x00e0`) or `RXDMA0 +0x0208`.
+    assert_eq!(
+        RxdmaRingKind::from_htt_setup(1, 0),
+        Some(RxdmaRingKind::RemotePktBuf)
+    );
+    assert_eq!(
+        RxdmaRingKind::from_htt_setup(1, 1),
+        Some(RxdmaRingKind::MonitorStatus)
+    );
+    assert_eq!(
+        RxdmaRingKind::from_htt_setup(1, 2),
+        Some(RxdmaRingKind::MonitorPktBuf)
+    );
+    assert_eq!(
+        RxdmaRingKind::from_htt_setup(0, 4),
+        Some(RxdmaRingKind::MonitorDest)
+    );
+    assert_eq!(
+        RxdmaRingKind::from_htt_setup(0, 7),
+        Some(RxdmaRingKind::HostDest)
+    );
+
+    // 3. Verify full UMAC `SW2TCL1`, `REO2SW1`, `WBM2SW0` encode/parse + MMIO wiring.
+    let mut umac_io = MockRegIo::new();
+    umac_io.preload(ReoController::reg(reo_reg::GEN_ENABLE), 0x0000_000c);
+    let sw2tcl1_params = HttSringSetupParams {
+        pdev_id: 0,
+        ring_type: UmacSringTarget::HAL_TCL_DATA,
+        ring_id: 0,
+        base_paddr: 0x0000_0001_4b95_8000,
+        ring_size_dwords: 4096,
+        entry_size_dwords: 8,
+        ring_misc_cfg: 0x02,
+        head_off32_remote_paddr: 0x0000_0000_4b96_0100,
+        tail_off32_remote_paddr: 0x0000_0000_4b96_0108,
+        msi_paddr: 0,
+        msi_data: 0,
+        intr_timer_thres_us: 64,
+        intr_batch_cntr_thres: 8,
+        low_threshold: 32,
+        ring_misc_cfg_2: 0,
+    };
+    let wire = sw2tcl1_params.encode();
+    let decoded = HttSringSetupParams::parse(&wire).expect("roundtrip 52B SRING_SETUP");
+    assert_eq!(decoded, sw2tcl1_params);
+    assert_eq!(
+        decoded.resolve_target(),
+        Some(HttSringTarget::Umac(UmacSringTarget::Sw2Tcl(0)))
+    );
+    let mmio = UmacSringController
+        .setup_ring_from_htt(&mut umac_io, UmacSringTarget::Sw2Tcl(0), &decoded)
+        .expect("SW2TCL1 setup");
+    assert_eq!(mmio.r0_base_lsb_phys(), 0x0ca4_4510);
+    assert_eq!(umac_io.read32(0x0ca4_4510), 0x4b95_8000);
+    assert_eq!(umac_io.read32(0x0ca4_4514), 0x0010_0001);
+    assert_eq!(umac_io.read32(0x0ca4_4518), 8);
+    assert_eq!(umac_io.read32(0x0ca4_4524), 0x4b96_0108); // SRC TP writeback
+    assert_eq!(umac_io.read32(0x0ca4_4548), 32); // low_threshold
+
+    // 4. Verify HTT_T2H_MSG_TYPE_PPDU_STATS_IND (0x1d) and thermal safety helper.
+    let ppdu_hdr = HttPpduStatsIndHeader {
+        pdev_id: 2,
+        payload_size: 32,
+        ppdu_id: 0x1234_5678,
+        timestamp_us: 0x9abc_def0,
+    };
+    let raw_ppdu = ppdu_hdr.encode();
+    assert_eq!(HttPpduStatsIndHeader::parse(&raw_ppdu), Some(ppdu_hdr));
+    assert!(pdev_thermal::is_within_safe_tx_limit(
+        pdev_thermal::DEFAULT_BASELINE_TEMP_C
+    ));
+    assert!(!pdev_thermal::is_within_safe_tx_limit(
+        pdev_thermal::SAFE_TX_MAX_TEMP_C
+    ));
+}

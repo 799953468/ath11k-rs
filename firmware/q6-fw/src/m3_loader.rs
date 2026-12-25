@@ -411,23 +411,23 @@ mod ipq8074_impl {
     }
 
     /// Ring 0 opcode IPC status codes (3 bits, published by Q6 in `pdev_stats +0x84 bits[30:28]`).
-    #[cfg(feature = "hk09_5g_phya1")]
+    #[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     pub const IPC_ST_ACK_OK: u32 = 1;
-    #[cfg(feature = "hk09_5g_phya1")]
+    #[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     pub const IPC_ST_RING1_TIMEOUT: u32 = 2;
-    #[cfg(feature = "hk09_5g_phya1")]
+    #[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     pub const IPC_ST_BAD_ACK: u32 = 3;
-    #[cfg(feature = "hk09_5g_phya1")]
+    #[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     pub const IPC_ST_RING0_FULL: u32 = 4;
-    #[cfg(feature = "hk09_5g_phya1")]
+    #[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     pub const IPC_ST_RING_INVALID: u32 = 5;
-    #[cfg(feature = "hk09_5g_phya1")]
+    #[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     pub const IPC_ST_M3_NOT_ALIVE: u32 = 6;
 
     /// Execute Ring 0 (Q6->M3) -> Ring 1 (M3->Q6) synchronous inline IPC command with `opcode`
-    /// and `word1` payload (`4` = deferred 2.4 GHz CCK RX arm, `5` = disarm CCK RX), returning
-    /// one of the `IPC_ST_*` status codes.
-    #[cfg(feature = "hk09_5g_phya1")]
+    /// and `word1` payload (`4` = deferred RX arm, `5` = disarm RX, `6` = opt-in TX arm,
+    /// `7` = opt-in TX disarm + PA mute), returning one of the `IPC_ST_*` status codes.
+    #[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     fn send_ring0_opcode_arg(phy_base: u32, opcode: u8, word1: u32) -> u32 {
         let dir_base = phy_base + IPC_RING_ARENA_OFF;
         let num_rings = read32(dir_base + DIR_NUM_RINGS_OFF);
@@ -519,10 +519,32 @@ mod ipq8074_impl {
         send_ring0_opcode_arg(phy_base, 5, 0) == IPC_ST_ACK_OK
     }
 
+    /// Arm opt-in Stage C (`0.5tx1`) 1-chain `<= 10 dBm` M3 TX (`PCSS_DMAC0 ch 0/7` + TXFD/TXTD
+    /// IRQs + 2 ms `DUALTIMER0` PA-mute watchdog) via Ring 0 `opcode 6`, strictly post-`WMI_VDEV_UP`.
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    pub fn arm_ota_tx_1chain(phy_base: u32, chan_num: u32, tx_pwr_half_dbm: u8) -> u32 {
+        if (read32(phy_base + PDMEM_BOOT_STATUS_OFF) & 0x01) == 0 {
+            return IPC_ST_M3_NOT_ALIVE;
+        }
+        let clamped_pwr = u32::from(tx_pwr_half_dbm.clamp(2, 20));
+        let arg = (clamped_pwr << 8) | (chan_num & 0xff);
+        send_ring0_opcode_arg(phy_base, 6, arg)
+    }
+
+    /// Disarm opt-in Stage C (`0.5tx1`) M3 TX and force immediate `PHYRF + 0x1A1B4C` PA re-mute
+    /// via Ring 0 `opcode 7`.
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    pub fn disarm_ota_tx_1chain(phy_base: u32) -> bool {
+        if (read32(phy_base + PDMEM_BOOT_STATUS_OFF) & 0x01) == 0 {
+            return false;
+        }
+        send_ring0_opcode_arg(phy_base, 7, 0) == IPC_ST_ACK_OK
+    }
+
     /// Cleanly halt all booted Cortex-M3 cores (`PCSS_M3_CTRL = 0x41`, clearing `PDMEM + 0x0488`)
     /// during `QMI_WLANFW_WLAN_MODE(OFF)` warm-unbind shutdown so the next `bind` always starts
     /// with fresh M3/PDMEM state on Attempt 1 (`#242` / `#244`).
-    #[cfg(feature = "hk09_5g_phya1")]
+    #[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     pub fn halt_all_phys() {
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         let was_booted = unsafe { BOOTED_ONCE };
@@ -530,7 +552,10 @@ mod ipq8074_impl {
             return;
         }
 
+        #[cfg(feature = "hk09_5g_phya1")]
         let bases: [u32; 3] = [PHYA0_BASE, PHYA1_BASE, PHYB_BASE];
+        #[cfg(not(feature = "hk09_5g_phya1"))]
+        let bases: [u32; 2] = [PHYA0_BASE, PHYB_BASE];
         let mut idx = 0usize;
         while idx < bases.len() {
             let phy_base = bases[idx];
@@ -574,7 +599,17 @@ mod ipq6018_impl {
         false
     }
 
-    #[cfg(feature = "hk09_5g_phya1")]
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    pub fn arm_ota_tx_1chain(_phy_base: u32, _chan_num: u32, _tx_pwr_half_dbm: u8) -> u32 {
+        0
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    pub fn disarm_ota_tx_1chain(_phy_base: u32) -> bool {
+        false
+    }
+
+    #[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     pub fn halt_all_phys() {}
 }
 
@@ -644,8 +679,34 @@ pub fn disarm_cck_rx_2g(phy_base: u32) -> bool {
     }
 }
 
+/// Arm opt-in Stage C (`0.5tx1`) 1-chain `<= 10 dBm` M3 TX via Ring 0 `opcode 6` post-`WMI_VDEV_UP`.
+#[cfg(feature = "experimental_ota_tx_1chain")]
+pub fn arm_ota_tx_1chain(phy_base: u32, chan_num: u32, tx_pwr_half_dbm: u8) -> u32 {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::arm_ota_tx_1chain(phy_base, chan_num, tx_pwr_half_dbm)
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        ipq6018_impl::arm_ota_tx_1chain(phy_base, chan_num, tx_pwr_half_dbm)
+    }
+}
+
+/// Disarm opt-in Stage C (`0.5tx1`) M3 TX and force PA re-mute via Ring 0 `opcode 7`.
+#[cfg(feature = "experimental_ota_tx_1chain")]
+pub fn disarm_ota_tx_1chain(phy_base: u32) -> bool {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::disarm_ota_tx_1chain(phy_base)
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        ipq6018_impl::disarm_ota_tx_1chain(phy_base)
+    }
+}
+
 /// Cleanly halt booted M3 cores (`PCSS_M3_CTRL = 0x41`) during `WLAN_MODE_OFF` warm-unbind.
-#[cfg(feature = "hk09_5g_phya1")]
+#[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
 pub fn halt_all_phys() {
     #[cfg(feature = "ipq8074")]
     {

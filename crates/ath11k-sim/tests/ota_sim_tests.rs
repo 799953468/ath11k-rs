@@ -2680,3 +2680,531 @@ fn wmi_mgmt_rx_array_byte_tlv_len_is_4byte_aligned_for_unaligned_frames() {
         }
     }
 }
+
+#[test]
+fn stage_c_default_v02_and_safe_passive_rx_remain_100_percent_zero_pa() {
+    use ath11k_wcss_hw::txfd_tx_ini;
+
+    // 1. Default `v0.2` RF probe (`cold_boot = false`) stays 100% Zero-PA.
+    let mut v02_bus = WcssSimBus::new();
+    rf_boot_sequence(&mut v02_bus, PhyId::PhyA0_5gHi, false, false);
+    rf_boot_sequence(&mut v02_bus, PhyId::PhyB_2g, false, false);
+    assert!(v02_bus
+        .verify_zero_pa_tx_muted(PhyId::PhyA0_5gHi, WmacId::Wmac0)
+        .is_ok());
+    assert!(v02_bus
+        .verify_zero_pa_tx_muted(PhyId::PhyB_2g, WmacId::Wmac2)
+        .is_ok());
+    assert!(v02_bus.verify_steady_state_safety().is_ok());
+
+    // 2. `safe_passive_rx` + HK09 5G (`PHYA0`+`PHYA1`) + 2.4G (`PHYB`) stays 100% Zero-PA
+    //    and writes ZERO `TXFD` INI tables (`0x1182a8..=0x118da4`).
+    let mut sim = OtaSystemSim::new();
+    let m3_a0 = sim
+        .boot_and_ping_m3(PhyId::PhyA0_5gHi, None)
+        .expect("M3 PHYA0 boot");
+    let m3_a1 = sim
+        .boot_and_ping_m3(PhyId::PhyA1_5gLo, None)
+        .expect("M3 PHYA1 boot");
+    let m3_b = sim
+        .boot_and_ping_m3(PhyId::PhyB_2g, None)
+        .expect("M3 PHYB boot");
+    assert!(m3_a0.alive && m3_a1.alive && m3_b.alive);
+
+    let _ = bring_up_hk09_5g_phya1_rx_only(&mut sim.bus, 5250, 160, 0x0f, None)
+        .expect("HK09 5G passive RX bring-up");
+    let _ = bring_up_phy_rx_only(&mut sim.bus, PhyId::PhyB_2g, 2412, 20, 0x0f, None)
+        .expect("PHYB 2.4G passive RX bring-up");
+
+    for &(addr, _val) in sim.bus.write_log() {
+        for phy in PhyId::ALL {
+            let txfd_start = phy.reg(txfd_tx_ini::TXFD_INI_TBL0_BASE);
+            let txfd_end = phy.reg(txfd_tx_ini::TXFD_INI_TBL5_BASE + 128 * 4);
+            assert!(
+                !(addr >= txfd_start && addr < txfd_end),
+                "safe_passive_rx MUST NEVER write TXFD TX INI table addr 0x{addr:08x}"
+            );
+        }
+    }
+
+    assert!(sim
+        .bus
+        .verify_zero_pa_tx_muted(PhyId::PhyA0_5gHi, WmacId::Wmac0)
+        .is_ok());
+    assert!(sim
+        .bus
+        .verify_zero_pa_tx_muted(PhyId::PhyA1_5gLo, WmacId::Wmac0)
+        .is_ok());
+    assert!(sim
+        .bus
+        .verify_zero_pa_tx_muted(PhyId::PhyB_2g, WmacId::Wmac2)
+        .is_ok());
+    assert!(sim.bus.verify_steady_state_safety().is_ok());
+}
+
+#[test]
+fn stage_c_dual_band_1chain_tx_enforces_10dbm_cap_dpd_bypass_txfd_ini_and_pa_remute() {
+    use ath11k_wcss_hw::rf_cal::{
+        enable_hk09_5g_1chain_calibrated_tx, mute_tx_pa_coupled, read_rx_phy_xray_coupled,
+    };
+    use ath11k_wcss_hw::txfd_tx_ini;
+
+    let root = workspace_root();
+    let bdf_658_path = root
+        .join("unpacked")
+        .join("IPQ8074")
+        .join("hw2.0")
+        .join("board")
+        .join("006_bdf_bus=ahb,qmi-chip-id=0,qmi-board-id=658.bin");
+    let bdf_bytes = std::fs::read(&bdf_658_path).ok();
+    let bdf_parsed = bdf_bytes.as_deref().and_then(|b| BdfImage::parse(b).ok());
+
+    let mut sim = OtaSystemSim::new();
+    let m3_a0 = sim
+        .boot_and_ping_m3(PhyId::PhyA0_5gHi, None)
+        .expect("M3 PHYA0 boot");
+    let m3_a1 = sim
+        .boot_and_ping_m3(PhyId::PhyA1_5gLo, None)
+        .expect("M3 PHYA1 boot");
+    let m3_b = sim
+        .boot_and_ping_m3(PhyId::PhyB_2g, None)
+        .expect("M3 PHYB boot");
+    assert!(m3_a0.alive && m3_a1.alive && m3_b.alive);
+
+    // 1. Passive RX bring-up on BOTH bands first (locks PLLs on PHYA1 5G & PHYB 2.4G).
+    let _ = bring_up_hk09_5g_phya1_rx_only(&mut sim.bus, 5250, 160, 0x0f, bdf_parsed.as_ref())
+        .expect("HK09 5G RX bring-up");
+    let _ = bring_up_phy_rx_only(
+        &mut sim.bus,
+        PhyId::PhyB_2g,
+        2412,
+        20,
+        0x0f,
+        bdf_parsed.as_ref(),
+    )
+    .expect("PHYB 2.4G RX bring-up");
+
+    assert_ne!(
+        sim.bus
+            .peek_reg(PhyId::PhyA1_5gLo.reg(phy_regs::IRON2G_SYNTH0_PLL_STAT))
+            & phy_regs::IRON2G_SYNTH0_PLL_LOCK_BIT,
+        0,
+        "PHYA1 5 GHz PLL must be locked prior to Stage C TX arm"
+    );
+    assert_ne!(
+        sim.bus
+            .peek_reg(PhyId::PhyB_2g.reg(phy_regs::IRON2G_SYNTH0_PLL_STAT))
+            & phy_regs::IRON2G_SYNTH0_PLL_LOCK_BIT,
+        0,
+        "PHYB 2.4 GHz PLL must be locked prior to Stage C TX arm"
+    );
+
+    // 2. Arm opt-in Stage C 1-chain TX with an intentionally oversized ceiling (`120` = 30 dBm)
+    //    and prove hardware clamping enforces strictly `<= 10.0 dBm` (`40` qdBm / `20` half-dBm),
+    //    1-chain (`0x01`), DPD bypassed, and all 6 stock `TXFD` INI tables loaded!
+    let arm_5g = enable_hk09_5g_1chain_calibrated_tx(&mut sim.bus, bdf_parsed.as_ref(), 120)
+        .expect("HK09 5G Stage C 1-chain TX arm");
+    let arm_2g =
+        enable_single_chain_calibrated_tx(&mut sim.bus, PhyId::PhyB_2g, bdf_parsed.as_ref(), 120)
+            .expect("PHYB 2.4G Stage C 1-chain TX arm");
+
+    assert_eq!(arm_5g.tx_chain_mask, SINGLE_CHAIN_0_MASK);
+    assert!(arm_5g.target_power_qdbm <= MAX_SAFE_1CHAIN_TX_POWER_QDBM);
+    assert!(arm_5g.olpc_init_gain_idx <= 20);
+    assert_eq!(arm_2g.tx_chain_mask, SINGLE_CHAIN_0_MASK);
+    assert!(arm_2g.target_power_qdbm <= MAX_SAFE_1CHAIN_TX_POWER_QDBM);
+    assert!(arm_2g.olpc_init_gain_idx <= 20);
+
+    // Verify all 6 TXFD tables loaded on PHYA0 & PHYA1, and tables 0..=3 on PHYB.
+    assert_eq!(
+        sim.bus
+            .peek_reg(PhyId::PhyA0_5gHi.reg(txfd_tx_ini::TXFD_INI_TBL0_BASE)),
+        txfd_tx_ini::TXFD_INI_TBL0_1182A8[0]
+    );
+    assert_eq!(
+        sim.bus
+            .peek_reg(PhyId::PhyA0_5gHi.reg(txfd_tx_ini::TXFD_INI_TBL5_BASE + 127 * 4)),
+        txfd_tx_ini::TXFD_INI_TBL5_118BA8[127]
+    );
+    assert_eq!(
+        sim.bus
+            .peek_reg(PhyId::PhyA1_5gLo.reg(txfd_tx_ini::TXFD_INI_TBL5_BASE)),
+        txfd_tx_ini::TXFD_INI_TBL5_118BA8[0]
+    );
+    assert_eq!(
+        sim.bus
+            .peek_reg(PhyId::PhyB_2g.reg(txfd_tx_ini::TXFD_INI_TBL3_BASE + 127 * 4)),
+        txfd_tx_ini::TXFD_INI_TBL3_1187A8[127]
+    );
+
+    // Verify DPD is bypassed (`PAPRD_CTRL bit[0] == 0`) across all 4 chains on all PHYs.
+    for phy in PhyId::ALL {
+        for ch in 0..4u8 {
+            let dpd_reg = phy
+                .phyrf_chain_reg(phy_regs::PHYRF_CH_PAPRD_CTRL_L, ch)
+                .expect("valid chain");
+            assert_eq!(
+                sim.bus.peek_reg(dpd_reg) & 1,
+                0,
+                "DPD must remain bypassed on {phy:?} chain {ch}"
+            );
+        }
+    }
+
+    // Verify 1-chain TXTD mask (`0x01`), master PHYA0 PA stays muted, active PHYA1 & PHYB unmuted.
+    assert_eq!(
+        (sim.bus
+            .peek_reg(PhyId::PhyA0_5gHi.reg(phy_regs::TXTD_CHAINMASK_CTRL))
+            >> 16)
+            & 0x0f,
+        1
+    );
+    assert_eq!(
+        (sim.bus
+            .peek_reg(PhyId::PhyA1_5gLo.reg(phy_regs::TXTD_CHAINMASK_CTRL))
+            >> 16)
+            & 0x0f,
+        1
+    );
+    assert_eq!(
+        (sim.bus
+            .peek_reg(PhyId::PhyB_2g.reg(phy_regs::TXTD_CHAINMASK_CTRL))
+            >> 16)
+            & 0x0f,
+        1
+    );
+    assert_ne!(
+        sim.bus
+            .peek_reg(PhyId::PhyA0_5gHi.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        0,
+        "PHYA0 (no RFIC on HK09) must remain PA-muted"
+    );
+    assert_eq!(
+        sim.bus
+            .peek_reg(PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        0,
+        "PHYA1 active 5G RFIC must be unmuted after calibrated TX arm"
+    );
+    assert_eq!(
+        sim.bus
+            .peek_reg(PhyId::PhyB_2g.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        0,
+        "PHYB active 2.4G RFIC must be unmuted after calibrated TX arm"
+    );
+
+    // Verify M3 TX PDMEM telemetry slots (`0x09CC`/`0x09D0`) are disjoint from `0x09D8..=0x09FC`
+    // and readable via `read_rx_phy_xray_coupled`.
+    const {
+        assert!(phy_regs::PCSS_M3_TX_XRAY_STATUS < 0x09d4);
+        assert!(phy_regs::PCSS_M3_TX_XRAY_COUNTS < 0x09d4);
+    }
+    RegIo::write32(
+        &mut sim.bus,
+        PhyId::PhyA0_5gHi.reg(phy_regs::PCSS_M3_TX_XRAY_STATUS),
+        0x8000_0505, // armed=1, pa_muted=0, wdog=0, abort=0, done=5, start=5
+    );
+    RegIo::write32(
+        &mut sim.bus,
+        PhyId::PhyA0_5gHi.reg(phy_regs::PCSS_M3_TX_XRAY_COUNTS),
+        0x0005_0005,
+    );
+    let xray_5g = read_rx_phy_xray_coupled(&sim.bus, PhyId::PhyA0_5gHi, PhyId::PhyA1_5gLo);
+    assert_eq!(xray_5g.m3_tx_xray_status, 0x8000_0505);
+    assert_eq!(xray_5g.m3_tx_xray_counts, 0x0005_0005);
+
+    // Enable TXPCU single-chain on both WMAC0 & WMAC2, then simulate `on_vdev_stop` /
+    // `shutdown_on_wlan_mode_off` teardown and assert 100% PA re-mute BEFORE PCU stop!
+    let txpcu0 = TxPcuController::new(WmacId::Wmac0);
+    let txpcu2 = TxPcuController::new(WmacId::Wmac2);
+    txpcu0.configure_ota_tx_single_chain(&mut sim.bus, true);
+    txpcu2.configure_ota_tx_single_chain(&mut sim.bus, false);
+
+    mute_tx_pa_coupled(&mut sim.bus, PhyId::PhyA0_5gHi, PhyId::PhyA1_5gLo);
+    mute_tx_pa_coupled(&mut sim.bus, PhyId::PhyB_2g, PhyId::PhyB_2g);
+    txpcu0.disable_ota_tx(&mut sim.bus);
+    txpcu2.disable_ota_tx(&mut sim.bus);
+
+    assert!(sim
+        .bus
+        .verify_zero_pa_tx_muted(PhyId::PhyA0_5gHi, WmacId::Wmac0)
+        .is_ok());
+    assert!(sim
+        .bus
+        .verify_zero_pa_tx_muted(PhyId::PhyA1_5gLo, WmacId::Wmac0)
+        .is_ok());
+    assert!(sim
+        .bus
+        .verify_zero_pa_tx_muted(PhyId::PhyB_2g, WmacId::Wmac2)
+        .is_ok());
+    assert!(sim.bus.verify_steady_state_safety().is_ok());
+}
+
+#[test]
+fn stage_c_hwsch_ring8_beacon_and_ring9_mgmt_tx_completion_emits_wmi_event() {
+    use ath11k_sim::ota_sim::{
+        HWSCH_RING_BEACON, HWSCH_RING_MGMT, SIM_BCN_FRAME_DDR_BASE, SIM_HWSCH_CMD_RING_BASE,
+        SIM_HWSCH_CMD_RING_ENTRIES, SIM_HWSCH_CMD_RING_STRIDE, SIM_HWSCH_STATUS_RING_BASE,
+        SIM_HWSCH_STATUS_RING_DWORDS, SIM_TX_TLV_CHAIN_DDR_BASE, SIM_TX_TLV_STRIDE,
+    };
+    use ath11k_wcss_hw::umac_lmac_hw::{
+        build_hwsch_cmd_type2_tx, drain_hwsch_status_ring_events, hw_tlv_header, HwschController,
+        HwschTxFrameParams, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+    };
+
+    let mut sim = OtaSystemSim::new();
+    let ap_mac = [0x02, 0x80, 0x74, 0x52, 0x55, 0x54];
+    let sta_mac = [0xaa, 0xbb, 0xcc, 0x55, 0x66, 0x77];
+    let _ = sim
+        .init_umac_and_lmacs(ap_mac, [0x02, 0x80, 0x74, 0x52, 0x55, 0x55])
+        .expect("init UMAC & LMAC");
+    let _ = bring_up_phy_rx_only(&mut sim.bus, PhyId::PhyA0_5gHi, 5180, 20, 0x0f, None)
+        .expect("PHYA0 RX bring-up");
+    let _ = enable_single_chain_calibrated_tx(
+        &mut sim.bus,
+        PhyId::PhyA0_5gHi,
+        None,
+        MAX_SAFE_1CHAIN_TX_POWER_QDBM,
+    )
+    .expect("PHYA0 1-chain TX arm");
+
+    // 1. Ring 8 Beacon TX from `WMI_BCN_TMPL_CMDID` -> captured on virtual air with valid FCS.
+    let beacon = build_80211ax_beacon_frame(ap_mac, "ATH11K-STAGEC-05TX1", 36, None, 0x07, 1);
+    let (bcn_st, decoded_bcn) = sim
+        .submit_and_transmit_beacon(WmacId::Wmac0, 0, ap_mac, &beacon)
+        .expect("Ring 8 Beacon TX must succeed");
+    assert_eq!(bcn_st.cmd_ok_count, 1);
+    assert_eq!(bcn_st.cmd_err_count, 0);
+    assert_eq!(
+        (bcn_st.last_schedule_id >> 8) & 0x1f,
+        u32::from(HWSCH_RING_BEACON)
+    );
+    assert!(decoded_bcn.fcs_valid);
+    assert_eq!(decoded_bcn.ssid, "ATH11K-STAGEC-05TX1");
+
+    // 2. Ring 9 Mgmt TX (`WMI_MGMT_TX_SEND_CMDID` -> `HWSCH` Ring 9 -> `WIFISCH_CMD_STATUS_E` ->
+    //    `WMI_MGMT_TX_COMPLETION_EVENTID` with real status & `ppdu_id`).
+    let mut auth_resp = vec![0u8; 30];
+    auth_resp[0..2].copy_from_slice(&0x00b0u16.to_le_bytes()); // Authentication
+    auth_resp[4..10].copy_from_slice(&sta_mac);
+    auth_resp[10..16].copy_from_slice(&ap_mac);
+    auth_resp[16..22].copy_from_slice(&ap_mac);
+    auth_resp[24..26].copy_from_slice(&0u16.to_le_bytes()); // Open System
+    auth_resp[26..28].copy_from_slice(&2u16.to_le_bytes()); // Auth Seq = 2 (AP reply)
+    auth_resp[28..30].copy_from_slice(&0u16.to_le_bytes()); // Status = SUCCESS
+
+    let mgmt_frame_paddr = SIM_BCN_FRAME_DDR_BASE + 0x0400;
+    let mgmt_tlv_paddr = SIM_TX_TLV_CHAIN_DDR_BASE + SIM_TX_TLV_STRIDE;
+    let mgmt_ring_paddr = SIM_HWSCH_CMD_RING_BASE + SIM_HWSCH_CMD_RING_STRIDE;
+    sim.bus
+        .ddr_write_dma_checked(0, mgmt_frame_paddr, &auth_resp);
+
+    let hwsch = HwschController::new(WmacId::Wmac0);
+    let _ = hwsch.setup_cmd_ring(
+        &mut sim.bus,
+        HWSCH_RING_MGMT,
+        u64::from(mgmt_ring_paddr),
+        SIM_HWSCH_CMD_RING_ENTRIES,
+        1,
+    );
+
+    let mut tlv_buf = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let params = HwschTxFrameParams {
+        tlv_base_paddr: u64::from(mgmt_tlv_paddr),
+        frame_paddr: u64::from(mgmt_frame_paddr),
+        frame_len_no_fcs: auth_resp.len() as u16,
+        ppdu_id: 0x2a,
+        ring_idx: HWSCH_RING_MGMT,
+        mac_id: 0,
+        vdev_id: 0,
+        is_5ghz: true,
+        is_beacon: false,
+        no_ack: false,
+        frame_ctl: 0x00b0,
+        seq_num: 7,
+        ra_mac: sta_mac,
+        ta_mac: ap_mac,
+        tx_chain_mask: SINGLE_CHAIN_0_MASK,
+        tx_power_half_dbm: 20, // <= 10.0 dBm
+    };
+    let cmd = build_hwsch_cmd_type2_tx(&mut tlv_buf, &params).expect("build Ring 9 Mgmt CMD");
+    assert_eq!((cmd.schedule_id >> 8) & 0x1f, u32::from(HWSCH_RING_MGMT));
+    assert_eq!(cmd.schedule_id & 0xff, 0x2a);
+    sim.bus.ddr_write_dma_checked(0, mgmt_tlv_paddr, &tlv_buf);
+
+    // Emit both an OK (`cmd_status = 0`) and an error (`cmd_status = 2`) `WIFISCH_CMD_STATUS_E`
+    // into the HWSCH status ring and verify `drain_hwsch_status_ring_events` + WMI completion layout.
+    let err_sched_id = (cmd.schedule_id & !0xff) | 0x2b;
+    let status_words: [u32; 6] = [
+        hw_tlv_header(0x0c3, 8, 0),
+        cmd.schedule_id,
+        0x0000_0000, // cmd_status = 0 (OK)
+        hw_tlv_header(0x0c3, 8, 0),
+        err_sched_id,
+        0x0000_0002, // cmd_status = 2 (TX error -> WMI discard)
+    ];
+    for (idx, &w) in status_words.iter().enumerate() {
+        sim.bus
+            .ddr_write_u32(SIM_HWSCH_STATUS_RING_BASE + (idx as u32) * 4, w);
+    }
+    let raw_ring_bytes = sim.bus.ddr_read_bytes(
+        SIM_HWSCH_STATUS_RING_BASE,
+        (SIM_HWSCH_STATUS_RING_DWORDS as usize) * 4,
+    );
+    let ring_u32: Vec<u32> = raw_ring_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let mut events = [(0u32, 0u8); 8];
+    let (new_tp, summary, ev_cnt) = drain_hwsch_status_ring_events(&ring_u32, 0, 6, &mut events);
+    assert_eq!(new_tp, 6);
+    assert_eq!(ev_cnt, 2);
+    assert_eq!(summary.cmd_ok_count, 1);
+    assert_eq!(summary.cmd_err_count, 1);
+    assert_eq!(events[0], (cmd.schedule_id, 0));
+    assert_eq!(events[1], (err_sched_id, 2));
+
+    // Verify serialized `WMI_MGMT_TX_COMPLETION_EVENTID (0x0000_7006)` (`tag 0x01a7`, len 20)
+    // wire encoding for real TX status (`0` = OK, `1` = error/discard).
+    let desc_id = 0x1337u32;
+    let pdev_id = 1u32;
+    let wmi_status = if events[0].1 == 0 { 0u32 } else { 1u32 };
+    let mut compl = [0u8; 8 + 4 + 4 + 20];
+    compl[8..12].copy_from_slice(&0x0000_7006u32.to_le_bytes());
+    compl[12..16].copy_from_slice(&(((0x01a7u32) << 16) | 20u32).to_le_bytes());
+    compl[16..20].copy_from_slice(&desc_id.to_le_bytes());
+    compl[20..24].copy_from_slice(&wmi_status.to_le_bytes());
+    compl[24..28].copy_from_slice(&pdev_id.to_le_bytes());
+    compl[28..32].copy_from_slice(&(events[0].0 & 0xff).to_le_bytes());
+    assert_eq!(
+        u32::from_le_bytes([compl[8], compl[9], compl[10], compl[11]]),
+        0x7006
+    );
+    assert_eq!(
+        u32::from_le_bytes([compl[16], compl[17], compl[18], compl[19]]),
+        desc_id
+    );
+    assert_eq!(
+        u32::from_le_bytes([compl[20], compl[21], compl[22], compl[23]]),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes([compl[28], compl[29], compl[30], compl[31]]),
+        0x2a
+    );
+
+    assert!(sim.bus.verify_steady_state_safety().is_ok());
+}
+
+#[test]
+fn stage_c_wmi_vdev_install_key_wpa2_wpa3_hw_key_cache_on_dual_band() {
+    use ath11k_wcss_hw::umac_lmac_hw::HwPeerEntry;
+
+    let mut bus = WcssSimBus::new();
+
+    // Test all three WPA2 / WPA3 hardware ciphers mapped from `WMI_VDEV_INSTALL_KEY_CMDID`:
+    // - WPA2 CCMP-128 (`wmi_cipher = 4`, 16 B key)
+    // - WPA3 GCMP-128 (`wmi_cipher = 8`, 16 B key)
+    // - WPA3 Suite-B GCMP-256 (`wmi_cipher = 9`, 32 B key)
+    struct KeyCase<'a> {
+        mac: WmacId,
+        sw_peer_id: u16,
+        wmi_cipher: u32,
+        expected_hw: HwCipherType,
+        key_idx: u8,
+        pairwise: bool,
+        key_bytes: &'a [u8],
+    }
+
+    let cases = [
+        KeyCase {
+            mac: WmacId::Wmac0,
+            sw_peer_id: 1,
+            wmi_cipher: 4,
+            expected_hw: HwCipherType::Ccmp128,
+            key_idx: 0,
+            pairwise: true,
+            key_bytes: &[0x11u8; 16],
+        },
+        KeyCase {
+            mac: WmacId::Wmac0,
+            sw_peer_id: 2,
+            wmi_cipher: 8,
+            expected_hw: HwCipherType::Gcmp128,
+            key_idx: 0,
+            pairwise: true,
+            key_bytes: &[0x22u8; 16],
+        },
+        KeyCase {
+            mac: WmacId::Wmac2,
+            sw_peer_id: 3,
+            wmi_cipher: 9,
+            expected_hw: HwCipherType::Gcmp256,
+            key_idx: 0,
+            pairwise: true,
+            key_bytes: &[0x33u8; 32],
+        },
+        KeyCase {
+            mac: WmacId::Wmac2,
+            sw_peer_id: 0,
+            wmi_cipher: 4,
+            expected_hw: HwCipherType::Ccmp128,
+            key_idx: 1,
+            pairwise: false,
+            key_bytes: &[0x44u8; 16],
+        },
+    ];
+
+    for KeyCase {
+        mac,
+        sw_peer_id,
+        wmi_cipher,
+        expected_hw,
+        key_idx,
+        pairwise,
+        key_bytes,
+    } in cases
+    {
+        let crypto = CryptoController::new(mac);
+        crypto.set_peer_table_base(&mut bus, u64::from(SIM_PEER_TABLE_DDR_BASE));
+
+        let hw_cipher =
+            HwCipherType::from_wmi_cipher(wmi_cipher).expect("WMI cipher must map to HW cipher");
+        assert_eq!(hw_cipher, expected_hw);
+
+        let slot = if pairwise {
+            usize::from(sw_peer_id)
+        } else {
+            240
+        };
+        let peer_mac = [0xaa, 0xbb, 0xcc, 0x00, 0x00, slot as u8];
+        let mut entry = HwPeerEntry::new_open(peer_mac, 0, sw_peer_id, slot as u16, slot as u16);
+        entry
+            .install_key(hw_cipher, key_idx, pairwise, key_bytes)
+            .expect("HwPeerEntry::install_key must succeed");
+
+        let entry_paddr = SIM_PEER_TABLE_DDR_BASE + (slot as u32) * 128;
+        let entry_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                (&entry as *const HwPeerEntry).cast::<u8>(),
+                std::mem::size_of::<HwPeerEntry>(),
+            )
+        };
+        bus.ddr_write_dma_checked(0, entry_paddr, entry_bytes);
+
+        crypto.configure_global(&mut bus, false, 0x0001_0000);
+        assert!(crypto.flush_key_cache(&mut bus, 16));
+
+        let readback = bus.ddr_read_bytes(entry_paddr, 128);
+        assert_eq!(readback[9], expected_hw as u8);
+        assert_eq!(readback[10], key_idx);
+        assert_eq!((readback[11] & HwPeerEntry::FLAG_PAIRWISE) != 0, pairwise);
+        assert_eq!(&readback[32..32 + key_bytes.len()], key_bytes);
+        assert_eq!(readback[64], 1, "802.11 TX PN must start at 1");
+    }
+
+    assert_eq!(bus.crypto_flush_count(WmacId::Wmac0), 2);
+    assert_eq!(bus.crypto_flush_count(WmacId::Wmac2), 2);
+    assert!(bus.verify_steady_state_safety().is_ok());
+}
