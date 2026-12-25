@@ -2493,6 +2493,11 @@ impl HwschController {
         (hp, tp)
     }
 
+    /// Write `HWSCH` Aux SRC SRNG (`WMAC + 0x2a3c4`) software consumer `TP` dword index (`WMAC + 0x2f08c`).
+    pub fn write_aux_srng_tp<IO: RegIo>(&self, io: &mut IO, tp_dwords: u16) {
+        io.write32_barrier(self.reg(Self::R2_AUX_SRNG_TP), u32::from(tp_dwords));
+    }
+
     /// Read live 32-bit `TSF1_LO` (`WMAC + 0x2a360`, verified `0x4b356fcc`).
     pub fn read_tsf1_lo<IO: RegIo>(&self, io: &IO) -> u32 {
         io.read32(self.reg(Self::TSF1_LIVE_LO))
@@ -2943,6 +2948,98 @@ pub fn build_hwsch_cmd_type2_tx(
         reserved0: 0,
         reserved1: 0,
     })
+}
+
+/// Decoded 12-dword (`48`-byte) `HWSCH` Aux SRC SRNG (`WMAC + 0x2a3c4`, `HP=+0x2f088`,
+/// `TP=+0x2f08c`) completion record (`WIFISCH_CMD_STATUS_E`, TLV tag `0x0f9`, verified
+/// `q6_fw.elf 0x4b25a080..0x4b25a370` & `0x4b23c1dc..0x4b23c298`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HwschAuxStatusEntry {
+    pub w0: u32,
+    pub w1: u32,
+    pub w2: u32,
+    pub w3: u32,
+    pub w4: u32,
+    pub w5: u32,
+    pub w11: u32,
+    pub tlv_tag: u16,
+    pub schedule_id: u32,
+    pub ring_id: u8,
+    pub exec_status: u8,
+    pub was_paused: bool,
+    pub flush_reason: u16,
+}
+
+impl HwschAuxStatusEntry {
+    /// Hardware TLV tag for `WIFISCH_CMD_STATUS_E` in Ring A (`0x4b25a0b0`, `bits[9:1] = 0x0f9`).
+    pub const TAG_SCH_CMD_STATUS: u16 = 0x0f9;
+
+    /// Decode a 12-dword Ring A entry (`raw[0..12]`).
+    pub const fn decode(raw: [u32; 12]) -> Self {
+        let tlv_tag = ((raw[0] >> 1) & 0x1ff) as u16;
+        let ring_id = ((raw[2] >> 16) & 0x1f) as u8;
+        let exec_status = ((raw[2] >> 27) & 0x0f) as u8;
+        let was_paused = ((raw[2] >> 31) & 1) != 0;
+        let flush_reason = (raw[3] & 0x07ff) as u16;
+        Self {
+            w0: raw[0],
+            w1: raw[1],
+            w2: raw[2],
+            w3: raw[3],
+            w4: raw[4],
+            w5: raw[5],
+            w11: raw[11],
+            tlv_tag,
+            schedule_id: raw[1],
+            ring_id,
+            exec_status,
+            was_paused,
+            flush_reason,
+        }
+    }
+
+    /// Returns `true` when this record is `WIFISCH_CMD_STATUS_E (0x0f9)`.
+    pub const fn is_cmd_status(&self) -> bool {
+        self.tlv_tag == Self::TAG_SCH_CMD_STATUS
+    }
+}
+
+/// Drain 12-dword hardware completion entries from `HWSCH` Aux SRC SRNG (`WMAC + 0x2a3c4`,
+/// `384` dwords = `32 × 12`) from `tp_dw` up to `hp_dw` using volatile reads for uncached DDR.
+/// Returns `(new_tp_dw, count_written)`.
+pub fn drain_hwsch_aux_status_srng(
+    ring_dwords: &[u32],
+    tp_dw: u16,
+    hp_dw: u16,
+    out_entries: &mut [HwschAuxStatusEntry],
+) -> (u16, usize) {
+    let stride = HwschController::AUX_SRNG_ENTRY_DWORDS as usize;
+    let ring_len = ring_dwords.len();
+    if ring_len < stride || !ring_len.is_multiple_of(stride) {
+        return (tp_dw, 0);
+    }
+    let base_ptr = ring_dwords.as_ptr();
+    let mut cur = (usize::from(tp_dw) % ring_len) - ((usize::from(tp_dw) % ring_len) % stride);
+    let target = (usize::from(hp_dw) % ring_len) - ((usize::from(hp_dw) % ring_len) % stride);
+    let mut count = 0usize;
+    let max_entries = ring_len / stride;
+    let mut guard = 0usize;
+
+    while cur != target && count < out_entries.len() && guard < max_entries {
+        let mut raw = [0u32; 12];
+        let mut i = 0usize;
+        while i < stride {
+            // SAFETY: `cur + i < ring_len` because `cur` is a multiple of `stride` and `ring_len` is a multiple of `stride`.
+            raw[i] = unsafe { core::ptr::read_volatile(base_ptr.add(cur + i)) };
+            i += 1;
+        }
+        out_entries[count] = HwschAuxStatusEntry::decode(raw);
+        count += 1;
+        cur = (cur + stride) % ring_len;
+        guard += 1;
+    }
+
+    (cur as u16, count)
 }
 
 /// Summary of drained `HWSCH` Status Ring TLVs (`0x4b42c6c0`).

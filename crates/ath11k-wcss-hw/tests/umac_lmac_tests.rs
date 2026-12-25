@@ -8,15 +8,15 @@ use std::vec::Vec;
 
 use ath11k_wcss_hw::lmac::WmacId;
 use ath11k_wcss_hw::umac_lmac_hw::{
-    build_hwsch_cmd_type2_tx, diagnose_rxdma_local_pkt_reject, drain_hwsch_status_ring,
-    hw_tlv_header, init_umac_datapath, pack_mac_addr_lo_hi, parse_rxdma_local_pkt_buffer, reo_reg,
-    rx_local_pkt_off, tcl_reg, tqm_reg, unpack_mac_addr_lo_hi, wbm_umcmn_reg, CryptoController,
-    FesResponseType, HwCipherType, HwPeerEntry, HwschController, HwschSchedulerCmd,
-    HwschTxFrameParams, OleTranslationMode, PdgFesBuilder, PdgFesSetupDesc, PpduBw, PpduPktType,
-    RegIo, ReoController, RxFwDestDesc, RxLocalPktSrcDesc, RxOleController, RxPcuController,
-    RxdmaController, RxdmaRingConfig, RxdmaRingKind, TclController, TqmController, TsfTimerId,
-    TxOleController, TxPcuController, WbmController, HWSCH_CMD_TYPE2_MSDU_LINK_OFF,
-    HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+    build_hwsch_cmd_type2_tx, diagnose_rxdma_local_pkt_reject, drain_hwsch_aux_status_srng,
+    drain_hwsch_status_ring, hw_tlv_header, init_umac_datapath, pack_mac_addr_lo_hi,
+    parse_rxdma_local_pkt_buffer, reo_reg, rx_local_pkt_off, tcl_reg, tqm_reg,
+    unpack_mac_addr_lo_hi, wbm_umcmn_reg, CryptoController, FesResponseType, HwCipherType,
+    HwPeerEntry, HwschAuxStatusEntry, HwschController, HwschSchedulerCmd, HwschTxFrameParams,
+    OleTranslationMode, PdgFesBuilder, PdgFesSetupDesc, PpduBw, PpduPktType, RegIo, ReoController,
+    RxFwDestDesc, RxLocalPktSrcDesc, RxOleController, RxPcuController, RxdmaController,
+    RxdmaRingConfig, RxdmaRingKind, TclController, TqmController, TsfTimerId, TxOleController,
+    TxPcuController, WbmController, HWSCH_CMD_TYPE2_MSDU_LINK_OFF, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
 };
 use ath11k_wcss_hw::HwError;
 
@@ -754,6 +754,35 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(io.last_write(0x0caa_a3f0), Some(0x0000_0000));
     assert_eq!(io.last_write(0x0caa_f088), Some(0));
     assert_eq!(io.last_write(0x0caa_f08c), Some(0));
+
+    // Verify Ring A 12-dword `WIFISCH_CMD_STATUS_E` (0x0f9) decoder & circular drain.
+    let mut aux_ring = [0u32; 384];
+    aux_ring[0] = hw_tlv_header(0x0f9, 44, 0);
+    aux_ring[1] = 0x0000_4801;
+    aux_ring[2] = (1u32 << 31) | (3u32 << 27) | (8u32 << 16);
+    aux_ring[3] = 0x0000_0017;
+    aux_ring[11] = 0xffff_ffff;
+    aux_ring[12] = hw_tlv_header(0x0f9, 44, 0);
+    aux_ring[13] = 0x0000_4902;
+    aux_ring[14] = 9u32 << 16;
+    aux_ring[15] = 0;
+    let mut decoded = [HwschAuxStatusEntry::default(); 4];
+    let (new_aux_tp, aux_cnt) = drain_hwsch_aux_status_srng(&aux_ring, 0, 24, &mut decoded);
+    assert_eq!(new_aux_tp, 24);
+    assert_eq!(aux_cnt, 2);
+    assert!(decoded[0].is_cmd_status());
+    assert_eq!(decoded[0].schedule_id, 0x0000_4801);
+    assert_eq!(decoded[0].ring_id, 8);
+    assert_eq!(decoded[0].exec_status, 3);
+    assert!(decoded[0].was_paused);
+    assert_eq!(decoded[0].flush_reason, 0x17);
+    assert_eq!(decoded[0].w11, 0xffff_ffff);
+    assert!(decoded[1].is_cmd_status());
+    assert_eq!(decoded[1].ring_id, 9);
+    assert_eq!(decoded[1].exec_status, 0);
+    assert!(!decoded[1].was_paused);
+    hwsch.write_aux_srng_tp(&mut io, new_aux_tp);
+    assert_eq!(io.last_write(0x0caa_f08c), Some(24));
 
     hwsch.setup_status_ring(&mut io, 0x4b97_0000, 0x800, 0x4b97_4000);
     assert_eq!(io.last_write(0x0caa_a220), Some(0x4b97_0000));
