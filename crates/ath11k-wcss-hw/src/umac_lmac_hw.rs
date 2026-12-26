@@ -2747,8 +2747,11 @@ pub fn build_hwsch_cmd_type2_tx(
     // word2: stock `0x4b1adb60` & `0x4b1adbc8` (`bit[9] | bit[8]`)
     write_u32_le_buf(out, 0x014, (1u32 << 9) | (1u32 << 8));
     write_u32_le_buf(out, 0x018, 0);
-    // word4: stock `0x4b1ac008` (`bit[18] = 1`)
-    write_u32_le_buf(out, 0x01c, 1u32 << 18);
+    // word4: stock `0x4b1abf48..0x4b1ac008` ONLY sets `bit[18]` (`tqm_cmd_expected`) when
+    // `0x4b42e710[cmd_type] != 0` (TQM `cmd_type >= 3`); for non-TQM `cmd_type = 2`,
+    // `0x4b42e710[2] == 0` so `bit[18]` MUST be `0` (otherwise `TXDMA` stalls waiting on TQM
+    // at `+0x4040 = 0x0013` / `+0x3054 = 0x000F` without issuing any MXI read!).
+    write_u32_le_buf(out, 0x01c, 0);
     // word5..word8: stock `0x4b1adb74..0x4b1adba8` per-BW attempt/stream LUT
     write_u32_le_buf(out, 0x020, 0x0000_4101);
     write_u32_le_buf(out, 0x024, 0x0004_1041);

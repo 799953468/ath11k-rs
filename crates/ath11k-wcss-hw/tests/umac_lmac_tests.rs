@@ -861,7 +861,10 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     };
     assert_eq!(read_u32(0x010), 0x00a8_0000); // num_users=1 << 23 | fes_ctrl=1 << 21 | ring8 << 16
     assert_eq!(read_u32(0x014), 0x0000_0300);
-    assert_eq!(read_u32(0x01c), 0x0004_0000);
+    // `0.5tx25`: `WIFITX_FES_SETUP_E` `word4 (+0x01c)` MUST have `bit[18] = 0` for non-TQM
+    // `cmd_type = 2` (`0x4b1abf48..0x4b1ac008`, `0x4b42e710[2] == 0`) so `TXDMA` fetches
+    // `TX_MSDU_LINK` over MXI instead of stalling on TQM (`+0x4040 = 0x0013`).
+    assert_eq!(read_u32(0x01c), 0x0000_0000);
     assert_eq!(read_u32(0x020), 0x0000_4101);
     assert_eq!(read_u32(0x044), 0xffff_ffff);
     assert_eq!(read_u32(0x048), 0xffff_0000);
