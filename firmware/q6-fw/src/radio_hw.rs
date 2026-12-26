@@ -2158,7 +2158,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx22 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx23 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
@@ -4198,23 +4198,25 @@ mod ipq8074_impl {
             let txdma_sch_xray = ((io.read32(wmac.phys_base() + 0x2a26c) & 0xffff) << 16)
                 | (io.read32(wmac.phys_base() + 0x2e098) & 0xffff);
             let hwsch_active_xray = io.read32(wmac.phys_base() + 0x2e030);
-            // Read DDR dwords `[14..18]` of `HWSCH_STATUS_RING` (Ring B, last 5 dwords of the
-            // 19-dword Ring B dump after `0x0c3` `[0..3]` and `0x118` `[4..13]`) into
-            // `+0x8c/+0x94/+0x98/+0xb4/+0xbc` (`0.5tx22`) so the final TLV / flush / end record
-            // is directly visible on both `mac0` and `mac1`.
+            // `0.5tx23` stock `whal_dump_mac_regs` (`0x4b1a0278`, `0x4b1a0310..1c`, `0x4b35b568..8c`,
+            // `0x4b1d3460`) TXDMA / MXI / TXOLE live debug X-rays in `+0x8c/+0x94/+0x98/+0xb4/+0xbc`:
+            // - `+0x8c`: `WMAC + 0x0a034` (MCMN/TXDMA/MXI hang status)
+            // - `+0x94`: `WMAC + 0x30040` (MAC_MXI_REG debug status after `WMAC+0x31000 = 0x10`)
+            // - `+0x98`: `WMAC + 0x04070` (TXDMA debug word 0 after `WMAC+0x04010 = 0`)
+            // - `+0xb4`: `WMAC + 0x1f014` (TXOLE debug status 0)
+            // - `+0xbc`: `((WMAC+0x03054 & 0xFFFF) << 16) | (WMAC+0x04074 & 0xFFFF)` (TXDMA err | dbg1)
             // SAFETY: `status_ring_paddr(mac_idx)` is 4-byte aligned in uncached DDR `0x4b95_e000..=0x4b95_ffff`.
             let status_ring_base = status_ring_paddr(mac_idx);
             let status_ring_w0 = unsafe { ptr::read_volatile(status_ring_base as usize as *const u32) };
-            let status_ring_w14 =
-                unsafe { ptr::read_volatile((status_ring_base + 14 * 4) as usize as *const u32) };
-            let status_ring_w15 =
-                unsafe { ptr::read_volatile((status_ring_base + 15 * 4) as usize as *const u32) };
-            let status_ring_w16 =
-                unsafe { ptr::read_volatile((status_ring_base + 16 * 4) as usize as *const u32) };
-            let status_ring_w17 =
-                unsafe { ptr::read_volatile((status_ring_base + 17 * 4) as usize as *const u32) };
-            let status_ring_w18 =
-                unsafe { ptr::read_volatile((status_ring_base + 18 * 4) as usize as *const u32) };
+            let mcmn_a034 = io.read32(wmac.phys_base() + 0x0a034);
+            io_mut.write32_barrier(wmac.phys_base() + 0x31000, 0x0000_0010);
+            let mxi_30040 = io.read32(wmac.phys_base() + 0x30040);
+            io_mut.write32_barrier(wmac.phys_base() + 0x04010, 0x0000_0000);
+            let txdma_4070 = io.read32(wmac.phys_base() + 0x04070);
+            let txdma_4074 = io.read32(wmac.phys_base() + 0x04074) & 0xffff;
+            let txdma_3054 = io.read32(wmac.phys_base() + 0x03054) & 0xffff;
+            let txole_1f014 = io.read32(wmac.phys_base() + 0x1f014);
+            let txdma_err_dbg1 = (txdma_3054 << 16) | txdma_4074;
 
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             let (
@@ -4359,13 +4361,13 @@ mod ipq8074_impl {
                     txpcu_txole_xray
                 },
             );
-            write_u32_le_slice(pdev_stats_buf, 0x8c, status_ring_w14);
+            write_u32_le_slice(pdev_stats_buf, 0x8c, mcmn_a034);
             write_u32_le_slice(pdev_stats_buf, 0x90, aux_nav_coex);
-            write_u32_le_slice(pdev_stats_buf, 0x94, status_ring_w15);
-            write_u32_le_slice(pdev_stats_buf, 0x98, status_ring_w16);
-            write_u32_le_slice(pdev_stats_buf, 0xb4, status_ring_w17);
+            write_u32_le_slice(pdev_stats_buf, 0x94, mxi_30040);
+            write_u32_le_slice(pdev_stats_buf, 0x98, txdma_4070);
+            write_u32_le_slice(pdev_stats_buf, 0xb4, txole_1f014);
             write_u32_le_slice(pdev_stats_buf, 0xb8, crypto_txpcu2_xray);
-            write_u32_le_slice(pdev_stats_buf, 0xbc, status_ring_w18);
+            write_u32_le_slice(pdev_stats_buf, 0xbc, txdma_err_dbg1);
         }
     }
 

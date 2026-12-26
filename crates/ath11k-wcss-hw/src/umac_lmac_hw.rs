@@ -4572,8 +4572,11 @@ impl TxPcuController {
         io.write32(wmac_base + 0x30000, 0xffff_ffff);
         io.write32(wmac_base + 0x30050, 0xffff_ffff);
         io.write32(wmac_base + 0x3005c, 0xffff_1818);
-        io.rmw_keep(wmac_base + 0x30060, 0xffff_0000, 0x0000_0010);
-        io.rmw_keep(wmac_base + 0x30064, 0x0ff0_0001, 0x0005_e022);
+        // Stock `whal_init` (`0x4b1be050..0x4b1be114`): `MAC_MXI_REG` `+0x30060` sets BOTH
+        // `bit[10] (0x0400)` and `bit[4] (0x0010)` (`0x0000_0410`), and `+0x30064` sets
+        // `bit[21] (0x0020_0000)` alongside `bit[18] | 0x1e000 | 0x22` (`0x0025_e022`)!
+        io.rmw_keep(wmac_base + 0x30060, 0xffff_0000, 0x0000_0410);
+        io.rmw_keep(wmac_base + 0x30064, 0x0fd0_0001, 0x0025_e022);
         io.rmw_keep(wmac_base + 0x30068, 0x0000_0001, 0x1adb_0000);
         io.rmw_keep(wmac_base + 0x34000, 0xffff_0000, 0x0000_7d00);
         io.rmw_keep(wmac_base + 0x363f4, 0x0000_0ffe, 0x0000_0001);
@@ -4616,6 +4619,20 @@ impl TxPcuController {
         io.write32(wmac_base + 0x0c520, 0x000f_fffd);
         io.write32(self.reg(Self::USER_ENABLE), 0x0000_ffff);
         io.write32(self.reg(0x0054), 0x0000_1000);
+        // Stock `whal_init` (`0x4b1bfa70..0x4b1bfac4`, `r23` table `0x4b1bdde0..0x4b1bde48`):
+        // `TXPCU + 0x0f064` & `+0x0f06c` low 16 bits = `(sifs_us - 4) * 320 MHz`
+        // (`0x0f00` for 5 GHz 16 µs SIFS, `0x0780` for 2.4 GHz 10 µs SIFS), plus `0x4b32b650`
+        // `TXPCU + 0x0f104..+0x0f11c` per-rate latency LUT.
+        let txpcu_sifs_cycles = if is_5ghz { 0x0000_0f00 } else { 0x0000_0780 };
+        io.rmw_keep(self.reg(0x0064), 0xffff_0000, txpcu_sifs_cycles);
+        io.rmw_keep(self.reg(0x006c), 0xffff_0000, txpcu_sifs_cycles);
+        io.write32(self.reg(0x0104), 0x0000_0000);
+        io.write32(self.reg(0x0108), 0x0020_4081);
+        io.write32(self.reg(0x010c), 0x0040_8102);
+        io.write32(self.reg(0x0110), 0x0060_c183);
+        io.write32(self.reg(0x0114), 0x0081_0204);
+        io.write32(self.reg(0x0118), 0x00a1_4285);
+        io.write32(self.reg(0x011c), 0x00c1_8306);
         io.write32(wmac_base + 0x100d0, 0x0000_000f);
         io.rmw_keep(wmac_base + 0x0fd24, 0xffff_0000, 0x0000_0fa0);
         io.rmw_keep(wmac_base + 0x10db4, 0x0001_0000, 0x0000_00ff);

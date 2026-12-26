@@ -808,6 +808,11 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
         Some(0x0007_0001)
     );
     assert_eq!(io.last_write(0x0caa_e020), Some(0x0000_0100));
+    assert_eq!(io.last_write(0x0cab_0060), Some(0x0000_0410));
+    assert_eq!(io.last_write(0x0cab_0064), Some(0x0025_e022));
+    assert_eq!(io.last_write(0x0ca8_f064), Some(0x0000_0f00));
+    assert_eq!(io.last_write(0x0ca8_f06c), Some(0x0000_0f00));
+    assert_eq!(io.last_write(0x0ca8_f108), Some(0x0020_4081));
     assert_eq!(io.last_write(0x0ca8_c520), Some(0x000f_fffd));
 
     // Build exact cmd_type = 2 Beacon TX TLV chain.
@@ -937,8 +942,8 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(tx_io.last_write(0x0caa_1054), Some(0xffff_ffff));
     assert_eq!(tx_io.last_write(0x0ca9_8054), Some(0xffff_ffff));
     assert_eq!(tx_io.last_write(0x0ca9_8094), Some(1u32 << 8));
-    assert_eq!(tx_io.last_write(0x0cab_0060), Some(0x0000_0010));
-    assert_eq!(tx_io.last_write(0x0cab_0064), Some(0x0005_e022));
+    assert_eq!(tx_io.last_write(0x0cab_0060), Some(0x0000_0410));
+    assert_eq!(tx_io.last_write(0x0cab_0064), Some(0x0025_e022));
     assert_eq!(tx_io.last_write(0x0cab_0068), Some(0x1adb_0000));
     assert_eq!(tx_io.last_write(0x0cab_4000), Some(0x0000_7d00));
     assert_eq!(tx_io.last_write(0x0cab_63f4), Some(0x0000_0001));
