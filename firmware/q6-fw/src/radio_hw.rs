@@ -562,6 +562,9 @@ mod ipq8074_impl {
     not(feature = "experimental_ota_rf")
 ))]
 mod ipq8074_impl {
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    mod data_tx;
+
     use core::cell::UnsafeCell;
     use core::ptr;
     use core::slice;
@@ -578,8 +581,7 @@ mod ipq8074_impl {
         self, parse_rxdma_local_pkt_buffer, pdev_thermal, CryptoController, HttRxRingSelectionCfg,
         HttSringSetupParams, HttSringTarget, HwPeerEntry, MacAssocPeerRouter, OleTranslationMode,
         PhysMmio, RegIo, RxFwDestDesc, RxLocalPktSrcDesc, RxPcuController, RxdmaController,
-        RxdmaRingConfig, RxdmaRingKind, SfmController, TqmTxMpduQueueDesc, TqmTxMsduFlowDesc,
-        TxOleController, UmacSringController,
+        RxdmaRingConfig, RxdmaRingKind, SfmController, TxOleController, UmacSringController,
     };
     #[cfg(feature = "experimental_ota_tx_1chain")]
     use ath11k_wcss_hw::umac_lmac_hw::{
@@ -650,8 +652,6 @@ mod ipq8074_impl {
 
     const AST_DDR_BASE: u32 = STOCK_POOL_MIN;
     const RX_PEER_DDR_BASE: u32 = 0x4b94_6000;
-    const TQM_PEER_QDESC_DDR_BASE: u32 = 0x4b95_4000;
-    const TQM_PEER_QDESC_SLOTS: usize = crate::htc_wmi_htt::MAX_PEERS;
 
     const BCN_TMPL_DDR_BASE: u32 = 0x4b95_8000; // 8 KiB (`..=0x4b95_9fff`, 4 * 2 KiB)
     const BCN_TMPL_SLOT_SIZE: u32 = 0x0800;
@@ -749,11 +749,8 @@ mod ipq8074_impl {
     );
     const _: () = assert!(crate::htc_wmi_htt::MAX_PEERS == ath11k_wcss_hw::peer::MAX_PEERS);
     const _: () = assert!(AST_DDR_BASE + AST_ENTRIES as u32 * 64 <= RX_PEER_DDR_BASE);
-    const _: () = assert!(
-        RX_PEER_DDR_BASE + crate::htc_wmi_htt::MAX_PEERS as u32 * 448 <= TQM_PEER_QDESC_DDR_BASE
-    );
     const _: () =
-        assert!(TQM_PEER_QDESC_DDR_BASE + TQM_PEER_QDESC_SLOTS as u32 * 128 <= BCN_TMPL_DDR_BASE);
+        assert!(RX_PEER_DDR_BASE + crate::htc_wmi_htt::MAX_PEERS as u32 * 448 <= BCN_TMPL_DDR_BASE);
     const _: () =
         assert!(RXDMA_LOCAL_LINK_BUF_BASE + 2 * RXDMA_LOCAL_LINK_POOL_STRIDE <= 0x4b95_b000);
     const _: () = assert!(
@@ -833,6 +830,8 @@ mod ipq8074_impl {
         bcn_active: bool,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         bcn_vdev_id: u8,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        bcn_privacy: bool,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         bcn_len: u16,
         #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -934,6 +933,8 @@ mod ipq8074_impl {
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 bcn_vdev_id: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
+                bcn_privacy: true,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
                 bcn_len: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 bcn_paddr: 0,
@@ -1011,6 +1012,8 @@ mod ipq8074_impl {
         vdev_up_armed_mask: u32,
         macs: [MacSafeState; 2],
         #[cfg(feature = "experimental_ota_tx_1chain")]
+        data_tx: data_tx::State,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
         mgmt_comp_q: [OtaMgmtTxCompletion; MGMT_TX_COMP_QUEUE_SLOTS],
         #[cfg(feature = "experimental_ota_tx_1chain")]
         mgmt_comp_head: usize,
@@ -1037,6 +1040,8 @@ mod ipq8074_impl {
                     MacSafeState::new(WmacId::Wmac0, 5180, [0x02, 0x80, 0x74, 0x52, 0x55, 0x54]),
                     MacSafeState::new(WmacId::Wmac2, 2412, [0x02, 0x80, 0x74, 0x52, 0x55, 0x55]),
                 ],
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                data_tx: data_tx::State::new(),
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 mgmt_comp_q: [OtaMgmtTxCompletion {
                     desc_id: 0,
@@ -1700,7 +1705,7 @@ mod ipq8074_impl {
                     }
                     self.complete_mgmt(mac_idx, entry, status);
                 }
-            } else {
+            } else if !self.data_tx.complete(mac_idx, schedule_id, status) {
                 return;
             }
             let st = &mut self.macs[mac_idx];
@@ -1851,6 +1856,13 @@ mod ipq8074_impl {
     }
 
     #[cfg(feature = "experimental_ota_tx_1chain")]
+    fn m3_tx_ready(io: &PhysMmio, mac_idx: usize) -> bool {
+        let (master, _) = mac_idx_to_master_and_rf_phy(mac_idx);
+        let status = io.read32(master.reg(phy_regs::PCSS_M3_TX_XRAY_STATUS));
+        status & 0xc000_0000 == 0x8000_0000
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
     fn arm_single_chain_tx(io: &mut PhysMmio, mac_idx: usize, _phy: PhyId) {
         let is_5ghz = mac_idx == 0;
         let (master_phy, rf_phy) = mac_idx_to_master_and_rf_phy(mac_idx);
@@ -1915,6 +1927,11 @@ mod ipq8074_impl {
         let chan_num = freq_mhz_to_ieee_channel(chan_freq);
         let m3_tx_st =
             m3_loader::arm_ota_tx_1chain(master_phy.phys_base(), chan_num, clamped_half_dbm);
+        if m3_tx_st != 1 || !m3_tx_ready(io, mac_idx) {
+            let _ = m3_loader::disarm_ota_tx_1chain(master_phy.phys_base());
+            rf_cal::mute_tx_pa_coupled(&mut rf_bus, master_phy, rf_phy);
+            return;
+        }
 
         let hwsch = HwschController::new(mac);
         hwsch.init_fes_scheduler(io, 0xffff);
@@ -2018,6 +2035,7 @@ mod ipq8074_impl {
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
             let g = &mut *RADIO_STATE.0.get();
+            g.data_tx.cancel(mac_idx);
             let st = &mut g.macs[mac_idx];
             st.tx_armed = false;
             st.bcn_active = false;
@@ -2183,8 +2201,12 @@ mod ipq8074_impl {
             RX_PEER_DDR_BASE,
             crate::htc_wmi_htt::MAX_PEERS * core::mem::size_of::<RxPeerEntry>(),
         );
-        zero_ddr(TQM_PEER_QDESC_DDR_BASE, TQM_PEER_QDESC_SLOTS * 128);
         let _ = umac_lmac_hw::init_umac_datapath(&mut reg_io, u64::from(AST_DDR_BASE), AST_ENTRIES);
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        // SAFETY: the Q6 boot thread initializes both private DMA rings before polling.
+        unsafe {
+            (*RADIO_STATE.0.get()).data_tx.init(&mut reg_io);
+        }
 
         #[cfg(feature = "hk09_5g_phya1")]
         let raw_a0 = {
@@ -2664,7 +2686,10 @@ mod ipq8074_impl {
     }
 
     pub fn on_bcn_tmpl(pdev_id: u32, vdev_id: u32, bcn_bytes: &[u8]) {
-        if bcn_bytes.len() < 36 || bcn_bytes.len() > BCN_TMPL_SLOT_SIZE as usize - 64 {
+        if vdev_id >= 16
+            || bcn_bytes.len() < 36
+            || bcn_bytes.len() > BCN_TMPL_SLOT_SIZE as usize - 64
+        {
             return;
         }
         #[cfg(not(feature = "experimental_ota_tx_1chain"))]
@@ -2691,7 +2716,8 @@ mod ipq8074_impl {
             unsafe {
                 let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
                 st.bcn_active = true;
-                st.bcn_vdev_id = (vdev_id & 0x0f) as u8;
+                st.bcn_vdev_id = vdev_id as u8;
+                st.bcn_privacy = bcn_bytes[34] & (1 << 4) != 0;
                 st.bcn_len = bcn_bytes.len() as u16;
                 st.bcn_paddr = dst_paddr;
                 st.mac_addr = bcn_ta;
@@ -2812,26 +2838,11 @@ mod ipq8074_impl {
             peer_entry.retire_pairwise_key();
         }
         peer_entry.set_authorized(port.authorized());
+        peer_entry.flags |= HwPeerEntry::FLAG_ASSOCIATED;
         if !first_assoc {
             return super::commit_peer_entry(pdev_id, slot, previous, peer_entry);
         }
-        let flow_slot = slot - 1;
-        // TQM owns both queue descriptors after the initial association.
-        let flow_paddr = TQM_PEER_QDESC_DDR_BASE + (flow_slot as u32) * 128;
-        let mpdu_paddr = flow_paddr + 64;
-        let mut flow_desc = TqmTxMsduFlowDesc::new(sw_peer_id, 0, u64::from(mpdu_paddr));
-        flow_desc.set_tid_bitmap(TqmTxMsduFlowDesc::ALL_TIDS_MASK);
-        let mut mpdu_desc = TqmTxMpduQueueDesc::new(sw_peer_id, 0, 64);
-        mpdu_desc.set_tid_bitmap(TqmTxMsduFlowDesc::ALL_TIDS_MASK);
-        // SAFETY: `flow_paddr` and `mpdu_paddr` are 64-byte aligned inside `0x4b95_4000..=0x4b95_7fff`.
-        unsafe {
-            ptr::write_volatile(flow_paddr as usize as *mut TqmTxMsduFlowDesc, flow_desc);
-            ptr::write_volatile(mpdu_paddr as usize as *mut TqmTxMpduQueueDesc, mpdu_desc);
-        }
-
         peer_entry.flags |= HwPeerEntry::FLAG_AMSDU_EN | HwPeerEntry::FLAG_DECAP_ETH;
-        peer_entry.metadata[2] = flow_paddr;
-        peer_entry.metadata[3] = mpdu_paddr;
         if !super::commit_peer_entry(pdev_id, slot, previous, peer_entry) {
             return false;
         }
@@ -2897,10 +2908,6 @@ mod ipq8074_impl {
         smem::mem_barrier();
         zero_ddr(ast as u32, core::mem::size_of::<AddressSearchEntry>());
         zero_ddr(rx as u32, core::mem::size_of::<RxPeerEntry>());
-        zero_ddr(
-            TQM_PEER_QDESC_DDR_BASE + (u32::from(sw_peer_id) - 1) * 128,
-            128,
-        );
         let mut io = PhysMmio;
 
         // 3. Peer-counted dynamic `RXOLE` teardown (`assoc_peer_count: 1 -> 0` restores Mgmt-only
@@ -2981,6 +2988,7 @@ mod ipq8074_impl {
             let st = unsafe { &(*RADIO_STATE.0.get()).macs[mac_idx] };
             let hwsch = HwschController::new(mac_idx_to_wmac(mac_idx));
             if !st.tx_armed
+                || !m3_tx_ready(&PhysMmio, mac_idx)
                 || !st.vdev_up
                 || st.pending_mgmt.is_some()
                 || hwsch.read_cmd_ring_tp(&PhysMmio, HWSCH_RING_MGMT).ok() != Some(st.hwsch_mgmt_hp)
@@ -3120,6 +3128,16 @@ mod ipq8074_impl {
         rxdma.apply_rx_ring_selection_cfg(&mut io, &cfg);
     }
 
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    pub(super) fn update_group_tx_key(vdev: u8, id: u8, installed: bool) {
+        // SAFETY: WMI and HTT run in sequence on the Q6 worker.
+        unsafe {
+            (*RADIO_STATE.0.get())
+                .data_tx
+                .update_group_key(vdev, id, installed)
+        };
+    }
+
     pub fn poll_ota_tx_rx(out_frame: &mut [u8]) -> Option<OtaRxMgmtMeta> {
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
@@ -3132,6 +3150,8 @@ mod ipq8074_impl {
 
         #[cfg(feature = "experimental_ota_tx_1chain")]
         {
+            // SAFETY: this poll owns the Q6 worker until it returns.
+            let expired = unsafe { (*RADIO_STATE.0.get()).data_tx.expired(&io) };
             let mut mac_idx = 0usize;
             while mac_idx < 2 {
                 // SAFETY: Single-threaded bare-metal Q6 T0 execution.
@@ -3140,6 +3160,11 @@ mod ipq8074_impl {
                     (st.tx_armed, st.hwsch_status_tp, st.hwsch_aux_tp)
                 };
 
+                if armed && (expired == Some(mac_idx) || !m3_tx_ready(&io, mac_idx)) {
+                    disarm_single_chain_tx_and_mute_pa(&mut io, mac_idx);
+                    mac_idx += 1;
+                    continue;
+                }
                 if armed {
                     let hwsch = HwschController::new(mac_idx_to_wmac(mac_idx));
 
@@ -3288,6 +3313,11 @@ mod ipq8074_impl {
                 }
 
                 mac_idx += 1;
+            }
+            // SAFETY: the completion and beacon loops have released their state borrows.
+            unsafe {
+                let state = &mut *RADIO_STATE.0.get();
+                state.data_tx.poll(&mut io, &mut state.macs);
             }
         }
 
@@ -5601,6 +5631,15 @@ fn commit_peer_entry(pdev_id: u32, slot: usize, previous: HwPeerEntry, next: HwP
     }
     // SAFETY: the worker publishes the CPU state only after DDR readback.
     unsafe { PEER_KEYS[slot] = next };
+    #[cfg(all(
+        feature = "experimental_ota_tx_1chain",
+        not(feature = "experimental_ota_rf")
+    ))]
+    if slot >= GROUP_KEY_SLOT_BASE {
+        let installed = next.flags & HwPeerEntry::FLAG_VALID != 0;
+        let owner = if installed { &next } else { &previous };
+        ipq8074_impl::update_group_tx_key(owner.vdev_id, owner.key_id, installed);
+    }
     true
 }
 

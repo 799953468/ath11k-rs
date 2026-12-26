@@ -441,10 +441,15 @@ fn init_umac_datapath_runs_exact_sequence_and_preserves_host_reo_regs() {
     // Simulate host-configured REO aging bits in REO+0x0000 and active REO2SW1 / WBM2SW0 rings.
     io.preload(ReoController::reg(reo_reg::GEN_ENABLE), 0x0000_000c);
     io.preload(ReoController::reg(0x02a0), 0x0001_0000); // REO2SW1 non-zero size
-    io.preload(ReoController::reg(0x04b0), 0x0000_8000); // REO_CMD non-zero size
+    io.preload(ReoController::reg(0x0198), 0x0000_8000); // REO_CMD non-zero size
+    io.preload(ReoController::reg(0x0400), 0x0100_0000); // exception
+    io.preload(ReoController::reg(0x01f0), 0x0000_8000); // reinject
     io.preload(WbmController::reg(0x012c), 0x0001_0000); // TQM_RELEASE
     io.preload(WbmController::reg(0x05a4), 0x0001_0000); // WBM2TQM
-    io.preload(WbmController::reg(0x0914), 0x0001_0000); // WBM2SW0
+    for offset in [0x0914, 0x096c, 0x09c4] {
+        io.preload(WbmController::reg(offset), 32768 * 8 << 8);
+    }
+    io.preload(WbmController::reg(0x0a1c), 0x0010_0000); // WBM2SW3
     io.preload(TclController::reg(tcl_reg::CONS_RING_CMN_CTRL), 0x0002_00b8);
     io.preload(TqmController::reg(tqm_reg::FLOW_QUEUE_CTRL), 1 << 17);
 
@@ -491,15 +496,14 @@ fn init_umac_datapath_runs_exact_sequence_and_preserves_host_reo_regs() {
         Some(0x8000_6400)
     );
 
-    // Verify REO preserved host aging bits (0x0c) + enabled REO2SW1 (bit 12), REO_CMD (bit 18), global (bit 0).
     assert_eq!(
         status.reo_gen_enable,
-        0x0000_000c | (1 << 0) | (1 << 12) | (1 << 18)
+        0x0000_000c | (1 << 0) | (1 << 12) | (1 << 17) | (1 << 20) | (1 << 21)
     );
     // Verify WBM masks.
     assert_eq!(status.wbm_link_mask, 1 << 0);
     assert_eq!(status.wbm_release_mask, 1 << 1);
-    assert_eq!(status.wbm_sw_release_mask, 1 << 1);
+    assert_eq!(status.wbm_sw_release_mask, 0x1e);
     assert_eq!(
         io.last_write(WbmController::reg(wbm_umcmn_reg::WBM_IDLE_LIST_CONTROL)),
         Some(0x0000_007d)

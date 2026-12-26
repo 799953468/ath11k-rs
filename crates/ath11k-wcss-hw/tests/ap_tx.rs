@@ -1,0 +1,324 @@
+use ath11k_wcss_hw::ap_tx::{
+    ApBss, ApTxPacket, ApTxRings, ApTxSchedule, TclExit, DATA_FRAME_BASE, DATA_TLV_BASE,
+    FRAME_CAPACITY, FW_RELEASE_BASE, TCL_EXIT_BASE, TCL_EXIT_DWORDS,
+};
+use ath11k_wcss_hw::srng_hw::{tcl, wbm};
+use ath11k_wcss_hw::umac_lmac_hw::{
+    HwCipherType, HwPeerEntry, RegIo, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+};
+use std::collections::BTreeMap;
+
+const AP: [u8; 6] = [2, 0, 0, 0, 0, 1];
+const STA: [u8; 6] = [2, 0, 0, 0, 0, 2];
+const BSS: ApBss = ApBss {
+    vdev_id: 3,
+    bssid: AP,
+    privacy: true,
+};
+const SCHEDULE: ApTxSchedule = ApTxSchedule {
+    tlv_paddr: DATA_TLV_BASE,
+    frame_paddr: DATA_FRAME_BASE,
+    ppdu_id: 17,
+    mac_id: 1,
+    ring_idx: 9,
+    seq_num: 0x123,
+    chain_mask: 1,
+    power_half_dbm: 20,
+};
+
+fn exit(msdu: &[u8], encap: u32) -> TclExit {
+    let mut words = [0u32; TCL_EXIT_DWORDS];
+    words[0] = 0x6724_2000;
+    words[1] = (0x12345 << 11) | (4 << 8);
+    words[2] = (4 << 27) | (encap << 17) | (2 << 10) | (3 << 2) | 1;
+    words[25] = (msdu.len() as u32) << 9 | (1 << 30);
+    TclExit { words }
+}
+
+fn ethernet(ra: [u8; 6], protocol: u16, bytes: &[u8]) -> Vec<u8> {
+    let mut msdu = ra.to_vec();
+    msdu.extend(AP);
+    msdu.extend(protocol.to_be_bytes());
+    msdu.extend(bytes);
+    msdu
+}
+
+fn associated() -> HwPeerEntry {
+    let mut peer = HwPeerEntry::new_open(STA, 3, 7, 0, 0);
+    peer.flags |= HwPeerEntry::FLAG_ASSOCIATED;
+    peer
+}
+
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+#[test]
+fn eapol_precedes_port_authorization_and_ordinary_traffic_requires_an_active_ptk() {
+    let mut frame = [0; FRAME_CAPACITY];
+    let mut tlvs = [0; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let mut peer = associated();
+    let eapol = ethernet(STA, 0x888e, &[2, 3, 0, 2, 2, 0]);
+    let packet = ApTxPacket::parse(BSS, &exit(&eapol, 2), &eapol).unwrap();
+    let (_, n) = packet
+        .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+        .unwrap();
+    assert_eq!(&frame[..2], &[8, 2]);
+    assert_eq!(
+        &frame[24..n],
+        &[0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e, 2, 3, 0, 2, 2, 0]
+    );
+    assert_eq!(word(&tlvs, 0x214), 0x70);
+    assert_eq!(peer.tx_pn, [0; 8]);
+    let ip = ethernet(STA, 0x0800, &[1; 50]);
+    let data = ApTxPacket::parse(BSS, &exit(&ip, 2), &ip).unwrap();
+    assert!(data
+        .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+        .is_err());
+    assert!(peer.apply_linux_key(4, 0, true, &[0x5a; 16], [0; 8]));
+    assert!(data
+        .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+        .is_err());
+    peer.set_authorized(true);
+    let (_, n) = data
+        .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+        .unwrap();
+    assert_eq!(n, 26 + 8 + 8 + 50 + 8);
+    assert_eq!(&frame[..2], &[0x88, 0x42]);
+    assert_eq!(&frame[4..10], &STA);
+    assert_eq!(&frame[10..16], &AP);
+    assert_eq!(&frame[22..26], &[0x30, 0x12, 4, 0]);
+    assert_eq!(&frame[26..34], &[1, 0, 0, 0x20, 0, 0, 0, 0]);
+    assert_eq!(word(&tlvs, 0x214), (7 << 16) | 0x60);
+    assert_eq!(&tlvs[0x218..0x228], &[0x5a; 16]);
+    assert_eq!(word(&tlvs, 0x27c), 0x0004_4288);
+    assert_eq!(word(&tlvs, 0x3c8) >> 31, 0);
+    assert_eq!(word(&tlvs, 0x3cc), 1);
+    assert_eq!(u64::from_le_bytes(peer.tx_pn), 2);
+    assert!(peer.apply_linux_key(4, 0, true, &[0x5a; 16], [0; 8]));
+    data.build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+        .unwrap();
+    assert_eq!(word(&tlvs, 0x3cc), 2);
+    peer.retire_pairwise_key();
+    assert!(data
+        .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+        .is_err());
+    assert_eq!(u64::from_le_bytes(peer.tx_pn), 3);
+}
+
+#[test]
+fn gtk_and_ptk_are_bound_to_bss_and_destination_with_distinct_pns() {
+    let mut frame = [0; FRAME_CAPACITY];
+    let mut tlvs = [0; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let mut sta = associated();
+    sta.set_authorized(true);
+    let mut gtk = HwPeerEntry::new_open(AP, 3, 1, 0, 0);
+    let unicast = ethernet(STA, 0x0806, &[1; 28]);
+    let broadcast = ethernet([0xff; 6], 0x0806, &[2; 28]);
+    let uc = ApTxPacket::parse(BSS, &exit(&unicast, 2), &unicast).unwrap();
+    let bc = ApTxPacket::parse(BSS, &exit(&broadcast, 2), &broadcast).unwrap();
+    for (mode, len, trailer, ty) in [
+        (4, 16, 8, HwCipherType::Ccmp128),
+        (4, 32, 16, HwCipherType::Ccmp256),
+        (9, 16, 16, HwCipherType::Gcmp128),
+        (9, 32, 16, HwCipherType::Gcmp256),
+    ] {
+        assert!(sta.apply_linux_key(mode, 0, true, &[0x32; 32][..len], [0; 8]));
+        assert!(gtk.apply_linux_key(mode, 2, false, &[0x56; 32][..len], [0; 8]));
+        assert!(bc
+            .build(SCHEDULE, Some(&mut sta), &mut frame, &mut tlvs)
+            .is_err());
+        assert!(uc
+            .build(SCHEDULE, Some(&mut gtk), &mut frame, &mut tlvs)
+            .is_err());
+        assert!(bc.build(SCHEDULE, None, &mut frame, &mut tlvs).is_err());
+        gtk.tx_pn = 0x0605_0403_0201u64.to_le_bytes();
+        let (_, size) = bc
+            .build(SCHEDULE, Some(&mut gtk), &mut frame, &mut tlvs)
+            .unwrap();
+        assert_eq!(size, 24 + 8 + 8 + 28 + trailer);
+        assert_eq!(&frame[24..32], &[1, 2, 0, 0xa0, 3, 4, 5, 6]);
+        assert_eq!(word(&tlvs, 0x214), (1 << 16) | ((ty as u32) << 4));
+        assert_eq!(word(&tlvs, 0x280), 0xa0 << 10);
+        assert_eq!(word(&tlvs, 0x3cc), 0x0403_0201);
+        assert_eq!(word(&tlvs, 0x3d0), 0x0001_0605);
+        assert_eq!(u64::from_le_bytes(sta.tx_pn), 1);
+        sta.vdev_id = 4;
+        assert!(uc
+            .build(SCHEDULE, Some(&mut sta), &mut frame, &mut tlvs)
+            .is_err());
+        sta.vdev_id = 3;
+        sta.tx_pn = ((1u64 << 48) - 1).to_le_bytes();
+        uc.build(SCHEDULE, Some(&mut sta), &mut frame, &mut tlvs)
+            .unwrap();
+        assert!(uc
+            .build(SCHEDULE, Some(&mut sta), &mut frame, &mut tlvs)
+            .is_err());
+    }
+}
+
+#[test]
+fn native_and_raw_use_the_host_header_and_reject_replayed_or_mismatched_ivs() {
+    let mut peer = associated();
+    peer.set_authorized(true);
+    assert!(peer.apply_linux_key(4, 0, true, &[0x34; 16], [0; 8]));
+    let mut frame = [0; FRAME_CAPACITY];
+    let mut tlvs = [0; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let mut msdu = vec![0; 24];
+    msdu[..2].copy_from_slice(&[8, 0x42]);
+    msdu[4..10].copy_from_slice(&STA);
+    msdu[10..16].copy_from_slice(&AP);
+    msdu[16..22].copy_from_slice(&AP);
+    msdu.extend([0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 1, 2, 3]);
+    let native = ApTxPacket::parse(BSS, &exit(&msdu, 1), &msdu).unwrap();
+    let (_, n) = native
+        .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+        .unwrap();
+    assert_eq!(&frame[34..n - 8], &msdu[24..]);
+    let mut raw = frame[..n].to_vec();
+    for (seq, key_id, valid) in [(1, 0x20, false), (2, 0x60, false), (2, 0x20, true)] {
+        raw[26] = seq;
+        raw[29] = key_id;
+        let tx = ApTxPacket::parse(BSS, &exit(&raw, 0), &raw).unwrap();
+        assert_eq!(
+            tx.build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+                .is_ok(),
+            valid
+        );
+    }
+    assert_eq!(u64::from_le_bytes(peer.tx_pn), 3);
+    msdu[10] = 0x42;
+    assert!(ApTxPacket::parse(BSS, &exit(&msdu, 1), &msdu).is_none());
+}
+
+#[test]
+fn tkip_uses_tx_mic_slot_and_wep_stops_at_iv_exhaustion() {
+    let mut peer = associated();
+    peer.set_authorized(true);
+    let msdu = ethernet(STA, 0x0806, &[1; 28]);
+    let packet = ApTxPacket::parse(BSS, &exit(&msdu, 2), &msdu).unwrap();
+    let mut frame = [0; FRAME_CAPACITY];
+    let mut tlvs = [0; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let mut key = [1; 32];
+    key[16..24].fill(2);
+    key[24..].fill(3);
+    assert!(peer.apply_linux_key(2, 0, true, &key, [0; 8]));
+    let (_, len) = packet
+        .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+        .unwrap();
+    assert_eq!(len, 26 + 8 + 8 + 28 + 12);
+    assert_eq!(&frame[26..34], &[0, 0x20, 1, 0x20, 0, 0, 0, 0]);
+    assert_eq!(&tlvs[0x228..0x230], &[0; 8]);
+    assert_eq!(&tlvs[0x230..0x238], &[2; 8]);
+    for len in [5, 13] {
+        assert!(peer.apply_linux_key(1, 1, true, &key[..len], [0; 8]));
+        peer.tx_pn = 0xff_ffffu64.to_le_bytes();
+        packet
+            .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+            .unwrap();
+        assert_eq!(&frame[26..30], &[0xff, 0xff, 0xff, 0x40]);
+        assert!(packet
+            .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+            .is_err());
+    }
+}
+
+#[test]
+fn ipv4_and_odd_length_udp_partial_checksums_complete_before_encryption() {
+    let ip = [
+        0x45, 0, 0, 31, 0, 0, 0x40, 0, 64, 17, 0, 0, 192, 168, 1, 1, 192, 168, 1, 2, 4, 210, 22,
+        46, 0, 11, 0x83, 0x70, b'a', b'b', b'c',
+    ];
+    let msdu = ethernet(STA, 0x0800, &ip);
+    let mut descriptor = exit(&msdu, 2);
+    descriptor.words[25] |= 0x1f << 25;
+    let packet = ApTxPacket::parse(BSS, &descriptor, &msdu).unwrap();
+    let mut peer = associated();
+    peer.set_authorized(true);
+    assert!(peer.apply_linux_key(4, 0, true, &[1; 16], [0; 8]));
+    let mut frame = [0; FRAME_CAPACITY];
+    let mut tlvs = [0; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    packet
+        .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+        .unwrap();
+    assert_eq!(&frame[52..54], &[0xb7, 0x7a]);
+    assert_eq!(&frame[68..70], &[0x9d, 0x21]);
+    let short = ethernet(STA, 0x0800, &ip[..19]);
+    descriptor.words[25] = (short.len() as u32) << 9 | (0x1f << 25);
+    let truncated = ApTxPacket::parse(BSS, &descriptor, &short).unwrap();
+    assert!(truncated
+        .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
+        .is_err());
+    assert_eq!(u64::from_le_bytes(peer.tx_pn), 2);
+}
+
+#[derive(Default)]
+struct Bus(BTreeMap<u32, u32>);
+
+impl RegIo for Bus {
+    fn read32(&self, address: u32) -> u32 {
+        self.0.get(&address).copied().unwrap_or(0)
+    }
+
+    fn write32(&mut self, address: u32, value: u32) {
+        self.0.insert(address, value);
+    }
+}
+
+#[test]
+fn tcl_to_fw_to_wbm_wraps_with_backpressure_and_one_completion_per_buffer() {
+    let mut io = Bus::default();
+    let mut rings = ApTxRings::new();
+    io.write32(tcl::BASE + 0x14, 6);
+    io.write32(wbm::BASE + 4, 0x22);
+    rings.init(&mut io);
+    assert_eq!(io.read32(tcl::BASE + 0x14) & 6, 0);
+    assert_eq!(io.read32(tcl::BASE + 0x28) & 2, 2);
+    assert_eq!(io.read32(wbm::BASE + 4), 0x32);
+    assert_eq!(io.read32(tcl::BASE + 0x7d8), 46);
+    assert_eq!(io.read32(wbm::BASE + 0x238), 8);
+    assert!(rings.front(&io).is_none());
+    for i in 0..130u32 {
+        let descriptor = exit(&[1; 100], 1);
+        let slot = TCL_EXIT_BASE + (i % 32) * 46 * 4;
+        for (offset, value) in descriptor.words.iter().enumerate() {
+            io.write32(slot + 4 * offset as u32, *value);
+        }
+        let cookie = (i << 11) | (4 << 8);
+        io.write32(slot + 4, cookie);
+        let head = ((i + 1) % 32) * 46;
+        io.write32(tcl::TCL2FW.r2_hp_phys(), head);
+        let current = rings.front(&io).unwrap();
+        assert_eq!(current.host_buffer(), Some((0x6724_2000, 100)));
+        assert_eq!(current.words[1], cookie);
+        let release = FW_RELEASE_BASE + (i % 64) * 32;
+        let next = ((i + 1) % 64) * 8;
+        io.write32(wbm::FW2WBM_RELEASE.r2_tp_phys(), next);
+        assert!(!rings.finish(&mut io, true, 7));
+        assert_eq!(io.read32(tcl::TCL2FW.r2_tp_phys()), (i % 32) * 46);
+        io.write32(wbm::FW2WBM_RELEASE.r2_tp_phys(), (i % 64) * 8);
+        assert!(rings.finish(&mut io, i % 2 == 0, 7));
+        assert!(!rings.finish(&mut io, false, 7));
+        assert_eq!(io.read32(release + 4), cookie);
+        assert_eq!(io.read32(release + 8), 3 | ((i % 2) << 9));
+        assert_eq!(io.read32(release + 16), 7 | (1 << 21));
+        assert_eq!(io.read32(tcl::TCL2FW.r2_tp_phys()), head);
+        assert_eq!(io.read32(wbm::FW2WBM_RELEASE.r2_hp_phys()), next);
+    }
+}
+
+#[test]
+fn invalid_dma_and_malformed_eapol_are_rejected() {
+    let mut desc = exit(&[0; 88], 2);
+    for addr in [0, 0x4b95_4000, 0x7fff_fffe, 0xffff_fff0] {
+        desc.words[0] = addr;
+        assert!(desc.host_buffer().is_none());
+    }
+    desc.words[0] = 0x6710_0000;
+    desc.words[2] |= 1 << 16;
+    assert!(desc.host_buffer().is_none());
+    let truncated = ethernet(STA, 0x888e, &[2, 3, 0, 30, 1]);
+    assert!(ApTxPacket::parse(BSS, &exit(&truncated, 2), &truncated).is_none());
+    let group = ethernet([0xff; 6], 0x888e, &[2, 1, 0, 0]);
+    assert!(ApTxPacket::parse(BSS, &exit(&group, 2), &group).is_none());
+}

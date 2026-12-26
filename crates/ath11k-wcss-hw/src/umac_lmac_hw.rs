@@ -142,25 +142,27 @@ pub mod reo_reg {
     pub const HOST_AGING_THRESHOLD_IX_3: u32 = 0x0570;
 
     /// `(BASE_MSB offset, REO_GEN_ENABLE bit)` pairs scanned by Q6 at `0x4b365814..0x4b365a7c`.
-    pub const RING_ENABLE_MAP: [(u32, u32); 14] = [
-        (0x0038, 1 << 8),  // RXDMA2REO0 / SW2REO0
+    pub const RING_ENABLE_MAP: [(u32, u32); 15] = [
+        (0x0038, 1 << 8),  // RXDMA2REO0
         (0x0090, 1 << 9),  // RXDMA2REO1
         (0x00e8, 1 << 10), // RXDMA2REO2
-        (0x0140, 1 << 11), // REO2WBM
+        (0x0140, 1 << 11), // WBM2REO_LINK
         (0x02a0, 1 << 12), // REO2SW1
         (0x02f8, 1 << 13), // REO2SW2
         (0x0350, 1 << 14), // REO2SW3
         (0x03a8, 1 << 15), // REO2SW4
-        (0x0400, 1 << 16), // REO_EXCEPTION
-        (0x0458, 1 << 17), // SW2REO_REINJECT
-        (0x04b0, 1 << 18), // REO_CMD
+        (0x0458, 1 << 16), // REO2FW
+        (0x0400, 1 << 17), // REO2TCL / host exception
+        (0x04b0, 1 << 18), // REO_RELEASE
         (0x0508, 1 << 19), // REO_STATUS
-        (0x0198, 1 << 20), // REO2FW
-        (0x01f0, 1 << 21), // REO2TCL
+        (0x0198, 1 << 20), // REO_CMD
+        (0x01f0, 1 << 21), // SW2REO_REINJECT
+        (0x0248, 1 << 22), // SW2REO1
     ];
 
     pub const GEN_ENABLE_GLOBAL_BIT: u32 = 1 << 0;
     pub const RING_SIZE_MSB_MASK: u32 = 0x00ff_ff00;
+    pub const DEST_RING_SIZE_MSB_MASK: u32 = 0x0fff_ff00;
 }
 
 /// `UMAC_WBM_REG` (`0x0ca3_4000`) & `UMAC_MAC_UMCMN_REG` (`0x0ca4_0000`) register offsets.
@@ -385,16 +387,19 @@ impl ReoController {
         reo_reg::BASE + offset
     }
 
-    /// Scan all configured REO rings (`BASE_MSB[23:8] != 0`) and enable their corresponding
-    /// bits (`bits 8..21`) plus bit 0 (`GLOBAL_ENABLE`) in `REO+0x0000`, preserving any
-    /// host-programmed bits (such as aging bits 2 & 3).
+    /// Preserve host aging, fragment routing and PN checking when enabling rings.
     pub fn enable_configured_rings<IO: RegIo>(&self, io: &mut IO) -> u32 {
         let mut gen_en = io.read32(Self::reg(reo_reg::GEN_ENABLE)) & 0x7fff_ffff;
         let mut i = 0usize;
         while i < reo_reg::RING_ENABLE_MAP.len() {
             let (msb_off, en_bit) = reo_reg::RING_ENABLE_MAP[i];
             let msb = io.read32(Self::reg(msb_off));
-            if (msb & reo_reg::RING_SIZE_MSB_MASK) != 0 {
+            let size_mask = if (0x02a0..=0x0400).contains(&msb_off) {
+                reo_reg::DEST_RING_SIZE_MSB_MASK
+            } else {
+                reo_reg::RING_SIZE_MSB_MASK
+            };
+            if msb & size_mask != 0 {
                 gen_en |= en_bit;
             }
             i += 1;
@@ -464,7 +469,10 @@ impl WbmController {
         let mut k = 0usize;
         while k < wbm_umcmn_reg::SW_RELEASE_RING_ENABLE_MAP.len() {
             let (msb_off, bit) = wbm_umcmn_reg::SW_RELEASE_RING_ENABLE_MAP[k];
-            if (io.read32(Self::reg(msb_off)) & reo_reg::RING_SIZE_MSB_MASK) != 0 {
+            // WBM2SW has a 20-bit size. Linux allocates 32768 x 8 DWORDs,
+            // so reading just the low 16 bits would disable all TX completions.
+            let size_mask = if bit == 1 { 0x00ff_ff00 } else { 0x0fff_ff00 };
+            if io.read32(Self::reg(msb_off)) & size_mask != 0 {
                 sw_mask |= bit;
             }
             k += 1;
@@ -2700,23 +2708,36 @@ pub fn build_hwsch_protected_mgmt_tx(
         return Err(HwError::InvalidTxProtection);
     }
     let cmd = build_local_tx(out, params)?;
+    set_local_tx_key(out, peer, iv[3], pn);
+    Ok(cmd)
+}
+
+pub(crate) fn set_local_tx_key(out: &mut [u8], peer: &mut HwPeerEntry, key_id: u8, pn: u64) {
     let peer_tag = u32::from(peer.sw_peer_id) << 16;
     write_u32_le_buf(out, 0x214, peer_tag | (u32::from(peer.key_type) << 4));
-    out[0x218..0x238].copy_from_slice(&peer.key);
+    if peer.key_type == HwCipherType::TkipWithMic as u8 {
+        // mac80211 orders TK, TX MIC, RX MIC. TX CRYPTO reads its MIC from bits 255:192.
+        out[0x218..0x228].copy_from_slice(&peer.key[..16]);
+        out[0x230..0x238].copy_from_slice(&peer.key[16..24]);
+    } else {
+        out[0x218..0x238].copy_from_slice(&peer.key);
+    }
     write_u32_le_buf(out, 0x264, peer_tag);
     write_u32_le_buf(out, 0x270, RAW_MGMT_MASK | (1 << 16));
-    write_u32_le_buf(out, 0x280, u32::from(iv[3]) << 10);
+    write_u32_le_buf(out, 0x280, u32::from(key_id) << 10);
     write_u32_le_buf(out, 0x3cc, pn as u32);
     write_u32_le_buf(out, 0x3d0, (1 << 16) | (pn >> 32) as u32);
     // Consume the PN before publishing the command, including on submit errors.
     peer.tx_pn = (pn + 1).to_le_bytes();
-    Ok(cmd)
 }
 
 // Keep More Data and Protected from the original RAW frame control.
 const RAW_MGMT_MASK: u32 = 0x0020_a487 | (1 << 5) | (1 << 6);
 
-fn build_local_tx(out: &mut [u8], params: &HwschTxFrameParams) -> Result<HwschSchedulerCmd> {
+pub(crate) fn build_local_tx(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+) -> Result<HwschSchedulerCmd> {
     if out.len() < HWSCH_CMD_TYPE2_TLV_BUF_SIZE {
         return Err(HwError::InvalidLength {
             expected: HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
@@ -4883,6 +4904,7 @@ impl HwPeerEntry {
     pub const FLAG_AUTHORIZED: u8 = 1 << 4;
     pub const FLAG_USE_4ADDR: u8 = 1 << 5;
     pub const FLAG_PTK_RETIRED: u8 = 1 << 6;
+    pub const FLAG_ASSOCIATED: u8 = 1 << 7;
 
     /// Remove the previous association's PTK from hardware. Keep the CPU copy
     /// until DEL_KEY or replacement so a repeated install cannot reopen the port.

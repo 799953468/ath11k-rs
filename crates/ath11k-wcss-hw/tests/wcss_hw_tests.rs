@@ -140,6 +140,10 @@ fn srng_lmac_phy_rfa_and_m3_ipc_addresses_match_q6_elf() {
     assert_eq!(reo::REO2SW1.r2_hp_phys(), 0x0ca3_b038);
     assert_eq!(reo::REO2SW4.r0_base_lsb_phys(), 0x0ca3_83a4);
     assert_eq!(reo::REO2SW4.r2_tp_phys(), 0x0ca3_b054);
+    assert_eq!(reo::REO_CMD.r0_base_lsb_phys(), 0x0ca3_8194);
+    assert_eq!(reo::REO_CMD.r2_hp_phys(), 0x0ca3_b020);
+    assert_eq!(reo::REO_REINJECT.r0_base_lsb_phys(), 0x0ca3_81ec);
+    assert_eq!(reo::REO_REINJECT.r2_hp_phys(), 0x0ca3_b028);
     assert_eq!(reo::REO_STATUS.r0_base_lsb_phys(), 0x0ca3_8504);
     assert_eq!(reo::REO_STATUS.r2_tp_phys(), 0x0ca3_b074);
 

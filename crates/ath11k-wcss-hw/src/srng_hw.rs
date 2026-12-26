@@ -171,8 +171,8 @@ pub mod reo {
     pub const REO2SW3_BASE_LSB: u32 = REO2SW1_BASE_LSB + 2 * SRNG_R0_RING_STRIDE;
     pub const REO2SW4_BASE_LSB: u32 = REO2SW1_BASE_LSB + 3 * SRNG_R0_RING_STRIDE;
     pub const REO_EXCEPTION_BASE_LSB: u32 = 0x03fc;
-    pub const SW2REO_REINJECT_BASE_LSB: u32 = 0x0454;
-    pub const REO_CMD_BASE_LSB: u32 = 0x04ac;
+    pub const SW2REO_REINJECT_BASE_LSB: u32 = 0x01ec;
+    pub const REO_CMD_BASE_LSB: u32 = 0x0194;
     pub const REO_STATUS_BASE_LSB: u32 = 0x0504;
 
     pub const REO2SW1_HP: u32 = 0x3038;
@@ -180,8 +180,8 @@ pub mod reo {
     pub const REO2SW3_HP: u32 = REO2SW1_HP + 2 * SRNG_R2_RING_STRIDE;
     pub const REO2SW4_HP: u32 = REO2SW1_HP + 3 * SRNG_R2_RING_STRIDE;
     pub const REO_EXCEPTION_HP: u32 = 0x3058;
-    pub const SW2REO_REINJECT_HP: u32 = 0x3060;
-    pub const REO_CMD_HP: u32 = 0x3068;
+    pub const SW2REO_REINJECT_HP: u32 = 0x3028;
+    pub const REO_CMD_HP: u32 = 0x3020;
     pub const REO_STATUS_HP: u32 = 0x3070;
 
     pub const REO2SW1: SrngRingMmio =
