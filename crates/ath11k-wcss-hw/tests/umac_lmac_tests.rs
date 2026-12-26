@@ -812,6 +812,94 @@ fn pdg_fes_builder_and_rxdma_htt_setup() {
 }
 
 #[test]
+fn protected_management_tx_uses_the_client_ptk_and_mac80211_extiv() {
+    use ath11k_wcss_hw::umac_lmac_hw::build_hwsch_protected_mgmt_tx;
+
+    let mut buf = [0; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let mut params = HwschTxFrameParams {
+        tlv_base_paddr: 0x4b96_a000,
+        frame_paddr: 0x4b96_0000,
+        frame_len_no_fcs: 50,
+        ppdu_id: 9,
+        ring_idx: 9,
+        mac_id: 1,
+        vdev_id: 1,
+        is_5ghz: false,
+        is_beacon: false,
+        no_ack: false,
+        frame_ctl: 0x40c0,
+        seq_num: 123,
+        ra_mac: [2, 1, 2, 3, 4, 5],
+        ta_mac: [2, 5, 4, 3, 2, 1],
+        tx_chain_mask: 1,
+        tx_power_half_dbm: 20,
+    };
+    let iv = [1, 2, 0, 0x60, 3, 4, 5, 6];
+    assert!(build_hwsch_cmd_type2_tx(&mut buf, &params).is_err());
+
+    for (cipher, len, hal, mic) in [
+        (4, 16, 6, 8),
+        (4, 32, 8, 16),
+        (9, 16, 9, 16),
+        (9, 32, 10, 16),
+    ] {
+        let mut peer = HwPeerEntry::new_open(params.ra_mac, 1, 17, 16, 0);
+        let key = [0xa5; 32];
+        assert!(peer.apply_linux_key(cipher, 1, true, &key[..len], [0; 8]));
+        params.frame_len_no_fcs = 24 + 8 + 2 + mic;
+        build_hwsch_protected_mgmt_tx(&mut buf, &params, &mut peer, iv).unwrap();
+        let word = |off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        assert_eq!(word(0x214), (17 << 16) | (hal << 4));
+        assert_eq!(&buf[0x218..0x238], &peer.key);
+        assert_eq!(word(0x264), 17 << 16);
+        assert_eq!(word(0x270) & 0x10040, 0x10040);
+        assert_eq!(word(0x280), 0x60 << 10);
+        assert_eq!(word(0x3cc), 0x0403_0201);
+        assert_eq!(word(0x3d0), 0x0001_0605);
+        assert_eq!(
+            word(0x3c8) >> 4 & 0x3fff,
+            u32::from(params.frame_len_no_fcs) + 4
+        );
+        assert_eq!(word(0x3c8) >> 31, 0);
+        assert_eq!(u64::from_le_bytes(peer.tx_pn), 0x0605_0403_0202);
+        assert!(build_hwsch_protected_mgmt_tx(&mut buf, &params, &mut peer, iv).is_err());
+    }
+
+    let mut peer = HwPeerEntry::new_open(params.ra_mac, 1, 17, 16, 0);
+    assert!(peer.apply_linux_key(9, 1, true, &[0x12; 16], [0; 8]));
+    for bad in [
+        HwschTxFrameParams {
+            frame_len_no_fcs: 49,
+            ..params
+        },
+        HwschTxFrameParams {
+            vdev_id: 0,
+            ..params
+        },
+        HwschTxFrameParams {
+            ra_mac: [2; 6],
+            ..params
+        },
+        HwschTxFrameParams {
+            frame_ctl: 0x40b0,
+            ..params
+        },
+        HwschTxFrameParams {
+            frame_ctl: 0x00c0,
+            ..params
+        },
+    ] {
+        assert!(build_hwsch_protected_mgmt_tx(&mut buf, &bad, &mut peer, iv).is_err());
+    }
+    let mut wrong_iv = iv;
+    wrong_iv[3] = 0x20;
+    assert!(build_hwsch_protected_mgmt_tx(&mut buf, &params, &mut peer, wrong_iv).is_err());
+    peer.retire_pairwise_key();
+    assert!(build_hwsch_protected_mgmt_tx(&mut buf, &params, &mut peer, iv).is_err());
+    assert_eq!(u64::from_le_bytes(peer.tx_pn), 1);
+}
+
+#[test]
 fn mgmt_tx_requires_the_entire_frame_and_excludes_padding() {
     use ath11k_wcss_hw::umac_lmac_hw::{mgmt_frame_source, MgmtFrameSource};
 
@@ -986,8 +1074,8 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     };
     let cmd = build_hwsch_cmd_type2_tx(&mut tlv_buf, &params).expect("build cmd_type=2");
     assert_eq!(cmd.tlv_chain_paddr_lo, 0x4b96_a000);
-    assert_ne!(cmd.flags0 & (1 << 22), 0); // tlv_valid
-    assert_ne!(cmd.flags1 & (1 << 6), 0); // no_ack / bcast
+    assert_eq!(cmd.flags0, 1 << 22);
+    assert_eq!(cmd.flags1, 0x3fff_0080);
                                           // Check leading 0x07b & trailing 0x183 TLV headers
     let hdr_start = u32::from_le_bytes([tlv_buf[0], tlv_buf[1], tlv_buf[2], tlv_buf[3]]);
     assert_eq!(hdr_start, hw_tlv_header(0x07b, 0x047c, 0));
@@ -1015,6 +1103,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     // `TX_MSDU_LINK` over MXI instead of stalling on TQM (`+0x4040 = 0x0013`).
     assert_eq!(read_u32(0x01c), 0x0000_0000);
     assert_eq!(read_u32(0x020), 0x0000_4101);
+    assert_eq!(read_u32(0x040), 0x0010_ffff);
     assert_eq!(read_u32(0x044), 0xffff_ffff);
     assert_eq!(read_u32(0x048), 0xffff_0000);
     assert_eq!(read_u32(0x04c), 0xffff_ffff);
@@ -1023,17 +1112,18 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(read_u32(0x058), 0x0001_0000);
     assert_eq!(read_u32(0x05c), 0x0001_0000);
     // Verify `0.5tx18`/`0.5tx24` BW20 DATA PPDU rate/power/chain-mask block (`+0x0e4..+0x0f0`, `+0x124`)
-    assert_eq!(read_u32(0x0e4), 0x8000_001e); // bit[31] (stock 0x4b1b02c8) | pkt_type=0 (11a) << 25 | chain_mask(0x0f) << 1
+    assert_eq!(read_u32(0x0e4), 0x0000_001e);
     assert_eq!(read_u32(0x0e8), 1u32 | (40u32 << 3) | (0x0fu32 << 19));
     assert_eq!(read_u32(0x0ec), (40u32 << 8) | (40u32 << 24));
     assert_eq!(read_u32(0x0f0), 0x0fu32 << 8);
     assert_eq!(read_u32(0x124), 0x0000_0030); // 11a OFDM 6M extra flags
-    assert_eq!(read_u32(0x17c), 0x0200_0500); // num_users=1 << 25 | bit[10] | bit[8] | no-ack
-    assert_eq!(read_u32(0x180), 0x0000_0040); // ppdu_allow_bw20 = bit[6] (`0x4b1b0300`)
+    assert_eq!(read_u32(0x17c), 0);
+    assert_eq!(read_u32(0x180), 0x1040);
+    assert_eq!(read_u32(0x184), 0x001c_0018);
     assert_eq!(read_u32(0x194), (0x0fu32 << 24) | (40u32 << 8)); // nss=0 (bits[6:4])!
     assert_eq!(read_u32(0x19c), 0x0000_1000);
-    assert_eq!(read_u32(0x1f0), 0x0000_02c0);
-    assert_eq!(read_u32(0x1f8), 0x0000_0001); // user_bitmap_lo = user 0
+    assert_eq!(read_u32(0x1f0), 0);
+    assert_eq!(read_u32(0x1f8), 0);
 
     // Type 2 uses an inline MPDU_INFO followed by a single-MPDU bitmap.
     assert_eq!(read_u32(0x030), hw_tlv_header(0x06d, 8, 0));
@@ -1044,10 +1134,11 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(read_u32(0x210), 0x5455_5274);
     assert_eq!(read_u32(0x214), 0x0000_0070); // key_type = 7 (NO_CIPHER, stock 0x4b1ae2c4)
     assert_eq!(read_u32(0x240), 0x0020_0000);
-    assert_eq!(read_u32(0x250), 0x0010_0000);
+    assert_eq!(read_u32(0x250), 124);
+    assert_eq!(read_u32(0x254), 124);
     assert_eq!(read_u32(0x25c), 0x0640_0001);
     assert_eq!(read_u32(0x260), 0x0003_0003);
-    assert_eq!(read_u32(0x270), 0x02a0_a487);
+    assert_eq!(read_u32(0x270), 0x0020_a4e7);
     assert_eq!(read_u32(0x2a8), 0x0000_0041);
     assert_eq!(read_u32(0x2ac), 0x0000_000c);
     assert_eq!(read_u32(0x2b8), 0x0008_ffff);
@@ -1081,6 +1172,28 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
         (120u32 << 3) | (1u32 << 1)
     );
     assert_eq!(read_u32(HWSCH_CMD_TYPE2_MSDU_LINK_OFF + 0x18), 0x0000_0000);
+    assert_eq!(read_u32(HWSCH_CMD_TYPE2_MSDU_LINK_OFF + 0x10), 1 << 29);
+
+    let unicast = HwschTxFrameParams {
+        is_5ghz: false,
+        is_beacon: false,
+        no_ack: false,
+        vdev_id: 1,
+        frame_ctl: 0x00b0,
+        ra_mac: [2; 6],
+        tx_chain_mask: 1,
+        ..params
+    };
+    let cmd = build_hwsch_cmd_type2_tx(&mut tlv_buf, &unicast).unwrap();
+    let word = |off: usize| u32::from_le_bytes(tlv_buf[off..off + 4].try_into().unwrap());
+    assert_eq!(cmd.flags1, 0x3fff_0000);
+    assert_eq!(word(0x01c), 1 << 19);
+    assert_eq!(word(0x0e4), 0x0200_0002);
+    assert_eq!(word(0x124), 0x31);
+    assert_eq!(word(0x17c), 1 << 3);
+    assert_eq!(word(0x180), 0x40);
+    assert_eq!(word(0x184), 0);
+    assert_eq!(word(0x260), 0x0003_0003);
 
     // Verify `TxPcuController::configure_ota_tx_single_chain` & `read_tx_pipeline_xray` (`0.5tx11`/`0.5tx13`/`0.5tx26`).
     let mut tx_io = MockRegIo::new();

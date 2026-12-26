@@ -583,9 +583,9 @@ mod ipq8074_impl {
     };
     #[cfg(feature = "experimental_ota_tx_1chain")]
     use ath11k_wcss_hw::umac_lmac_hw::{
-        build_hwsch_cmd_type2_tx, drain_hwsch_aux_status_srng, drain_hwsch_status_ring_events,
-        HwschAuxStatusEntry, HwschController, HwschSchedulerCmd, HwschTxFrameParams, TsfTimerId,
-        TxPcuController, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+        build_hwsch_cmd_type2_tx, build_hwsch_protected_mgmt_tx, drain_hwsch_aux_status_srng,
+        drain_hwsch_status_ring_events, HwschAuxStatusEntry, HwschController, HwschSchedulerCmd,
+        HwschTxFrameParams, TsfTimerId, TxPcuController, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
     };
 
     use crate::boot_asm;
@@ -1693,6 +1693,7 @@ mod ipq8074_impl {
                 }
             } else if st.pending_mgmt.map(|entry| entry.schedule_id) == Some(schedule_id) {
                 if let Some(entry) = st.pending_mgmt.take() {
+                    zero_ddr(mgmt_tlv_paddr(mac_idx), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
                     // A timed-out command has already returned its host descriptor.
                     if entry.age_ticks >= MGMT_TX_TIMEOUT_TICKS {
                         return;
@@ -1751,6 +1752,7 @@ mod ipq8074_impl {
         seq_num: u16,
         ra_mac: [u8; 6],
         ta_mac: [u8; 6],
+        protection: Option<(u16, [u8; 8])>,
     ) -> Option<u32> {
         let is_5ghz = mac_idx == 0;
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
@@ -1785,13 +1787,25 @@ mod ipq8074_impl {
         };
 
         let mut local_tlv = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
-        let cmd = match build_hwsch_cmd_type2_tx(&mut local_tlv, &params) {
-            Ok(c) => c,
-            Err(_) => {
+        let cmd = if let Some((id, iv)) = protection {
+            let slot = usize::from(id);
+            if slot == 0 || slot > crate::htc_wmi_htt::MAX_PEERS {
                 return None;
             }
+            // SAFETY: the WMI worker owns the peer table. No other command
+            // can delete this key or reserve its next PN during construction.
+            let peer = unsafe { &mut super::PEER_KEYS[slot] };
+            build_hwsch_protected_mgmt_tx(&mut local_tlv, &params, peer, iv).ok()?
+        } else {
+            build_hwsch_cmd_type2_tx(&mut local_tlv, &params).ok()?
         };
         copy_to_ddr(tlv_paddr, &local_tlv);
+        if protection.is_some() {
+            for byte in &mut local_tlv[0x218..0x238] {
+                // SAFETY: these bytes are the local TX_PEER_ENTRY key copy.
+                unsafe { ptr::write_volatile(byte, 0) };
+            }
+        }
 
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
@@ -1815,14 +1829,19 @@ mod ipq8074_impl {
                 st.bcn_seq = st.bcn_seq.wrapping_add(1) & 0x0fff;
                 st.bcn_submitted = st.bcn_submitted.wrapping_add(1);
             } else {
-                submit_hwsch_cmd(
+                if submit_hwsch_cmd(
                     io,
                     mac_idx,
                     ring_idx,
                     mgmt_cmd_ring_paddr(mac_idx),
                     &mut st.hwsch_mgmt_hp,
                     &cmd,
-                )?;
+                )
+                .is_none()
+                {
+                    zero_ddr(tlv_paddr, HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
+                    return None;
+                }
             }
             if let Some(snapshot) = before {
                 st.first_tx_dma = Some((snapshot, txpcu.read_tx_pipeline_xray(io).0));
@@ -2004,6 +2023,7 @@ mod ipq8074_impl {
             st.bcn_active = false;
             st.pending_bcn = None;
             if let Some(entry) = st.pending_mgmt.take() {
+                zero_ddr(mgmt_tlv_paddr(mac_idx), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
                 if entry.age_ticks < MGMT_TX_TIMEOUT_TICKS {
                     g.complete_mgmt(mac_idx, entry, 1);
                 }
@@ -2063,9 +2083,9 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx53 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx54 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx123 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx124 m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")
@@ -2902,7 +2922,7 @@ mod ipq8074_impl {
         paddr_hi: u32,
         frame_len: usize,
         inline_bytes: &[u8],
-    ) -> Option<(u32, [u8; 24])> {
+    ) -> Option<(u32, [u8; 36])> {
         use ath11k_wcss_hw::umac_lmac_hw::{mgmt_frame_source, MgmtFrameSource};
 
         let paddr = u64::from(paddr_lo) | (u64::from(paddr_hi) << 32);
@@ -2917,10 +2937,11 @@ mod ipq8074_impl {
         };
         let dst_paddr = MGMT_TX_MULTI_SLOT_DDR_BASE
             + ((mac_idx * MGMT_TX_SLOTS_PER_MAC + slot) as u32) * MGMT_TX_SLOT_STRIDE;
-        let mut hdr24 = [0u8; 24];
+        let mut prefix = [0u8; 36];
+        let prefix_len = prefix.len().min(frame_len);
         match source {
             MgmtFrameSource::Inline(frame) => {
-                hdr24.copy_from_slice(&frame[..24]);
+                prefix[..prefix_len].copy_from_slice(&frame[..prefix_len]);
                 copy_to_ddr(dst_paddr, frame);
             }
             MgmtFrameSource::HostDdr(address) => {
@@ -2931,14 +2952,14 @@ mod ipq8074_impl {
                     unsafe {
                         ptr::write_volatile((dst_paddr as usize + offset) as *mut u8, byte);
                     }
-                    if offset < hdr24.len() {
-                        hdr24[offset] = byte;
+                    if offset < prefix.len() {
+                        prefix[offset] = byte;
                     }
                 }
                 smem::mem_barrier();
             }
         }
-        Some((dst_paddr, hdr24))
+        Some((dst_paddr, prefix))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2951,6 +2972,7 @@ mod ipq8074_impl {
         paddr_hi: u32,
         frame_len: usize,
         inline_bytes: &[u8],
+        _pmf_peer: Option<u16>,
     ) -> bool {
         let mac_idx = pdev_to_mac_idx(pdev_id);
         #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -2966,22 +2988,40 @@ mod ipq8074_impl {
                 return false;
             }
         }
-        let Some((frame_paddr, hdr24)) =
+        let Some((frame_paddr, prefix)) =
             stage_mgmt_tx_frame(mac_idx, paddr_lo, paddr_hi, frame_len, inline_bytes)
         else {
             return false;
         };
         #[cfg(feature = "experimental_ota_tx_1chain")]
         {
-            let frame_ctl = u16::from_le_bytes([hdr24[0], hdr24[1]]);
+            let frame_ctl = u16::from_le_bytes([prefix[0], prefix[1]]);
             let mut ra_mac = [0u8; 6];
             let mut ta_mac = [0u8; 6];
-            ra_mac.copy_from_slice(&hdr24[4..10]);
-            ta_mac.copy_from_slice(&hdr24[10..16]);
-            let seq_ctl = u16::from_le_bytes([hdr24[22], hdr24[23]]);
+            ra_mac.copy_from_slice(&prefix[4..10]);
+            ta_mac.copy_from_slice(&prefix[10..16]);
+            let seq_ctl = u16::from_le_bytes([prefix[22], prefix[23]]);
             let seq_num = (seq_ctl >> 4) & 0x0fff;
             let no_ack = (ra_mac[0] & 0x01) != 0;
 
+            let protection = if frame_ctl & 0x4000 != 0 {
+                let Some(peer_id) = _pmf_peer else {
+                    return false;
+                };
+                let offset = if frame_ctl & 0x8000 != 0 { 28 } else { 24 };
+                let end = offset + 8;
+                // Validate the bytes actually staged for TX against the WMI preview.
+                if inline_bytes.get(..end) != Some(&prefix[..end]) {
+                    return false;
+                }
+                let mut iv = [0u8; 8];
+                iv.copy_from_slice(&prefix[offset..end]);
+                Some((peer_id, iv))
+            } else if _pmf_peer.is_some() {
+                return false;
+            } else {
+                None
+            };
             let mut io = PhysMmio;
             if let Some(schedule_id) = submit_1chain_cmd_type2_frame(
                 &mut io,
@@ -2997,6 +3037,7 @@ mod ipq8074_impl {
                 seq_num,
                 ra_mac,
                 ta_mac,
+                protection,
             ) {
                 // SAFETY: Only one Ring 9 TLV chain is available per MAC on Q6 T0.
                 unsafe {
@@ -3014,7 +3055,7 @@ mod ipq8074_impl {
         }
         #[cfg(not(feature = "experimental_ota_tx_1chain"))]
         {
-            let _ = (vdev_id, desc_id, reply_eid, frame_paddr, hdr24);
+            let _ = (vdev_id, desc_id, reply_eid, frame_paddr, prefix);
             false
         }
     }
@@ -3239,6 +3280,7 @@ mod ipq8074_impl {
                                     st.bcn_seq,
                                     [0xff; 6],
                                     st.mac_addr,
+                                    None,
                                 );
                             }
                         }
@@ -5861,7 +5903,12 @@ pub fn on_mgmt_tx(
     paddr_hi: u32,
     frame_len: usize,
     inline_bytes: &[u8],
+    _pmf_peer: Option<u16>,
 ) -> bool {
+    #[cfg(not(feature = "experimental_ota_tx_1chain"))]
+    if _pmf_peer.is_some() {
+        return false;
+    }
     #[cfg(feature = "ipq8074")]
     {
         ipq8074_impl::on_mgmt_tx(
@@ -5873,6 +5920,8 @@ pub fn on_mgmt_tx(
             paddr_hi,
             frame_len,
             inline_bytes,
+            #[cfg(all(feature = "safe_passive_rx", not(feature = "experimental_ota_rf")))]
+            _pmf_peer,
         )
     }
     #[cfg(feature = "ipq6018")]

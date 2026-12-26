@@ -2625,9 +2625,9 @@ pub const fn decode_hw_tlv_header(hdr: u32) -> (u16, u16, u8) {
 pub struct HwschSchedulerCmd {
     /// `+0x00`: `schedule_id` (`ppdu_id | ring_idx<<8 | sub_type<<13 | mac_id<<15 | vdev<<17`).
     pub schedule_id: u32,
-    /// `+0x04`: `flags0` (`bit[22] = 1` tlv_valid, `bits[1:0]` force_mode).
+    /// `+0x04`: FES control mode, MPDU source and backoff / SIFS selection.
     pub flags0: u32,
-    /// `+0x08`: `flags1` (`bit[6]` no_ack/bcast, `bits[29:16]` max_retry = `0x3fff`).
+    /// `+0x08`: infrastructure Beacon (bit 7) and maximum TXOP (bits 29:16).
     pub flags1: u32,
     /// `+0x0c`: `start_time_lo` (`0` = immediate EDCA).
     pub start_time_lo: u32,
@@ -2711,6 +2711,79 @@ pub fn build_hwsch_cmd_type2_tx(
     out: &mut [u8],
     params: &HwschTxFrameParams,
 ) -> Result<HwschSchedulerCmd> {
+    if params.frame_ctl & 0x4000 != 0 {
+        return Err(HwError::InvalidTxProtection);
+    }
+    build_local_tx(out, params)
+}
+
+/// mac80211 supplies the ExtIV and ath11k reserves the MIC at the end of the
+/// RAW frame. TXOLE must preserve the IV while TXCRYPTO encrypts the payload.
+pub fn build_hwsch_protected_mgmt_tx(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+    peer: &mut HwPeerEntry,
+    iv: [u8; 8],
+) -> Result<HwschSchedulerCmd> {
+    let required = HwPeerEntry::FLAG_VALID | HwPeerEntry::FLAG_PAIRWISE;
+    let fc = params.frame_ctl;
+    if !matches!(fc & 0xff, 0xa0 | 0xc0 | 0xd0)
+        || fc & 0x4300 != 0x4000
+        || params.is_beacon
+        || params.no_ack
+        || params.ra_mac[0] & 1 != 0
+        || peer.flags & (required | HwPeerEntry::FLAG_PTK_RETIRED) != required
+        || peer.sw_peer_id == 0
+        || peer.vdev_id != params.vdev_id
+        || peer.peer_mac != params.ra_mac
+        || peer.key_id > 3
+        || iv[2] != 0
+        || iv[3] != (0x20 | (peer.key_id << 6))
+    {
+        return Err(HwError::InvalidTxProtection);
+    }
+
+    let mic_len = match peer.key_type {
+        t if t == HwCipherType::Ccmp128 as u8 => 8,
+        t if t == HwCipherType::Ccmp256 as u8
+            || t == HwCipherType::Gcmp128 as u8
+            || t == HwCipherType::Gcmp256 as u8 =>
+        {
+            16
+        }
+        _ => return Err(HwError::InvalidTxProtection),
+    };
+    let header_len = if fc & 0x8000 != 0 { 28 } else { 24 };
+    let minimum = header_len + iv.len() + 2 + mic_len;
+    if usize::from(params.frame_len_no_fcs) < minimum {
+        return Err(HwError::InvalidLength {
+            expected: minimum,
+            actual: usize::from(params.frame_len_no_fcs),
+        });
+    }
+
+    let pn = u64::from_le_bytes([iv[0], iv[1], iv[4], iv[5], iv[6], iv[7], 0, 0]);
+    if pn == 0 || pn < u64::from_le_bytes(peer.tx_pn) {
+        return Err(HwError::InvalidTxProtection);
+    }
+    let cmd = build_local_tx(out, params)?;
+    let peer_tag = u32::from(peer.sw_peer_id) << 16;
+    write_u32_le_buf(out, 0x214, peer_tag | (u32::from(peer.key_type) << 4));
+    out[0x218..0x238].copy_from_slice(&peer.key);
+    write_u32_le_buf(out, 0x264, peer_tag);
+    write_u32_le_buf(out, 0x270, RAW_MGMT_MASK | (1 << 16));
+    write_u32_le_buf(out, 0x280, u32::from(iv[3]) << 10);
+    write_u32_le_buf(out, 0x3cc, pn as u32);
+    write_u32_le_buf(out, 0x3d0, (1 << 16) | (pn >> 32) as u32);
+    // Consume the PN before publishing the command, including on submit errors.
+    peer.tx_pn = (pn + 1).to_le_bytes();
+    Ok(cmd)
+}
+
+// Keep More Data and Protected from the original RAW frame control.
+const RAW_MGMT_MASK: u32 = 0x0020_a487 | (1 << 5) | (1 << 6);
+
+fn build_local_tx(out: &mut [u8], params: &HwschTxFrameParams) -> Result<HwschSchedulerCmd> {
     if out.len() < HWSCH_CMD_TYPE2_TLV_BUF_SIZE {
         return Err(HwError::InvalidLength {
             expected: HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
@@ -2731,13 +2804,11 @@ pub fn build_hwsch_cmd_type2_tx(
         | (u32::from(params.mac_id & 0x03) << 15)
         | (u32::from(params.vdev_id & 0x3f) << 17);
 
-    let response_type = if params.is_beacon || params.no_ack {
-        0u32
-    } else {
-        1u32
-    };
-    let pkt_type = if params.is_5ghz { 0u32 } else { 1u32 }; // 0=11a OFDM, 1=11b CCK
-    let rate_code = if params.is_5ghz { 0x3u32 } else { 0x0u32 }; // 6M OFDM / 1M CCK
+    let response_type = u32::from(!params.is_beacon && !params.no_ack);
+    let pkt_type = u32::from(!params.is_5ghz);
+    // Legacy rate index 3 is 1 Mbps long-preamble CCK or 6 Mbps OFDM.
+    let rate_code = 3u32;
+    let mpdu_len_with_fcs = u32::from(params.frame_len_no_fcs) + 4;
     let chain_mask = u32::from(params.tx_chain_mask & 0x0f);
     let tpc = u32::from(params.tx_power_half_dbm);
 
@@ -2758,10 +2829,9 @@ pub fn build_hwsch_cmd_type2_tx(
     // word2: stock `0x4b1adb60` & `0x4b1adbc8` (`bit[9] | bit[8]`)
     write_u32_le_buf(out, 0x014, (1u32 << 9) | (1u32 << 8));
     write_u32_le_buf(out, 0x018, 0);
-    // The stock type 2 template has no TQM command (0x4b42e710[2]).
-    // Keep TX_FES_SETUP.tqm_cmd_expected clear.
-    write_u32_le_buf(out, 0x01c, 0);
-    // word5..word8: stock `0x4b1adb74..0x4b1adba8` per-BW attempt/stream LUT
+    // A local frame has no TQM count update. Use the transmitting VIF for TSF.
+    write_u32_le_buf(out, 0x01c, u32::from(params.vdev_id & 0xf) << 19);
+    // CCA bitmaps for the primary channel.
     write_u32_le_buf(out, 0x020, 0x0000_4101);
     write_u32_le_buf(out, 0x024, 0x0004_1041);
     write_u32_le_buf(out, 0x028, 0x0104_1041);
@@ -2775,9 +2845,8 @@ pub fn build_hwsch_cmd_type2_tx(
     // +0x03c: WIFIPDG_FES_SETUP_E (tag=0x077, len=312, verified `0x4b1acb3c..0x4b1acebc`,
     // `0x4b1af570..0x4b1af66c`, `0x4b1b0450..0x4b1b0870`, `0x4b25bd20..0x4b25bd8c`)
     write_u32_le_buf(out, 0x03c, hw_tlv_header(0x077, 312, 0));
-    let pdg_fes_w0 =
-        (1u32 << 26) | (response_type & 0x1f) | if params.is_beacon { 1u32 << 17 } else { 0 };
-    write_u32_le_buf(out, 0x040, pdg_fes_w0);
+    // A single RAW MPDU has a known length. There is no beamforming calibration.
+    write_u32_le_buf(out, 0x040, (1 << 20) | 0xffff);
     // Stock `0x4b1acd04..0x4b1acd30` & `0x4b1acb7c..0x4b1acb90`: max TXOP/BW duration defaults (`0xffff`).
     write_u32_le_buf(out, 0x044, 0xffff_ffff);
     write_u32_le_buf(out, 0x048, 0xffff_0000);
@@ -2807,38 +2876,23 @@ pub fn build_hwsch_cmd_type2_tx(
         0x070,
         (chain_mask << 16) | ((tpc & 0xff) << 8) | (tpc & 0xff),
     );
-    // BW20 DATA PPDU rate/power/chain-mask entry (`payload + 0xa4..+0xb3` = `+0x0e4..+0x0f3`) &
-    // BW20 extra rate flags (`payload + 0xe4` = `+0x124`), verified stock `0x4b1b02c8` (`bit[31] = 1`
-    // BW20 DATA valid!) & `0x4b1b0450..0x4b1b0870`.
-    write_u32_le_buf(
-        out,
-        0x0e4,
-        (1u32 << 31) | ((pkt_type & 0x0f) << 25) | (chain_mask << 1),
-    );
+    // The legacy BW20 rate has neither HE extended range nor STBC.
+    write_u32_le_buf(out, 0x0e4, (pkt_type << 25) | (chain_mask << 1));
     write_u32_le_buf(out, 0x0e8, 1u32 | ((tpc & 0xff) << 3) | (chain_mask << 19));
     write_u32_le_buf(out, 0x0ec, ((tpc & 0xff) << 8) | ((tpc & 0xff) << 24));
     write_u32_le_buf(out, 0x0f0, chain_mask << 8);
-    // Stock `0x4b1b07a0..0x4b1b0830`: 11a OFDM 6M (`0x4b4307c0[3] = 3` -> `0x30`), 11b CCK 1M (`0x103` -> `0x31`).
-    write_u32_le_buf(out, 0x124, if params.is_5ghz { 0x30 } else { 0x31 });
+    write_u32_le_buf(out, 0x124, (rate_code << 4) | pkt_type);
 
     // +0x178: WIFIPCU_PPDU_SETUP_INIT_E (tag=0x075, len=132, verified `0x4b1acc18..0x4b1acca4`, `0x4b1af710..0x4b1af984`, `0x4b1b02f4..0x4b1b0304`)
     write_u32_le_buf(out, 0x178, hw_tlv_header(0x075, 132, 0));
-    let pcu_response_bits = if params.is_beacon || params.no_ack {
-        0x00u32
-    } else {
-        0x20u32
-    };
-    // word0 (`+0x17c`): `num_users (1) << 25 | bit[10] | bit[8] | response_type (bits[7:3])`
-    // (stock `0x4b1adcd8` sets `bit[8]` alongside `bit[10]`).
-    write_u32_le_buf(
-        out,
-        0x17c,
-        (1u32 << 25) | (1u32 << 10) | (1u32 << 8) | pcu_response_bits,
-    );
-    // word1 (`+0x180`): `ppdu_allow_bw20 = bit[6]` (`0x0000_0040`, stock `0x4b1b0300`!).
-    // Without `bit[6]` (BW20) / `bit[7..9]` (BW40/80/160), TXPCU immediately flushes with
-    // `flush_req_reason = 11` (`txpcu_flreq_ppdu_allow_bw_fields_not_set`, proven by live `0.5tx17`!).
-    write_u32_le_buf(out, 0x180, 1u32 << 6);
+    // Single-user management requests only a normal ACK for unicast.
+    write_u32_le_buf(out, 0x17c, response_type << 3);
+    let insert_tsf = params.is_beacon || (params.frame_ctl & 0xfc) == 0x50;
+    let allow_bw20 = 1u32 << 6;
+    write_u32_le_buf(out, 0x180, allow_bw20 | (u32::from(insert_tsf) << 12));
+    if insert_tsf {
+        write_u32_le_buf(out, 0x184, (28 << 16) | 24);
+    }
     // BW20 24-byte `pdg_fes_setup` rate/power entry (`+0x18c..+0x1a3`, stock `0x4b1af8c0..0x4b1af970`).
     // `+0x194` bits[6:4] = `nss` (`0` for 1-stream), bits[15:8] = `tpc`, bits[31:24] = `chain_mask`.
     write_u32_le_buf(out, 0x18c, ((pkt_type & 0x07) << 25) | (chain_mask << 1));
@@ -2849,10 +2903,6 @@ pub fn build_hwsch_cmd_type2_tx(
         ((tpc & 0xff) << 16) | ((rate_code & 0x0f) << 10),
     );
     write_u32_le_buf(out, 0x19c, 1u32 << 12);
-    // word29 (`+0x1f0`): stock `0x4b1af8c4..0x4b1af8e8` (`0x2c0`)
-    write_u32_le_buf(out, 0x1f0, 0x0000_02c0);
-    // word31 (`+0x1f8`): `user_bitmap_lo = 1 << 0` (stock `0x4b1af728`)
-    write_u32_le_buf(out, 0x1f8, 0x0000_0001);
 
     // +0x200: WIFISCH_CRITICAL_TLV_REFERENCE_E (tag=0x19c, len=0)
     write_u32_le_buf(out, 0x200, hw_tlv_header(0x19c, 0, 0));
@@ -2883,23 +2933,17 @@ pub fn build_hwsch_cmd_type2_tx(
 
     // +0x23c: WIFIPDG_USER_SETUP_E (tag=0x097, len=44, verified stock `0x4b1afecc`,
     // `0x4b1b025c..0x4b1b02f0`, `0x4b1b0c40..0x4b1b0c84`, `0x4b1b0d24`):
-    // - `+0x240` (`payload + 0x00`): `0x0020_0000` (`bits[24:18] = 8` BW20 TXPCU user threshold;
-    //                                stock `0x4b1b02c4..0x4b1b02f0` with `0x4b50fff8 = 0x3183`)
-    // - `+0x250` (`payload + 0x10`): `1 << 20` (`0x0010_0000`, stock `0x4b1afecc`)
-    // - `+0x25c` (`payload + 0x1c`): `0x0640_0001` for legacy 11a OFDM / 11b CCK (`0x4b1b0c44`)
-    // - `+0x260` (`payload + 0x20`): `bw20_rate_code` (`bits[3:0]`, duplicated to high halfword)
+    // Use one complete MPDU for both the PDG user length and its size limit.
     write_u32_le_buf(out, 0x23c, hw_tlv_header(0x097, 44, 0));
     write_u32_le_buf(out, 0x240, 0x0020_0000);
-    write_u32_le_buf(out, 0x240 + 0x10, 1u32 << 20);
+    write_u32_le_buf(out, 0x250, mpdu_len_with_fcs);
+    write_u32_le_buf(out, 0x254, mpdu_len_with_fcs);
     write_u32_le_buf(out, 0x240 + 0x1c, 0x0640_0001);
     let start_rate_lo = rate_code & 0x0f;
     write_u32_le_buf(out, 0x240 + 0x20, start_rate_lo | (start_rate_lo << 16));
 
-    // +0x26c: WIFITX_RAW_OR_NATIVE_FRAME_SETUP_E (tag=0x09b, len=8, verified `0x4b1add20..0x4b1adde8`):
-    // Open/unencrypted raw 802.11 Beacon/Mgmt (`frame_ctl` bit[14] == 0): `0x0020_a4c7` with
-    // `bit[23]=1`, `bit[25]=1`, `bit[6]=0` => `0x02a0_a487`.
     write_u32_le_buf(out, 0x26c, hw_tlv_header(0x09b, 8, 0));
-    write_u32_le_buf(out, 0x270, 0x02a0_a487);
+    write_u32_le_buf(out, 0x270, RAW_MGMT_MASK);
 
     // +0x278: WIFITX_QUEUE_EXTENSION_E (tag=0x119, len=40, word0 = frame_ctl)
     write_u32_le_buf(out, 0x278, hw_tlv_header(0x119, 40, 0));
@@ -2936,11 +2980,10 @@ pub fn build_hwsch_cmd_type2_tx(
     // - word1 (`+0x3c4`): `msdu_link_paddr_hi` (`bits[7:0]` ONLY; `bits[31:11]` = sw_buf_cookie = 0)
     // - word2 (`+0x3c8`): `msdu_index` (`[2:0]`, entry 0 at `TX_MSDU_LINK + 0x08`)
     //                     | `(mpdu_len_with_fcs << 4)` (`[17:4]`)
-    //                     | `(seq_num << 18)` (`[29:18]`) | `bit[30]` (`frame_not_from_tqm`)
+    //                     | `(seq_num << 18)` (`[29:18]`) | `bit[30]` (`BW20 restriction`)
     // - word3 (`+0x3cc`): `0`
-    // - word4 (`+0x3d0`): `1 << 16` (`byte +0x12 = 1` raw/native MPDU flag)
+    // - word4 (`+0x3d0`): `1 << 16` (`byte +0x12 = 1` one MSDU)
     let msdu_link_paddr = params.tlv_base_paddr + (HWSCH_CMD_TYPE2_MSDU_LINK_OFF as u64);
-    let mpdu_len_with_fcs = u32::from(params.frame_len_no_fcs).saturating_add(4);
     write_u32_le_buf(out, 0x3bc, hw_tlv_header(0x096, 20, 0));
     write_u32_le_buf(out, 0x3c0, msdu_link_paddr as u32);
     write_u32_le_buf(out, 0x3c4, ((msdu_link_paddr >> 32) as u32) & 0xff);
@@ -2982,7 +3025,7 @@ pub fn build_hwsch_cmd_type2_tx(
         entry0 + 0x04,
         ((params.frame_paddr >> 32) as u32) & 0xff,
     );
-    write_u32_le_buf(out, entry0 + 0x08, 0);
+    write_u32_le_buf(out, entry0 + 0x08, 1 << 29); // frame_not_from_tqm
     write_u32_le_buf(
         out,
         entry0 + 0x0c,
@@ -2991,15 +3034,9 @@ pub fn build_hwsch_cmd_type2_tx(
 
     // Build 40-byte HwschSchedulerCmd pointing to `tlv_base_paddr`.
     let blocks_128b = (((HWSCH_CMD_TYPE2_TLV_STREAM_LEN + 127) >> 7) as u32) & 0x1ff;
-    // `tlv_valid (bit 22) | clear_q_pause (bit 2)`; `bits[1:0] = 0` is immediate EDCA TX
-    // (proven by 0.5tx5 vs 0.5tx6 A/B: `bits[1:0] = 1` stalls HWSCH at IDLE `0x0000_8000`).
-    let flags0 = (1u32 << 22) | (1u32 << 2);
-    let flags1 = (0x3fffu32 << 16)
-        | if params.is_beacon || params.no_ack {
-            1u32 << 6
-        } else {
-            0
-        };
+    // PDG mode, MPDU information embedded in the scheduler TLV, no SIFS burst.
+    let flags0 = 1u32 << 22;
+    let flags1 = (0x3fffu32 << 16) | (u32::from(params.is_beacon) << 7);
     let paddr_hi_and_len =
         (((params.tlv_base_paddr >> 32) as u32) & 0xff) | (blocks_128b << 14) | (blocks_128b << 23);
 
@@ -4892,7 +4929,7 @@ pub struct HwPeerEntry {
     pub metadata: [u32; 4],
     /// `+0x20..+0x3f`: Raw cipher key bytes (`0..15` for CCMP-128/GCMP-128; `0..31` for GCMP-256/CCMP-256).
     pub key: [u8; 32],
-    /// `+0x40..+0x47`: 48-bit TX Packet Number (`TX_PN[0..5]` + 2B pad; auto-incremented by HW).
+    /// Next admissible TX PN. A value of 2^48 denotes an exhausted key.
     pub tx_pn: [u8; 8],
     /// `+0x48..+0x4f`: 48-bit RX Replay Sequence Counter (`RX_PN[0..5]` + 2B pad).
     pub rx_pn: [u8; 8],

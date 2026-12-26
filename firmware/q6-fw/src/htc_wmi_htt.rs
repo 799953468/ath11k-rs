@@ -695,6 +695,20 @@ impl HtcWmiHttEngine {
             .position(|p| p.active && p.vdev_id == vdev_id && p.mac == mac)
     }
 
+    fn protected_mgmt_peer(&self, vdev_id: u32, header: &[u8]) -> Option<u16> {
+        let vdev = self.vdevs.get(vdev_id as usize)?;
+        if !vdev.active || !vdev.up || header.get(10..16)? != vdev.mac {
+            return None;
+        }
+        let ra = header.get(4..10)?.try_into().ok()?;
+        let slot = self.peer_slot(vdev_id as u8, ra)?;
+        let peer = &self.peers[slot];
+        if peer.pdev_id != vdev.pdev_id || !peer.port.pmf_active() {
+            return None;
+        }
+        Some(peer.sw_peer_id)
+    }
+
     fn lookup_peer_id(&self, vdev_id: u8, mac: [u8; 6]) -> Option<u16> {
         self.peer_slot(vdev_id, mac)
             .map(|slot| self.peers[slot].sw_peer_id)
@@ -1774,7 +1788,18 @@ impl HtcWmiHttEngine {
                     }
                 }
                 let mut deferred_hw_comp = false;
-                if fixed_len >= 28 && fixed_len + 4 <= tlv_stream.len() && frame_len >= 24 {
+                let protected = inline_bytes.get(1).is_some_and(|fc| fc & 0x40 != 0);
+                let pmf_peer = if protected {
+                    self.protected_mgmt_peer(vdev_id, inline_bytes)
+                } else {
+                    None
+                };
+                if vdev_id < self.vdevs.len() as u32
+                    && (!protected || pmf_peer.is_some())
+                    && fixed_len >= 28
+                    && fixed_len + 4 <= tlv_stream.len()
+                    && frame_len >= 24
+                {
                     deferred_hw_comp = radio_hw::on_mgmt_tx(
                         pdev_id,
                         vdev_id,
@@ -1784,12 +1809,14 @@ impl HtcWmiHttEngine {
                         paddr_hi,
                         frame_len,
                         inline_bytes,
+                        pmf_peer,
                     );
                 }
 
                 // Stage C must report a rejected submission as DISCARD to mac80211.
                 if !deferred_hw_comp {
-                    let status = u32::from(cfg!(feature = "experimental_ota_tx_1chain"));
+                    let status =
+                        u32::from(protected || cfg!(feature = "experimental_ota_tx_1chain"));
                     self.send_wmi_mgmt_tx_completion(
                         ce_dma, reply_eid, desc_id, status, pdev_id, 0, 0,
                     );

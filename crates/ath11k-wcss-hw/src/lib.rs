@@ -46,6 +46,8 @@ pub enum HwError {
     InvalidChainIndex(u8),
     /// MAC address slot index outside `0..6`.
     InvalidMacSlot(usize),
+    /// Frame control, IV or the hardware key does not match this TX request.
+    InvalidTxProtection,
     /// Buffer length is too short or does not match expected BDF size.
     InvalidLength { expected: usize, actual: usize },
     /// 16-bit XOR checksum across the BDF did not equal `0xFFFF`.
@@ -79,6 +81,9 @@ impl fmt::Display for HwError {
             }
             HwError::InvalidMacSlot(slot) => {
                 write!(f, "invalid BDF MAC address slot {slot} (valid: 0..6)")
+            }
+            HwError::InvalidTxProtection => {
+                write!(f, "invalid transmit protection parameters")
             }
             HwError::InvalidLength { expected, actual } => {
                 write!(f, "invalid length: expected {expected} bytes, got {actual}")
