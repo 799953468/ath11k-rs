@@ -54,7 +54,7 @@ impl StageDDataPlaneRig {
         for mac in [WmacId::Wmac0, WmacId::Wmac2] {
             let crypto = CryptoController::new(mac);
             crypto.set_peer_table_base(&mut bus, 0x4b95_0000);
-            crypto.configure_global(&mut bus, false, 0x0001_0000);
+            crypto.enable_key_cache(&mut bus);
             let _ = crypto.flush_key_cache(&mut bus, 16);
 
             let rxpcu = RxPcuController::new(mac);
@@ -201,7 +201,7 @@ impl StageDDataPlaneRig {
             .expect("install_key must succeed");
         let wmac = self.routers[mac_idx].mac();
         let crypto = CryptoController::new(wmac);
-        crypto.configure_global(&mut self.bus, false, 0x0001_0000);
+        crypto.enable_key_cache(&mut self.bus);
         let _ = crypto.flush_key_cache(&mut self.bus, 16);
     }
 

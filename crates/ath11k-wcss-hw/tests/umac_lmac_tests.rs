@@ -154,6 +154,21 @@ impl RegIo for SetBitPollingMockIo {
 }
 
 #[test]
+fn ipq8074_2g_tx_restart_preserves_installed_key_cache() {
+    let mac = WmacId::Wmac2;
+    let mut io = MockRegIo::new();
+    let crypto = CryptoController::new(mac);
+    let ctrl = crypto.reg(CryptoController::GLOBAL_CTRL);
+    io.preload(ctrl, 0x030f_0055);
+    crypto.enable_key_cache(&mut io);
+    assert_eq!(io.last_write(ctrl), Some(0x0310_0055));
+    TxPcuController::new(mac).configure_ota_tx_single_chain(&mut io, false);
+    assert_eq!(io.last_write(ctrl), Some(0x0310_0055));
+    crypto.configure_global(&mut io, true, 0);
+    assert_eq!(io.last_write(ctrl), Some(0x030f_0055));
+}
+
+#[test]
 fn linux_keys_keep_peer_state_and_packet_numbers_across_retries() {
     for (cipher, len, mode) in [
         (4, 16, HwCipherType::Ccmp128),
@@ -174,7 +189,11 @@ fn linux_keys_keep_peer_state_and_packet_numbers_across_retries() {
         assert_eq!(entry, installed);
         assert!(!entry.apply_linux_key(cipher, 0, true, &key[..15], [0; 8]));
         assert_eq!(entry, installed);
+        entry.set_authorized(true);
+        assert!(entry.apply_linux_key(0, 1, true, &[], [0; 8]));
+        assert_ne!(entry.flags & HwPeerEntry::FLAG_AUTHORIZED, 0);
         assert!(entry.apply_linux_key(0, 0, true, &[], [0; 8]));
+        assert_eq!(entry.flags & HwPeerEntry::FLAG_AUTHORIZED, 0);
         assert_eq!(entry.key, [0; 32]);
         assert_eq!(entry.metadata[0], 123);
         assert_eq!(entry.key_type, HwCipherType::Open as u8);

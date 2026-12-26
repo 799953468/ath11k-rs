@@ -266,7 +266,7 @@ mod ipq8074_impl {
         txpcu.enable_tx_and_phy_if(io, 0x0000_0001, 0x0000_0001, 0x0000_0001);
 
         let crypto = CryptoController::new(mac);
-        crypto.configure_global(io, false, 0x0001_0000);
+        crypto.enable_key_cache(io);
         let _ = crypto.flush_key_cache(io, 16);
 
         let rxole = RxOleController::new(mac);
@@ -2156,9 +2156,9 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx48 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx50 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx119 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx120 m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")
@@ -4850,7 +4850,7 @@ mod ipq8074_impl {
         txpcu.configure_ota_tx(io, is_5ghz);
 
         let crypto = CryptoController::new(mac);
-        crypto.configure_global(io, false, 0x0001_0000);
+        crypto.enable_key_cache(io);
         let _ = crypto.flush_key_cache(io, 16);
 
         let rxole = RxOleController::new(mac);
@@ -5779,7 +5779,7 @@ pub fn on_install_key(
         return false;
     }
     if request.cipher != 0 {
-        crypto.configure_global(&mut io, false, 0x0001_0000);
+        crypto.enable_key_cache(&mut io);
     }
     true
 }

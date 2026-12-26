@@ -4676,12 +4676,17 @@ impl TxPcuController {
         io.write32(wmac_base + 0x18054, 0xffff_ffff);
         io.rmw_keep(wmac_base + 0x18094, !(1u32 << 8), 1u32 << 8);
         io.write32(wmac_base + 0x27018, 0xffff_ffff);
-        // Stock `whal_init` (`0x4b1bfb88..9c`, `bit[24] = 1`) + `whal_reset` (`0x4b1a1498..dc`,
-        // `0x000f_0000` Open/bypass, `0x0010_0000` Active — NEVER invalid `0x0001_0000`!).
-        io.rmw_keep(
-            wmac_base + 0x27014,
-            0x1e00_00ff,
-            (1u32 << 24) | CryptoController::GLOBAL_CTRL_BYPASS_CFG,
+        // A GTK can already be installed when a vdev restarts.
+        let crypto_ctrl = wmac_base + 0x27014;
+        let previous = io.read32(crypto_ctrl);
+        let mode = if previous & 0x001f_0000 == CryptoController::GLOBAL_CTRL_ACTIVE_CFG {
+            CryptoController::GLOBAL_CTRL_ACTIVE_CFG
+        } else {
+            CryptoController::GLOBAL_CTRL_BYPASS_CFG
+        };
+        io.write32(
+            crypto_ctrl,
+            (previous & CryptoController::GLOBAL_CTRL_KEEP_MASK) | (1 << 24) | mode,
         );
         io.write32(wmac_base + 0x27084, 0x0000_ff07);
         io.write32(wmac_base + 0x28018, 0x0000_55f0);
@@ -5020,6 +5025,7 @@ impl HwPeerEntry {
                 *self = Self::zeroed();
                 return true;
             }
+            self.set_authorized(false);
         } else if self.key_type == mode as u8
             && self.key[..key.len()] == *key
             && (self.flags & Self::FLAG_PAIRWISE != 0) == pairwise
@@ -5101,6 +5107,7 @@ impl CryptoController {
 
     pub const GLOBAL_CTRL_KEEP_MASK: u32 = 0x1f00_00ff;
     pub const GLOBAL_CTRL_BYPASS_CFG: u32 = 0x000f_0000;
+    pub const GLOBAL_CTRL_ACTIVE_CFG: u32 = 0x0010_0000;
 
     /// Create a `CryptoController` bound to `mac`.
     pub const fn new(mac: WmacId) -> Self {
@@ -5115,6 +5122,11 @@ impl CryptoController {
     /// Physical address of a `CRYPTO` register at `offset`.
     pub const fn reg(&self, offset: u32) -> u32 {
         self.phys_base() + offset
+    }
+
+    /// Stock IPQ8074 Q6 at 0x4b1a1498 selects bit 20 for an active key cache.
+    pub fn enable_key_cache<IO: RegIo>(&self, io: &mut IO) {
+        self.configure_global(io, false, Self::GLOBAL_CTRL_ACTIVE_CFG);
     }
 
     /// Configure `CRYPTO+0x0014` (`0x4b1a14cc..0x4b1a14dc`). Pass `bypass = true` to set

@@ -975,7 +975,7 @@ impl OtaSystemSim {
         txpcu.set_bss_color(&mut self.bus, if is_5ghz { 0x15 } else { 0x0a }, false);
 
         let crypto = CryptoController::new(mac);
-        crypto.configure_global(&mut self.bus, false, 0x0001_0000);
+        crypto.enable_key_cache(&mut self.bus);
         let _ = crypto.flush_key_cache(&mut self.bus, 16);
 
         let rxole = RxOleController::new(mac);
@@ -1498,7 +1498,7 @@ impl OtaSystemSim {
             .ddr_write_dma_checked(CryptoController::new(mac).phys_base(), paddr, &raw);
 
         let crypto = CryptoController::new(mac);
-        crypto.configure_global(&mut self.bus, false, 0x0001_0000);
+        crypto.enable_key_cache(&mut self.bus);
         let flushed = crypto.flush_key_cache(&mut self.bus, 16);
         if !flushed {
             return Err(SimError::Protocol {

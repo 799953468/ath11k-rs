@@ -397,7 +397,7 @@ fn binary_safety_audit_passes_for_dist_ipq8074_and_ipq6018() {
     // Ensure CryptoController test coverage on WMAC2 (2.4 GHz DOMAIN_B) as well
     let mut bus = WcssSimBus::new();
     let crypto2 = CryptoController::new(WmacId::Wmac2);
-    crypto2.configure_global(&mut bus, false, 0x0001_0000);
+    crypto2.enable_key_cache(&mut bus);
     assert!(crypto2.flush_key_cache(&mut bus, 8));
     assert_eq!(bus.crypto_flush_count(WmacId::Wmac2), 1);
     assert!(bus.verify_steady_state_safety().is_ok());
@@ -3221,7 +3221,11 @@ fn stage_c_wmi_vdev_install_key_wpa2_wpa3_hw_key_cache_on_dual_band() {
         };
         bus.ddr_write_dma_checked(0, entry_paddr, entry_bytes);
 
-        crypto.configure_global(&mut bus, false, 0x0001_0000);
+        crypto.enable_key_cache(&mut bus);
+        assert_eq!(
+            bus.peek_reg(crypto.reg(CryptoController::GLOBAL_CTRL)) & 0x001f_0000,
+            0x0010_0000
+        );
         assert!(crypto.flush_key_cache(&mut bus, 16));
 
         let readback = bus.ddr_read_bytes(entry_paddr, 128);
