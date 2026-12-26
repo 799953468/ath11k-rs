@@ -2166,7 +2166,7 @@ mod ipq8074_impl {
         #[cfg(feature = "experimental_ota_tx_1chain")]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx43 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx114 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx115 m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")

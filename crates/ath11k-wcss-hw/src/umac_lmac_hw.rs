@@ -3273,7 +3273,7 @@ pub const fn unpack_mac_addr_lo_hi(lo: u32, hi: u32) -> [u8; 6] {
 /// WMAC and M3 activity. Only the passive 5 GHz path uses this monitor.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CoupledRxWatchdog {
-    stalled_since: Option<(u32, u32, u32)>,
+    stalled_since: Option<(u32, u32, u32, u32)>,
 }
 
 impl CoupledRxWatchdog {
@@ -3285,15 +3285,16 @@ impl CoupledRxWatchdog {
 
     /// The 1 MHz MIB counter wraps. Allow a full beacon interval for normal idle gaps.
     pub fn needs_restart(&mut self, cycles: u32, clear: u32, irqs: u32, cca: u32) -> bool {
-        const INVALID_CCA: u32 = 0x8080_8000;
         const TIMEOUT_US: u32 = 150_000;
 
-        if cca != INVALID_CCA || (clear == 0 && irqs == 0) {
+        // RXTD can retain the last primary RSSI (e.g. 0x8080_cf00) after the
+        // secondary lanes go idle. A change in any lane still indicates progress.
+        if cca & 0xffff_00ff != 0x8080_0000 || (clear == 0 && irqs == 0) {
             self.stalled_since = None;
             return false;
         }
-        if let Some((start, last_clear, last_irqs)) = self.stalled_since {
-            if clear == last_clear && irqs == last_irqs {
+        if let Some((start, last_clear, last_irqs, last_cca)) = self.stalled_since {
+            if clear == last_clear && irqs == last_irqs && cca == last_cca {
                 if cycles.wrapping_sub(start) < TIMEOUT_US {
                     return false;
                 }
@@ -3301,7 +3302,7 @@ impl CoupledRxWatchdog {
                 return true;
             }
         }
-        self.stalled_since = Some((cycles, clear, irqs));
+        self.stalled_since = Some((cycles, clear, irqs, cca));
         false
     }
 }

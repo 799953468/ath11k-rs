@@ -1325,3 +1325,16 @@ fn coupled_rx_timeout_survives_mib_wrap() {
     assert!(!guard.needs_restart(49_999, 0, 1, invalid));
     assert!(guard.needs_restart(50_000, 0, 1, invalid));
 }
+
+#[test]
+fn coupled_rx_distinguishes_a_latched_primary_from_live_rssi() {
+    use ath11k_wcss_hw::umac_lmac_hw::CoupledRxWatchdog;
+
+    let mut guard = CoupledRxWatchdog::new();
+    assert!(!guard.needs_restart(0, 7, 5, 0x8080_8000));
+    assert!(!guard.needs_restart(150_000, 7, 5, 0x8080_ce00));
+    assert!(!guard.needs_restart(300_000, 7, 5, 0x8080_cf00));
+    assert!(guard.needs_restart(450_000, 7, 5, 0x8080_cf00));
+    assert!(!guard.needs_restart(600_000, 7, 5, 0x9898_9800));
+    assert!(!guard.needs_restart(750_000, 7, 5, 0x9898_9800));
+}
