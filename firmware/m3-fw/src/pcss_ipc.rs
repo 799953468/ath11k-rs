@@ -540,7 +540,10 @@ pub fn init_pcss_pdmem_and_rings() {
             M3_TRACE_RING.0.get() as u32,
         );
         write_volatile(addr_of_mut!((*hdr).trace_ring_depth), PCSS_TRACE_RING_DEPTH);
-        write_volatile(addr_of_mut!((*hdr).debug_stats_ptr), version::MAILBOX_BASE_ADDR);
+        write_volatile(
+            addr_of_mut!((*hdr).debug_stats_ptr),
+            version::MAILBOX_BASE_ADDR,
+        );
         write_volatile(
             addr_of_mut!((*hdr).crash_info_ptr),
             M3_CRASH_INFO.0.get() as u32,
@@ -598,9 +601,7 @@ pub fn set_op_params_phy_state(phy_on: bool, phy_off: bool) {
 #[inline]
 pub fn update_rx_irq_xray_pdmem(rxtd_irqs: u32, demfront_irqs: u32, robe_irqs: u32) {
     let hdr = PCSS_PDMEM_HDR.as_ptr();
-    let packed = ((rxtd_irqs & 0xFFFF) << 16)
-        | ((demfront_irqs & 0xFF) << 8)
-        | (robe_irqs & 0xFF);
+    let packed = ((rxtd_irqs & 0xFFFF) << 16) | ((demfront_irqs & 0xFF) << 8) | (robe_irqs & 0xFF);
     unsafe {
         write_volatile(addr_of_mut!((*hdr).rx_irq_xray_packed), packed);
     }
@@ -609,6 +610,7 @@ pub fn update_rx_irq_xray_pdmem(rxtd_irqs: u32, demfront_irqs: u32, robe_irqs: u
 /// Latch live `RXTD_IRQ_STATUS` (`0x0012_8018`) & `RXTD_ABORT_STATUS` (`0x0012_8028`) bits
 /// captured inside M3 `RXTD` IRQ 24 into `PDMEM + 0x09D4` (zero stock refs) for Q6 X-ray:
 /// `((latched_128018 & 0xFFFF) << 16) | (latest_or_latched_128028 & 0xFFFF)`.
+#[cfg(not(feature = "cck_rx"))]
 #[inline]
 pub fn update_rxtd_abort_xray_pdmem(raw_128018: u32, abort_128028: u32) {
     let hdr = PCSS_PDMEM_HDR.as_ptr();
@@ -629,6 +631,49 @@ pub fn update_rxtd_abort_xray_pdmem(raw_128018: u32, abort_128028: u32) {
     }
 }
 
+/// Latch live `IRQ 25` `RXTD_IRQ_EV_STAT` (`0x0012_84A0`), `RXTD_IRQ_EV_ABORT` (`0x0012_84B0`),
+/// and `IRQ 56` `DEMFRONT_ERR_CODE` (`0x0013_0028`) into `PDMEM + 0x09D4` (`pdev_stats +0x30`):
+/// `(latched_ev_stat_16b << 16) | (latest_ev_abort_8b << 8) | latest_demf_err_8b`.
+#[cfg(feature = "cck_rx")]
+#[inline]
+pub fn update_ofdm_abort_err_xray_pdmem(ev_stat: u32, ev_abort: u32, demf_err: u32) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    unsafe {
+        let prev = read_volatile(addr_of_mut!((*hdr).rxtd_irq_abort_xray));
+        let hi_new = ((prev >> 16) & 0xFFFF) | (ev_stat & 0xFFFF);
+        let mid_new = if (ev_abort & 0xFF) != 0 {
+            ev_abort & 0xFF
+        } else {
+            (prev >> 8) & 0xFF
+        };
+        let lo_new = if (demf_err & 0xFF) != 0 {
+            demf_err & 0xFF
+        } else {
+            prev & 0xFF
+        };
+        write_volatile(
+            addr_of_mut!((*hdr).rxtd_irq_abort_xray),
+            (hi_new << 16) | (mid_new << 8) | lo_new,
+        );
+    }
+}
+
+/// Latch the first `DEMFRONT` external `irq_num` (`56..=71`, `169..=176`) into `PDMEM + 0x09D4[15:8]`
+/// ONLY when `bits[15:8]` is still `0` (so real `RXTD_EV_ABORT` codes are never overwritten, while
+/// `mac0` with `EV_ABORT == 0` exposes which exact `DEMFRONT` IRQ line fired).
+#[cfg(feature = "cck_rx")]
+#[inline]
+pub fn note_demf_irq_num_if_empty_pdmem(irq_num: u32) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    unsafe {
+        let prev = read_volatile(addr_of_mut!((*hdr).rxtd_irq_abort_xray));
+        if ((prev >> 8) & 0xFF) == 0 {
+            let next = (prev & 0xFFFF_00FF) | ((irq_num & 0xFF) << 8);
+            write_volatile(addr_of_mut!((*hdr).rxtd_irq_abort_xray), next);
+        }
+    }
+}
+
 /// Latch live `DEMFRONT_IRQ_STATUS` (`0x0013_0018`) & `ROBE2_IRQ_STATUS` (`0x0012_2018`) bits
 /// read on M3's local PCSS bus into `PDMEM + 0x09E0` (zero stock refs) so Q6 X-ray can read
 /// them safely without touching M3-only IRQ registers directly.
@@ -643,15 +688,15 @@ pub fn update_demf_robe_xray_pdmem(demf_130018: u32, robe2_122018: u32) {
     }
 }
 
-/// Mirror live M3 802.11b CCK RX telemetry into `PDMEM + 0x09E0` (`pdev_stats +0x84`):
-/// - `bit[31]`: CCK RX armed (`IRQ 32` + `PCSS_DMAC1` live)
+/// Mirror live M3 802.11b CCK RX and 5 GHz/2.4 GHz OFDM RX telemetry into `PDMEM + 0x09E0` (`pdev_stats +0x84`):
+/// - `bit[31]`: RX engine armed (`IRQ 32` / OFDM IRQs live)
 /// - `bits[30:28]`: reserved for Q6 (`opcode 4` IPC status, always written `0` by M3)
 /// - `bit[27]`: sticky "M3 received Ring 0 `opcode 4`" (set even if arming was rejected)
-/// - `bit[26]`: sticky "M3 received Ring 0 `opcode 5`" (CCK disarm / `WMI_VDEV_STOP`)
+/// - `bit[26]`: sticky "M3 received Ring 0 `opcode 5`" (disarm / `WMI_VDEV_STOP`)
 /// - `bits[25:24]`: last not-armed reason (`0` none, `1` bad `chan_num`, `2` `apply_phy_off`,
-///   `3` `IRQ 32` storm-breaker)
-/// - `bits[23:16]`: `cck_pkts_done & 0xFF`
-/// - `bits[15:0]`: `cck_irq32_cnt & 0xFFFF`
+///   `3` storm-breaker)
+/// - `bits[23:16]`: `pkts_done & 0xFF` (OFDM on 5 GHz, CCK on 2.4 GHz)
+/// - `bits[15:0]`: `irq_cnt & 0xFFFF` (OFDM IRQs on 5 GHz, CCK IRQ 32 on 2.4 GHz)
 #[cfg(feature = "cck_rx")]
 #[inline]
 pub fn update_cck_rx_xray_pdmem(
@@ -674,6 +719,57 @@ pub fn update_cck_rx_xray_pdmem(
         | (cck_irq32_cnt & 0xFFFF);
     unsafe {
         write_volatile(addr_of_mut!((*hdr).demf_robe_irq_xray), packed);
+    }
+}
+
+/// Mirror separate OFDM RX telemetry (`(ofdm_pkts << 16) | (ofdm_irqs & 0xFFFF)`) into
+/// `PDMEM + 0x09D8` (`reserved_9d8[0]`, zero stock refs) so CCK and OFDM activity are never
+/// conflated on either band.
+#[cfg(feature = "cck_rx")]
+#[inline]
+pub fn update_ofdm_xray_pdmem(ofdm_pkts_done: u32, ofdm_irq_cnt: u32) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    let packed = ((ofdm_pkts_done & 0xFFFF) << 16) | (ofdm_irq_cnt & 0xFFFF);
+    unsafe {
+        write_volatile(addr_of_mut!((*hdr).reserved_9d8[0]), packed);
+    }
+}
+
+/// Mirror per-stage OFDM IRQ breakdown into `PDMEM + 0x09DC` (`reserved_9d8[1]`, zero stock refs):
+/// - `bits[31:24]`: `robe_sig_irqs & 0xFF` (IRQs `178`/`182`)
+/// - `bits[23:16]`: `demf_fft_irqs & 0xFF` (IRQs `170`/`60`/`61`/`64`/`173`)
+/// - `bits[15:8]`: `max_sym_seen & 0xFF`
+/// - `bits[7:0]`: sticky bitmask of fired IRQs (`b0=35, b1=170, b2=60, b3=178, b4=182, b5=161/27, b6=110/109, b7=25`)
+#[cfg(feature = "cck_rx")]
+#[inline]
+pub fn update_ofdm_stage_xray_pdmem(
+    irq_mask: u32,
+    max_sym: u32,
+    demf_cnt: u32,
+    robe_sig_cnt: u32,
+) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    let packed = ((robe_sig_cnt & 0xFF) << 24)
+        | ((demf_cnt & 0xFF) << 16)
+        | ((max_sym & 0xFF) << 8)
+        | (irq_mask & 0xFF);
+    unsafe {
+        write_volatile(addr_of_mut!((*hdr).reserved_9d8[1]), packed);
+    }
+}
+
+/// Latch non-destructive raw `DEMFRONT_IRQ_STATUS` (`0x0013_0018`) and `ROBE2_IRQ_STATUS`
+/// (`0x0012_2018`) bits observed on M3's local bus into `PDMEM + 0x09EC` (`reserved_9ec[0]`,
+/// zero stock refs) so Q6 X-ray can verify raw hardware IRQ assertion even if a line is masked.
+#[cfg(feature = "cck_rx")]
+#[inline]
+pub fn update_ofdm_raw_status_xray_pdmem(raw_demf_130018: u32, raw_robe2_122018: u32) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    unsafe {
+        let prev = read_volatile(addr_of_mut!((*hdr).reserved_9ec[0]));
+        let hi = ((prev >> 16) & 0xFFFF) | (raw_demf_130018 & 0xFFFF);
+        let lo = (prev & 0xFFFF) | (raw_robe2_122018 & 0xFFFF);
+        write_volatile(addr_of_mut!((*hdr).reserved_9ec[0]), (hi << 16) | lo);
     }
 }
 
