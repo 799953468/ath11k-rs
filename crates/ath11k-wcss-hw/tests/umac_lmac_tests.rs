@@ -9,7 +9,7 @@ use std::vec::Vec;
 use ath11k_wcss_hw::lmac::WmacId;
 use ath11k_wcss_hw::umac_lmac_hw::{
     build_hwsch_cmd_type2_tx, diagnose_rxdma_local_pkt_reject, drain_hwsch_aux_status_srng,
-    drain_hwsch_status_ring, hw_tlv_header, init_umac_datapath, pack_mac_addr_lo_hi,
+    drain_hwsch_status_ring, drain_hwsch_status_ring_events, hw_tlv_header, init_umac_datapath, pack_mac_addr_lo_hi,
     parse_rxdma_local_pkt_buffer, reo_reg, rx_local_pkt_off, tcl_reg, tqm_reg,
     unpack_mac_addr_lo_hi, wbm_umcmn_reg, CryptoController, FesResponseType, HwCipherType,
     HwPeerEntry, HwschAuxStatusEntry, HwschController, HwschSchedulerCmd, HwschTxFrameParams,
@@ -885,14 +885,11 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(read_u32(0x19c), 0x0000_1000);
     assert_eq!(read_u32(0x1f0), 0x0000_02c0);
     assert_eq!(read_u32(0x1f8), 0x0000_0001); // user_bitmap_lo = user 0
-                                              // Verify `0.5tx11`/`0.5tx18`/`0.5tx24` stock-aligned TX pipeline TLVs:
-                                              // - `WIFIPCU_PPDU_SETUP_START_E` (`+0x240 = 0x0020_0000`, `+0x250 = 0x0010_0000`,
-                                              //   `+0x25c = 0x0640_0001`, `+0x260 = 0x0003_0003` 6M OFDM)
-                                              // - `WIFIPCU_PPDU_SETUP_END_E` (`+0x2a8 = (1 << 6) | 1`, `num_users = 1`)
-                                              // - `WIFITX_MPDU_QUEUE_HEAD_E` (`+0x2b8 = ra_hi | (1 << 19)`)
-                                              // - `WIFITX_MPDU_START_E` (`+0x3c4 = paddr_hi`, `+0x3c8` has `mpdu_len<<4` + `seq<<18` + `bit[30]`,
-                                              //   `+0x3cc = 0`, `+0x3d0 = 1 << 16`)
-                                              // - `WIFITX_MPDU_QUEUE_EXT_E` (`+0x454 = seq_num`, `+0x458 = 1` mpdu_bitmap_lo)
+
+    // Type 2 uses an inline MPDU_INFO followed by a single-MPDU bitmap.
+    assert_eq!(read_u32(0x030), hw_tlv_header(0x06d, 8, 0));
+    assert_eq!(read_u32(0x034), hw_tlv_header(0x06d, 0, 0));
+    assert_eq!(read_u32(0x038), hw_tlv_header(0x06d, 0, 0));
     assert_eq!(read_u32(0x208), 0xffff_ffff);
     assert_eq!(read_u32(0x20c), 0x8002_ffff);
     assert_eq!(read_u32(0x210), 0x5455_5274);
@@ -905,8 +902,15 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(read_u32(0x2a8), 0x0000_0041);
     assert_eq!(read_u32(0x2ac), 0x0000_000c);
     assert_eq!(read_u32(0x2b8), 0x0008_ffff);
-    assert_eq!(read_u32(0x318), hw_tlv_header(0x06d, 160, 0));
-    assert_eq!(read_u32(0x3b8), 0x0000_0000);
+    for offset in [0x318, 0x340, 0x368, 0x390] {
+        assert_eq!(read_u32(offset), hw_tlv_header(0x06d, 4, 0));
+        assert_eq!(read_u32(offset + 8), hw_tlv_header(0x06d, 28, 0));
+    }
+    assert_eq!(read_u32(0x3b8), hw_tlv_header(0x12c, 0, 0));
+    assert_eq!(read_u32(0x3d4), hw_tlv_header(0x06d, 116, 0));
+    for offset in [0x3ec, 0x404, 0x41c, 0x434] {
+        assert_eq!(read_u32(offset), hw_tlv_header(0x06d, 20, 0));
+    }
     assert_eq!(
         read_u32(0x3c0),
         0x4b96_a000 + HWSCH_CMD_TYPE2_MSDU_LINK_OFF as u32
@@ -976,17 +980,68 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(hwsch.read_debug_mux_xray(&mut tx_io), 0x1414_1408);
     assert_eq!(tx_io.last_write(0x0caa_e020), Some(0x0000_0100));
 
-    // Drain HWSCH status ring containing WIFISCH_CMD_STATUS_E (0x0c3, 12 B)
-    let mut status_ring = [0u32; 32];
-    status_ring[0] = hw_tlv_header(0x0c3, 12, 0);
-    status_ring[1] = cmd.schedule_id;
-    status_ring[2] = 0; // TRANSMITTED
-    status_ring[3] = 0x1234_5678;
-    let (new_tp, summary) = drain_hwsch_status_ring(&status_ring, 0, 4);
-    assert_eq!(new_tp, 4);
+    // Captured Ring B prefix on IPQ8074. FES start and PPDU start are not completions.
+    let mut status_ring = [0u32; 64];
+    status_ring[..19].copy_from_slice(&[
+        0x3186,
+        0x4901,
+        0x0029_00ff,
+        0x10,
+        0x9230,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x41f8,
+        0x006c_8c68,
+        0,
+        0x0080_0000,
+        0x1414,
+    ]);
+    let (new_tp, summary) = drain_hwsch_status_ring(&status_ring, 0, 19);
+    assert_eq!(new_tp, 19);
+    assert_eq!(summary.cmd_err_count, 0);
+    assert_eq!(summary.cmd_ok_count, 0);
+    assert_eq!(summary.fes_end_count, 0);
+
+    // A truncated payload can still occupy 12 dwords after rounding.
+    let mut truncated = [0u32; 12];
+    truncated[0] = hw_tlv_header(0xf9, 43, 0);
+    truncated[1] = cmd.schedule_id;
+    assert!(!HwschAuxStatusEntry::decode(truncated).is_cmd_status());
+    status_ring[..12].copy_from_slice(&truncated);
+    let (tp, summary) = drain_hwsch_status_ring(&status_ring, 0, 11);
+    assert_eq!(tp, 0);
+    assert_eq!(summary.cmd_ok_count, 0);
+    let (tp, summary) = drain_hwsch_status_ring(&status_ring, 0, 12);
+    assert_eq!(tp, 12);
+    assert_eq!(summary.cmd_ok_count, 0);
+
+    // Wrap the schedule ID and status fields through slot zero.
+    status_ring[63] = hw_tlv_header(0xf9, 44, 0);
+    status_ring[0] = cmd.schedule_id;
+    status_ring[1] = 8 << 16;
+    let (new_tp, summary) = drain_hwsch_status_ring(&status_ring, 63, 11);
+    assert_eq!(new_tp, 11);
     assert_eq!(summary.cmd_ok_count, 1);
     assert_eq!(summary.cmd_err_count, 0);
     assert_eq!(summary.last_schedule_id, cmd.schedule_id);
+
+    // Leave a complete second record pending when the caller's output is full.
+    status_ring[11] = hw_tlv_header(0xf9, 44, 0);
+    status_ring[12] = 0x4901;
+    status_ring[13] = (3 << 27) | (9 << 16);
+    let mut events = [(0, 0); 1];
+    let (tp, _, count) = drain_hwsch_status_ring_events(&status_ring, 63, 23, &mut events);
+    assert_eq!((tp, count, events[0]), (11, 1, (cmd.schedule_id, 0)));
+    let (tp, summary, count) = drain_hwsch_status_ring_events(&status_ring, tp, 23, &mut events);
+    assert_eq!((tp, count, events[0]), (23, 1, (0x4901, 3)));
+    assert_eq!(summary.cmd_err_count, 1);
 
     // Parse an RXDMA0 LOCAL_PKT buffer containing an 802.11 Probe Request (40 B incl. 4 B FCS)
     let mut rx_buf = [0u8; 512];

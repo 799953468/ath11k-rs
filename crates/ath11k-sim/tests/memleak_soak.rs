@@ -647,17 +647,16 @@ fn soak_100k_hwsch_cmd_and_status_tlv_ring_wraparound() {
             continue;
         }
 
-        // Write a WIFISCH_CMD_STATUS_E (tag 0x0c3, 12B = 3 payload dwords).
-        status_ring[status_hp] = hw_tlv_header(0x0c3, 12, 0);
+        // Scheduler command status, including the header, occupies 12 dwords.
+        status_ring[status_hp] = hw_tlv_header(0xf9, 44, 0);
         status_ring[(status_hp + 1) % STATUS_RING_DWORDS] = iter as u32;
-        status_ring[(status_hp + 2) % STATUS_RING_DWORDS] = 0; // cmd_status = OK
-        status_ring[(status_hp + 3) % STATUS_RING_DWORDS] = 0;
-        status_hp = (status_hp + 4) % STATUS_RING_DWORDS;
+        status_ring[(status_hp + 2) % STATUS_RING_DWORDS] = 8 << 16;
+        status_hp = (status_hp + 12) % STATUS_RING_DWORDS;
 
         // Every 17th iteration, also emit a >256-byte WIFITX_FES_STATUS_END_E TLV (320 B = 80 dw)
         // which previously would have been truncated by `.min(64)` and desynchronized the ring!
         if iter % 17 == 0 {
-            status_ring[status_hp] = hw_tlv_header(0x088, 320, 0);
+            status_ring[status_hp] = hw_tlv_header(0xc6, 320, 0);
             for w in 1..=80 {
                 status_ring[(status_hp + w) % STATUS_RING_DWORDS] = 0xdead_0000 | (w as u32);
             }

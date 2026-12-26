@@ -1824,11 +1824,12 @@ impl HtcWmiHttEngine {
                     );
                 }
 
-                // Under passive builds (or when TX is not armed), reply immediately with OK so
-                // hostapd/mac80211 stays responsive; under `experimental_ota_tx_1chain`, real
-                // `HWSCH` Ring 9 completion emits `WMI_MGMT_TX_COMPLETION_EVENTID` via `tick()`.
+                // Stage C must report a rejected submission as DISCARD to mac80211.
                 if !deferred_hw_comp {
-                    self.send_wmi_mgmt_tx_completion(ce_dma, reply_eid, desc_id, 0, pdev_id, 0, 0);
+                    let status = u32::from(cfg!(feature = "experimental_ota_tx_1chain"));
+                    self.send_wmi_mgmt_tx_completion(
+                        ce_dma, reply_eid, desc_id, status, pdev_id, 0, 0,
+                    );
                 }
             }
             WMI_VDEV_STOP_CMDID => {

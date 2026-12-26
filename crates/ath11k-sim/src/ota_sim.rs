@@ -1268,7 +1268,7 @@ impl OtaSystemSim {
                     frame_with_fcs: frame,
                 });
 
-                // Emit `WIFITX_FES_STATUS_END_E (0x088, 72 B)` + `WIFISCH_CMD_STATUS_E (0x0c3, 12 B)`
+                // Emit FES end and scheduler command status
                 // into the HWSCH Status Ring in DDR and advance hardware Status Ring HP.
                 let status_base =
                     RegIo::read32(&self.bus, hwsch.reg(HwschController::STATUS_RING_BASE_LSB));
@@ -1278,29 +1278,36 @@ impl OtaSystemSim {
                 ) as usize;
                 let mut st_hp = self.hwsch_status_hw_hp[idx] as usize;
 
-                // TLV A: WIFITX_FES_STATUS_END_E (tag 0x088, len 72 B = 18 dwords)
+                // HAL_TX_FES_STATUS_END
                 self.write_status_ring_dw(
                     status_base,
                     status_cap,
                     &mut st_hp,
-                    hw_tlv_header(0x088, 72, 0),
+                    hw_tlv_header(0x0c6, 40, 0),
                 );
                 let mut z = 0usize;
-                while z < 18 {
+                while z < 10 {
                     self.write_status_ring_dw(status_base, status_cap, &mut st_hp, 0);
                     z += 1;
                 }
 
-                // TLV B: WIFISCH_CMD_STATUS_E (tag 0x0c3, len 12 B = 3 dwords: schedule_id, status=0, 0)
+                // HAL_SCHEDULER_COMMAND_STATUS, 12 dwords including the header
                 self.write_status_ring_dw(
                     status_base,
                     status_cap,
                     &mut st_hp,
-                    hw_tlv_header(0x0c3, 12, 0),
+                    hw_tlv_header(0x0f9, 44, 0),
                 );
                 self.write_status_ring_dw(status_base, status_cap, &mut st_hp, schedule_id);
-                self.write_status_ring_dw(status_base, status_cap, &mut st_hp, 0); // cmd_status = 0 (OK)
-                self.write_status_ring_dw(status_base, status_cap, &mut st_hp, 0);
+                self.write_status_ring_dw(
+                    status_base,
+                    status_cap,
+                    &mut st_hp,
+                    u32::from(kick.ring_idx) << 16,
+                );
+                for _ in 3..12 {
+                    self.write_status_ring_dw(status_base, status_cap, &mut st_hp, 0);
+                }
 
                 self.hwsch_status_hw_hp[idx] = st_hp as u16;
                 self.bus

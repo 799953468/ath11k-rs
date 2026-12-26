@@ -3044,14 +3044,13 @@ fn stage_c_hwsch_ring8_beacon_and_ring9_mgmt_tx_completion_emits_wmi_event() {
     // Emit both an OK (`cmd_status = 0`) and an error (`cmd_status = 2`) `WIFISCH_CMD_STATUS_E`
     // into the HWSCH status ring and verify `drain_hwsch_status_ring_events` + WMI completion layout.
     let err_sched_id = (cmd.schedule_id & !0xff) | 0x2b;
-    let status_words: [u32; 6] = [
-        hw_tlv_header(0x0c3, 8, 0),
-        cmd.schedule_id,
-        0x0000_0000, // cmd_status = 0 (OK)
-        hw_tlv_header(0x0c3, 8, 0),
-        err_sched_id,
-        0x0000_0002, // cmd_status = 2 (TX error -> WMI discard)
-    ];
+    let mut status_words = [0u32; 24];
+    status_words[0] = hw_tlv_header(0xf9, 44, 0);
+    status_words[1] = cmd.schedule_id;
+    status_words[2] = u32::from(HWSCH_RING_MGMT) << 16;
+    status_words[12] = hw_tlv_header(0xf9, 44, 0);
+    status_words[13] = err_sched_id;
+    status_words[14] = (2 << 27) | (u32::from(HWSCH_RING_MGMT) << 16);
     for (idx, &w) in status_words.iter().enumerate() {
         sim.bus
             .ddr_write_u32(SIM_HWSCH_STATUS_RING_BASE + (idx as u32) * 4, w);
@@ -3067,8 +3066,8 @@ fn stage_c_hwsch_ring8_beacon_and_ring9_mgmt_tx_completion_emits_wmi_event() {
         .map(|c| u32::from_le_bytes(*c))
         .collect();
     let mut events = [(0u32, 0u8); 8];
-    let (new_tp, summary, ev_cnt) = drain_hwsch_status_ring_events(&ring_u32, 0, 6, &mut events);
-    assert_eq!(new_tp, 6);
+    let (new_tp, summary, ev_cnt) = drain_hwsch_status_ring_events(&ring_u32, 0, 24, &mut events);
+    assert_eq!(new_tp, 24);
     assert_eq!(ev_cnt, 2);
     assert_eq!(summary.cmd_ok_count, 1);
     assert_eq!(summary.cmd_err_count, 1);

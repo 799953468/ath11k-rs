@@ -169,7 +169,7 @@ pub struct PcssPdmemHeader {
     /// (`m3_fw.elf 0x1ee50` hardware ROBE PPDU counter + latest PSDU length).
     /// Offset `0x09E8` has zero references in stock `m3_fw.elf`.
     pub cck_robe_psdu_xray: u32,
-    /// `+0x56C..+0x57B` (`0x09EC..0x09FB`): Tail padding up to `0x09FC`.
+    /// Sticky DEMF/ROBE status at 0x09EC, then IRQ 27/170 and active 170/178 counts.
     pub reserved_9ec: [u32; 4],
     /// `+0x57C` (`0x09FC`): Live M3 RX baseband IRQ telemetry packed for Q6 X-ray
     /// (`(rxtd_irqs << 16) | ((demfront_irqs & 0xFF) << 8) | (robe_irqs & 0xFF)`).
@@ -777,6 +777,32 @@ pub fn update_ofdm_raw_status_xray_pdmem(raw_demf_130018: u32, raw_robe2_122018:
         let hi = ((prev >> 16) & 0xFFFF) | (raw_demf_130018 & 0xFFFF);
         let lo = (prev & 0xFFFF) | (raw_robe2_122018 & 0xFFFF);
         write_volatile(addr_of_mut!((*hdr).reserved_9ec[0]), (hi << 16) | lo);
+    }
+}
+
+#[cfg(feature = "cck_rx")]
+pub enum OfdmIrq {
+    Fft = 0,
+    Detection = 1,
+    RobeSig = 2,
+    ActiveFft = 3,
+    PpduEnd = 4,
+    ValidLsig = 5,
+}
+
+/// Each ISR updates its own wrapping halfword, even when another IRQ preempts it.
+#[cfg(feature = "cck_rx")]
+#[inline(always)]
+pub fn count_ofdm_irq(irq: OfdmIrq) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    // SAFETY: Six aligned halfwords in PDMEM 0x09f0..0x09fc on the local M3.
+    unsafe {
+        let counts = addr_of_mut!((*hdr).reserved_9ec)
+            .cast::<u32>()
+            .add(1)
+            .cast::<u16>();
+        let counter = counts.add(irq as usize);
+        write_volatile(counter, read_volatile(counter).wrapping_add(1));
     }
 }
 

@@ -2730,7 +2730,7 @@ pub fn build_hwsch_cmd_type2_tx(
     let chain_mask = u32::from(params.tx_chain_mask & 0x0f);
     let tpc = u32::from(params.tx_power_half_dbm);
 
-    // +0x000: WIFISCH_CMD_BUFFER_START_E (tag=0x07b, len=0x47c)
+    // +0x000: WIFISCHEDULER_TLV_E (tag=0x07b, len=0x47c)
     write_u32_le_buf(out, 0x000, hw_tlv_header(0x07b, 0x047c, 0));
     // +0x004: WIFIDUMMY_E (tag=0x06d, len=0)
     write_u32_le_buf(out, 0x004, hw_tlv_header(0x06d, 0, 0));
@@ -2747,10 +2747,8 @@ pub fn build_hwsch_cmd_type2_tx(
     // word2: stock `0x4b1adb60` & `0x4b1adbc8` (`bit[9] | bit[8]`)
     write_u32_le_buf(out, 0x014, (1u32 << 9) | (1u32 << 8));
     write_u32_le_buf(out, 0x018, 0);
-    // word4: stock `0x4b1abf48..0x4b1ac008` ONLY sets `bit[18]` (`tqm_cmd_expected`) when
-    // `0x4b42e710[cmd_type] != 0` (TQM `cmd_type >= 3`); for non-TQM `cmd_type = 2`,
-    // `0x4b42e710[2] == 0` so `bit[18]` MUST be `0` (otherwise `TXDMA` stalls waiting on TQM
-    // at `+0x4040 = 0x0013` / `+0x3054 = 0x000F` without issuing any MXI read!).
+    // The stock type 2 template has no TQM command (0x4b42e710[2]).
+    // Keep TX_FES_SETUP.tqm_cmd_expected clear.
     write_u32_le_buf(out, 0x01c, 0);
     // word5..word8: stock `0x4b1adb74..0x4b1adba8` per-BW attempt/stream LUT
     write_u32_le_buf(out, 0x020, 0x0000_4101);
@@ -2760,13 +2758,15 @@ pub fn build_hwsch_cmd_type2_tx(
 
     // +0x030..+0x03b: WIFIDUMMY_E (len=8)
     write_u32_le_buf(out, 0x030, hw_tlv_header(0x06d, 8, 0));
+    write_u32_le_buf(out, 0x034, hw_tlv_header(0x06d, 0, 0));
+    write_u32_le_buf(out, 0x038, hw_tlv_header(0x06d, 0, 0));
 
-    // +0x03c: WIFIPCU_PPDU_SETUP_INIT_E (tag=0x077, len=312, verified `0x4b1acb3c..0x4b1acebc`,
+    // +0x03c: WIFIPDG_FES_SETUP_E (tag=0x077, len=312, verified `0x4b1acb3c..0x4b1acebc`,
     // `0x4b1af570..0x4b1af66c`, `0x4b1b0450..0x4b1b0870`, `0x4b25bd20..0x4b25bd8c`)
     write_u32_le_buf(out, 0x03c, hw_tlv_header(0x077, 312, 0));
-    let pcu_init_w0 =
+    let pdg_fes_w0 =
         (1u32 << 26) | (response_type & 0x1f) | if params.is_beacon { 1u32 << 17 } else { 0 };
-    write_u32_le_buf(out, 0x040, pcu_init_w0);
+    write_u32_le_buf(out, 0x040, pdg_fes_w0);
     // Stock `0x4b1acd04..0x4b1acd30` & `0x4b1acb7c..0x4b1acb90`: max TXOP/BW duration defaults (`0xffff`).
     write_u32_le_buf(out, 0x044, 0xffff_ffff);
     write_u32_le_buf(out, 0x048, 0xffff_0000);
@@ -2776,7 +2776,7 @@ pub fn build_hwsch_cmd_type2_tx(
     // Stock `0x4b1ace64` (`+0x18` bits[17:16] = 1) & `0x4b1acd0c` (`+0x1c` bit[16] = 1).
     write_u32_le_buf(out, 0x058, 0x0001_0000);
     write_u32_le_buf(out, 0x05c, 0x0001_0000);
-    // BW20 protection rate/power entry inside `WIFIPCU_PPDU_SETUP_INIT_E` (`+0x064..+0x070`, stock `0x4b1af570..0x4b1af66c`)
+    // BW20 protection rate/power entry inside `WIFIPDG_FES_SETUP_E` (`+0x064..+0x070`, stock `0x4b1af570..0x4b1af66c`)
     write_u32_le_buf(out, 0x064, chain_mask << 1);
     write_u32_le_buf(
         out,
@@ -2810,9 +2810,9 @@ pub fn build_hwsch_cmd_type2_tx(
     // Stock `0x4b1b07a0..0x4b1b0830`: 11a OFDM 6M (`0x4b4307c0[3] = 3` -> `0x30`), 11b CCK 1M (`0x103` -> `0x31`).
     write_u32_le_buf(out, 0x124, if params.is_5ghz { 0x30 } else { 0x31 });
 
-    // +0x178: WIFIPDG_FES_SETUP_E (tag=0x075, len=132, verified `0x4b1acc18..0x4b1acca4`, `0x4b1af710..0x4b1af984`, `0x4b1b02f4..0x4b1b0304`)
+    // +0x178: WIFIPCU_PPDU_SETUP_INIT_E (tag=0x075, len=132, verified `0x4b1acc18..0x4b1acca4`, `0x4b1af710..0x4b1af984`, `0x4b1b02f4..0x4b1b0304`)
     write_u32_le_buf(out, 0x178, hw_tlv_header(0x075, 132, 0));
-    let pdg_response_bits = if params.is_beacon || params.no_ack {
+    let pcu_response_bits = if params.is_beacon || params.no_ack {
         0x00u32
     } else {
         0x20u32
@@ -2822,7 +2822,7 @@ pub fn build_hwsch_cmd_type2_tx(
     write_u32_le_buf(
         out,
         0x17c,
-        (1u32 << 25) | (1u32 << 10) | (1u32 << 8) | pdg_response_bits,
+        (1u32 << 25) | (1u32 << 10) | (1u32 << 8) | pcu_response_bits,
     );
     // word1 (`+0x180`): `ppdu_allow_bw20 = bit[6]` (`0x0000_0040`, stock `0x4b1b0300`!).
     // Without `bit[6]` (BW20) / `bit[7..9]` (BW40/80/160), TXPCU immediately flushes with
@@ -2843,7 +2843,7 @@ pub fn build_hwsch_cmd_type2_tx(
     // word31 (`+0x1f8`): `user_bitmap_lo = 1 << 0` (stock `0x4b1af728`)
     write_u32_le_buf(out, 0x1f8, 0x0000_0001);
 
-    // +0x200: WIFISCH_WAIT_INSTR_E (tag=0x19c, len=0)
+    // +0x200: WIFISCH_CRITICAL_TLV_REFERENCE_E (tag=0x19c, len=0)
     write_u32_le_buf(out, 0x200, hw_tlv_header(0x19c, 0, 0));
 
     // +0x204: WIFITX_PEER_ENTRY_E (tag=0x09a, len=52, verified stock `0x4b1ae2c4..0x4b1ae360`):
@@ -2870,7 +2870,7 @@ pub fn build_hwsch_cmd_type2_tx(
     write_u32_le_buf(out, 0x208 + 0x0c, 0x0000_0070); // key_type = 7 (NO_CIPHER / Open)
     write_u32_le_buf(out, 0x208 + 0x10, 0);
 
-    // +0x23c: WIFIPCU_PPDU_SETUP_START_E (tag=0x097, len=44, verified stock `0x4b1afecc`,
+    // +0x23c: WIFIPDG_USER_SETUP_E (tag=0x097, len=44, verified stock `0x4b1afecc`,
     // `0x4b1b025c..0x4b1b02f0`, `0x4b1b0c40..0x4b1b0c84`, `0x4b1b0d24`):
     // - `+0x240` (`payload + 0x00`): `0x0020_0000` (`bits[24:18] = 8` BW20 TXPCU user threshold;
     //                                stock `0x4b1b02c4..0x4b1b02f0` with `0x4b50fff8 = 0x3183`)
@@ -2894,13 +2894,13 @@ pub fn build_hwsch_cmd_type2_tx(
     write_u32_le_buf(out, 0x278, hw_tlv_header(0x119, 40, 0));
     write_u32_le_buf(out, 0x27c, u32::from(params.frame_ctl));
 
-    // +0x2a4: WIFIPCU_PPDU_SETUP_END_E (tag=0x0e7, len=8, verified `0x4b1ab284..9c`, `0x4b1ac034`)
+    // +0x2a4: WIFIRXPCU_SETUP_E (tag=0x0e7, len=8, verified `0x4b1ab284..9c`, `0x4b1ac034`)
     // word0 (`+0x2a8`): `bits[5:0] = num_users (1)` | `bit[6] = 1` (`0x0000_0041`).
     write_u32_le_buf(out, 0x2a4, hw_tlv_header(0x0e7, 8, 0));
     write_u32_le_buf(out, 0x2a8, (1u32 << 6) | 1u32);
     write_u32_le_buf(out, 0x2ac, 0x0000_000c);
 
-    // +0x2b0: WIFITX_MPDU_QUEUE_HEAD_E (tag=0x0e8, len=32, verified `0x4b1ae040`)
+    // +0x2b0: WIFIRXPCU_USER_SETUP_E (tag=0x0e8, len=32, verified `0x4b1ae040`)
     // word1 (`+0x2b8`): `ra_hi | (1 << 19)` when no ext-link pointer is chained.
     write_u32_le_buf(out, 0x2b0, hw_tlv_header(0x0e8, 32, 0));
     write_u32_le_buf(out, 0x2b4, ra_lo);
@@ -2908,20 +2908,22 @@ pub fn build_hwsch_cmd_type2_tx(
 
     // +0x2d4: WIFIDUMMY_E (len=60)
     write_u32_le_buf(out, 0x2d4, hw_tlv_header(0x06d, 60, 0));
-    // +0x314: WIFIPCU_PPDU_SETUP_END_INFO_E (tag=0x0e4, len=0)
+    // +0x314: WIFITX_FES_SETUP_COMPLETE_E (tag=0x0e4, len=0)
     write_u32_le_buf(out, 0x314, hw_tlv_header(0x0e4, 0, 0));
-    // +0x318..+0x3bb: 164 B WIFIDUMMY_E (len=160) covering the unused TQM instruction region AND
-    // eliminating the orphan `tag 0x12c` (`WIFITQM_SCH_INSTR_GLOBAL_END_E`, `0x4b42f430[1] == 0`)
-    // that stock non-TQM `cmd_type = 1` omits before `WIFITX_MPDU_START_E` (`+0x3bc`).
-    write_u32_le_buf(out, 0x318, hw_tlv_header(0x06d, 160, 0));
+    // Type 2 reserves four pairs of dummy TLVs (0x4b1ab780..0x4b1ab7d8).
+    // Keep TQM_SCH_INSTR_GLOBAL_END at 0x4b42f430[2] before MPDU_INFO.
+    for slot in 0..4 {
+        let offset = 0x318 + slot * 0x28;
+        write_u32_le_buf(out, offset, hw_tlv_header(0x06d, 4, 0));
+        write_u32_le_buf(out, offset + 8, hw_tlv_header(0x06d, 28, 0));
+    }
+    write_u32_le_buf(out, 0x3b8, hw_tlv_header(0x12c, 0, 0));
 
-    // +0x3bc: WIFITX_MPDU_START_E slot 0 (tag=0x096, len=20, verified `0x4b1a8ec0..0x4b1a8f8c`,
+    // +0x3bc: WIFIMPDU_INFO_E slot 0 (tag=0x096, len=20, verified `0x4b1a8ec0..0x4b1a8f8c`,
     // `0x4b1a914c..0x4b1a9154`, `0x4b2383e4..0x4b238440`):
     // - word0 (`+0x3c0`): `msdu_link_paddr_lo`
     // - word1 (`+0x3c4`): `msdu_link_paddr_hi` (`bits[7:0]` ONLY; `bits[31:11]` = sw_buf_cookie = 0)
-    // - word2 (`+0x3c8`): `msdu_index (0)` (`[2:0]`, selects `msdu_0` at `TX_MSDU_LINK + 0x08`!
-    //                     Setting `1` here made `TXDMA` fetch zeroed `msdu_1` at `+0x514` and
-    //                     stall in `TXDMA+0x4040 = 0x0013` with `TXOLE = 0x0000` in live `0.5tx18`!)
+    // - word2 (`+0x3c8`): `msdu_index` (`[2:0]`, entry 0 at `TX_MSDU_LINK + 0x08`)
     //                     | `(mpdu_len_with_fcs << 4)` (`[17:4]`)
     //                     | `(seq_num << 18)` (`[29:18]`) | `bit[30]` (`frame_not_from_tqm`)
     // - word3 (`+0x3cc`): `0`
@@ -2941,20 +2943,24 @@ pub fn build_hwsch_cmd_type2_tx(
     write_u32_le_buf(out, 0x3cc, 0);
     write_u32_le_buf(out, 0x3d0, 1u32 << 16);
 
-    // +0x3d4..+0x44b: Collapse unused TX_MPDU_START slots 1..5 (120 B = 4 + 116) into WIFIDUMMY_E
-    write_u32_le_buf(out, 0x3d4, hw_tlv_header(0x06d, 116, 0));
+    // A single dummy spans all five unused MPDU slots (0x4b1a8fb0..0x4b1a904c).
+    // Stock also initializes the nested slot headers before coalescing them.
+    write_u32_le_buf(out, 0x3d4, hw_tlv_header(0x06d, 5 * 24 - 4, 0));
+    for slot in 2..6 {
+        write_u32_le_buf(out, 0x3bc + slot * 24, hw_tlv_header(0x06d, 20, 0));
+    }
 
-    // +0x44c: WIFITX_MPDU_END_E (tag=0x117, len=0)
+    // +0x44c: WIFIMPDU_INFO_END_E (tag=0x117, len=0)
     write_u32_le_buf(out, 0x44c, hw_tlv_header(0x117, 0, 0));
-    // +0x450: WIFITX_MPDU_QUEUE_EXT_E (tag=0x118, len=36, verified `0x4b1a9054..9c`, `0x4b23868c..a4`)
+    // +0x450: WIFIMPDU_INFO_BITMAP_E (tag=0x118, len=36, verified `0x4b1a9054..9c`, `0x4b23868c..a4`)
     // - word0 (`+0x454`): `starting_seq_num` (`bits[11:0]`)
     // - word1 (`+0x458`): `mpdu_bitmap_lo = 1 << 0` (1 MPDU queued in slot 0!)
     write_u32_le_buf(out, 0x450, hw_tlv_header(0x118, 36, 0));
     write_u32_le_buf(out, 0x454, u32::from(params.seq_num) & 0x0fff);
     write_u32_le_buf(out, 0x458, 0x0000_0001);
-    // +0x478: WIFITX_FES_SETUP_COMPLETE_E (tag=0x12b, len=0)
+    // +0x478: WIFIMPDU_INFO_GLOBAL_END_E (tag=0x12b, len=0)
     write_u32_le_buf(out, 0x478, hw_tlv_header(0x12b, 0, 0));
-    // +0x47c: WIFISCH_CMD_END_E (tag=0x183, len=0)
+    // +0x47c: WIFISCHEDULER_END_E (tag=0x183, len=0)
     write_u32_le_buf(out, 0x47c, hw_tlv_header(0x183, 0, 0));
 
     // +0x4fc: 128-byte TX_MSDU_LINK (entry 0 at +0x4fc + 0x08 = +0x504)
@@ -3023,6 +3029,7 @@ pub struct HwschAuxStatusEntry {
 impl HwschAuxStatusEntry {
     /// Hardware TLV tag for `WIFISCH_CMD_STATUS_E` in Ring A (`0x4b25a0b0`, `bits[9:1] = 0x0f9`).
     pub const TAG_SCH_CMD_STATUS: u16 = 0x0f9;
+    const CMD_STATUS_BYTES: u16 = (HwschController::AUX_SRNG_ENTRY_DWORDS as u16 - 1) * 4;
 
     /// Decode a 12-dword Ring A entry (`raw[0..12]`).
     ///
@@ -3057,6 +3064,7 @@ impl HwschAuxStatusEntry {
     /// Returns `true` when this record is `WIFISCH_CMD_STATUS_E (0x0f9)`.
     pub const fn is_cmd_status(&self) -> bool {
         self.tlv_tag == Self::TAG_SCH_CMD_STATUS
+            && decode_hw_tlv_header(self.w0).1 == Self::CMD_STATUS_BYTES
     }
 }
 
@@ -3126,7 +3134,7 @@ pub fn drain_hwsch_status_ring(
 }
 
 /// Detailed variant of [`drain_hwsch_status_ring`] that also records up to `out_events.len()`
-/// `(schedule_id, cmd_status)` pairs from `WIFISCH_CMD_STATUS_E (0x0c3)` TLVs so firmware can
+/// `(schedule_id, cmd_status)` pairs from `HAL_SCHEDULER_COMMAND_STATUS (0xf9)` TLVs so firmware can
 /// distinguish Ring 8 Beacon vs Ring 9 Mgmt completions and emit exact `WMI_MGMT_TX_COMPLETION_EVENTID`.
 pub fn drain_hwsch_status_ring_events(
     ring_dwords: &[u32],
@@ -3169,12 +3177,22 @@ pub fn drain_hwsch_status_ring_events(
             break;
         }
 
-        if tag == 0x0c3 && payload_dw >= 2 {
-            // WIFISCH_CMD_STATUS_E (12 B): word0 = schedule_id, word1[3:0] = cmd_status
-            // SAFETY: Both indices are strictly `< ring_len`.
-            let sched_id = unsafe { core::ptr::read_volatile(base_ptr.add((cur + 1) % ring_len)) };
-            let status_w = unsafe { core::ptr::read_volatile(base_ptr.add((cur + 2) % ring_len)) };
-            let cmd_status = (status_w & 0x0f) as u8;
+        // HAL_TX_FES_STATUS_START (0xc3) shares the schedule ID with the
+        // command completion. Its second word contains no execution result.
+        if tag == HwschAuxStatusEntry::TAG_SCH_CMD_STATUS
+            && len_bytes == HwschAuxStatusEntry::CMD_STATUS_BYTES
+        {
+            if !out_events.is_empty() && ev_count == out_events.len() {
+                break;
+            }
+            let mut raw = [0u32; 12];
+            for (index, word) in raw.iter_mut().enumerate() {
+                // SAFETY: The entire TLV is available, including across wrap.
+                *word = unsafe { core::ptr::read_volatile(base_ptr.add((cur + index) % ring_len)) };
+            }
+            let entry = HwschAuxStatusEntry::decode(raw);
+            let sched_id = entry.schedule_id;
+            let cmd_status = entry.exec_status;
             summary.last_schedule_id = sched_id;
             summary.last_cmd_status = cmd_status;
             if cmd_status == 0 {
@@ -3186,8 +3204,8 @@ pub fn drain_hwsch_status_ring_events(
                 out_events[ev_count] = (sched_id, cmd_status);
                 ev_count += 1;
             }
-        } else if tag == 0x088 {
-            // WIFITX_FES_STATUS_END_E (72 B)
+        } else if tag == 0x0c6 {
+            // HAL_TX_FES_STATUS_END
             summary.fes_end_count = summary.fes_end_count.saturating_add(1);
         }
 
