@@ -2794,8 +2794,13 @@ pub fn build_hwsch_cmd_type2_tx(
         (chain_mask << 16) | ((tpc & 0xff) << 8) | (tpc & 0xff),
     );
     // BW20 DATA PPDU rate/power/chain-mask entry (`payload + 0xa4..+0xb3` = `+0x0e4..+0x0f3`) &
-    // BW20 extra rate flags (`payload + 0xe4` = `+0x124`), verified stock `0x4b1b0450..0x4b1b0870`.
-    write_u32_le_buf(out, 0x0e4, ((pkt_type & 0x0f) << 25) | (chain_mask << 1));
+    // BW20 extra rate flags (`payload + 0xe4` = `+0x124`), verified stock `0x4b1b02c8` (`bit[31] = 1`
+    // BW20 DATA valid!) & `0x4b1b0450..0x4b1b0870`.
+    write_u32_le_buf(
+        out,
+        0x0e4,
+        (1u32 << 31) | ((pkt_type & 0x0f) << 25) | (chain_mask << 1),
+    );
     write_u32_le_buf(out, 0x0e8, 1u32 | ((tpc & 0xff) << 3) | (chain_mask << 19));
     write_u32_le_buf(out, 0x0ec, ((tpc & 0xff) << 8) | ((tpc & 0xff) << 24));
     write_u32_le_buf(out, 0x0f0, chain_mask << 8);
@@ -2862,12 +2867,17 @@ pub fn build_hwsch_cmd_type2_tx(
     write_u32_le_buf(out, 0x208 + 0x0c, 0x0000_0070); // key_type = 7 (NO_CIPHER / Open)
     write_u32_le_buf(out, 0x208 + 0x10, 0);
 
-    // +0x23c: WIFIPCU_PPDU_SETUP_START_E (tag=0x097, len=44, verified stock `0x4b1b025c`,
-    // `0x4b1b08ec..0x4b1b0940`, `0x4b1b0c40..0x4b1b0c84`):
-    // - `+0x25c` (`payload + 0x1c`): `0x00c0_0001` for legacy 11a OFDM / 11b CCK (`pkt_type < 2`)
+    // +0x23c: WIFIPCU_PPDU_SETUP_START_E (tag=0x097, len=44, verified stock `0x4b1afecc`,
+    // `0x4b1b025c..0x4b1b02f0`, `0x4b1b0c40..0x4b1b0c84`, `0x4b1b0d24`):
+    // - `+0x240` (`payload + 0x00`): `0x0020_0000` (`bits[24:18] = 8` BW20 TXPCU user threshold;
+    //                                stock `0x4b1b02c4..0x4b1b02f0` with `0x4b50fff8 = 0x3183`)
+    // - `+0x250` (`payload + 0x10`): `1 << 20` (`0x0010_0000`, stock `0x4b1afecc`)
+    // - `+0x25c` (`payload + 0x1c`): `0x0640_0001` for legacy 11a OFDM / 11b CCK (`0x4b1b0c44`)
     // - `+0x260` (`payload + 0x20`): `bw20_rate_code` (`bits[3:0]`, duplicated to high halfword)
     write_u32_le_buf(out, 0x23c, hw_tlv_header(0x097, 44, 0));
-    write_u32_le_buf(out, 0x240 + 0x1c, 0x00c0_0001);
+    write_u32_le_buf(out, 0x240, 0x0020_0000);
+    write_u32_le_buf(out, 0x240 + 0x10, 1u32 << 20);
+    write_u32_le_buf(out, 0x240 + 0x1c, 0x0640_0001);
     let start_rate_lo = rate_code & 0x0f;
     write_u32_le_buf(out, 0x240 + 0x20, start_rate_lo | (start_rate_lo << 16));
 

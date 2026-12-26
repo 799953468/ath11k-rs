@@ -870,8 +870,8 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(read_u32(0x054), 0x0000_0000);
     assert_eq!(read_u32(0x058), 0x0001_0000);
     assert_eq!(read_u32(0x05c), 0x0001_0000);
-    // Verify `0.5tx18` BW20 DATA PPDU rate/power/chain-mask block (`+0x0e4..+0x0f0`, `+0x124`)
-    assert_eq!(read_u32(0x0e4), 0x0000_001e); // pkt_type=0 (11a) << 25 | chain_mask(0x0f) << 1
+    // Verify `0.5tx18`/`0.5tx24` BW20 DATA PPDU rate/power/chain-mask block (`+0x0e4..+0x0f0`, `+0x124`)
+    assert_eq!(read_u32(0x0e4), 0x8000_001e); // bit[31] (stock 0x4b1b02c8) | pkt_type=0 (11a) << 25 | chain_mask(0x0f) << 1
     assert_eq!(read_u32(0x0e8), 1u32 | (40u32 << 3) | (0x0fu32 << 19));
     assert_eq!(read_u32(0x0ec), (40u32 << 8) | (40u32 << 24));
     assert_eq!(read_u32(0x0f0), 0x0fu32 << 8);
@@ -882,8 +882,9 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(read_u32(0x19c), 0x0000_1000);
     assert_eq!(read_u32(0x1f0), 0x0000_02c0);
     assert_eq!(read_u32(0x1f8), 0x0000_0001); // user_bitmap_lo = user 0
-                                              // Verify `0.5tx11`/`0.5tx18` stock-aligned TX pipeline TLVs:
-                                              // - `WIFIPCU_PPDU_SETUP_START_E` (`+0x25c = 0x00c0_0001`, `+0x260 = 0x0003_0003` 6M OFDM)
+                                              // Verify `0.5tx11`/`0.5tx18`/`0.5tx24` stock-aligned TX pipeline TLVs:
+                                              // - `WIFIPCU_PPDU_SETUP_START_E` (`+0x240 = 0x0020_0000`, `+0x250 = 0x0010_0000`,
+                                              //   `+0x25c = 0x0640_0001`, `+0x260 = 0x0003_0003` 6M OFDM)
                                               // - `WIFIPCU_PPDU_SETUP_END_E` (`+0x2a8 = (1 << 6) | 1`, `num_users = 1`)
                                               // - `WIFITX_MPDU_QUEUE_HEAD_E` (`+0x2b8 = ra_hi | (1 << 19)`)
                                               // - `WIFITX_MPDU_START_E` (`+0x3c4 = paddr_hi`, `+0x3c8` has `mpdu_len<<4` + `seq<<18` + `bit[30]`,
@@ -893,7 +894,9 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(read_u32(0x20c), 0x8002_ffff);
     assert_eq!(read_u32(0x210), 0x5455_5274);
     assert_eq!(read_u32(0x214), 0x0000_0070); // key_type = 7 (NO_CIPHER, stock 0x4b1ae2c4)
-    assert_eq!(read_u32(0x25c), 0x00c0_0001);
+    assert_eq!(read_u32(0x240), 0x0020_0000);
+    assert_eq!(read_u32(0x250), 0x0010_0000);
+    assert_eq!(read_u32(0x25c), 0x0640_0001);
     assert_eq!(read_u32(0x260), 0x0003_0003);
     assert_eq!(read_u32(0x2a8), 0x0000_0041);
     assert_eq!(read_u32(0x2ac), 0x0000_000c);
