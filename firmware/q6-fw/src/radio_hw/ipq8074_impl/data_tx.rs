@@ -26,6 +26,7 @@ enum Transfer {
         mac_idx: usize,
         tx: PendingHwschTx,
         peer_id: u16,
+        bufferable: bool,
         started: u32,
         ticks: u32,
     },
@@ -40,6 +41,7 @@ pub(super) struct State {
     transfer: Transfer,
     active_gtk: [Option<u8>; 16],
     sequences: [[u16; 17]; 2],
+    wake_at: [Option<u32>; 2],
 }
 
 impl State {
@@ -49,6 +51,7 @@ impl State {
             transfer: Transfer::Idle,
             active_gtk: [None; 16],
             sequences: [[0; 17]; 2],
+            wake_at: [None; 2],
         }
     }
 
@@ -72,13 +75,78 @@ impl State {
         }
     }
 
+    /// Use the other per-radio beacon slot for each live TIM. The firmware
+    /// keeps the host's template intact for the next TBTT and key rotation.
+    pub(super) fn beacon(&self, index: usize, mac: &MacSafeState) -> (u32, u16) {
+        let stride = super::BCN_TMPL_SLOT_SIZE;
+        let first = super::BCN_TMPL_DDR_BASE + index as u32 * 2 * stride;
+        let target = if mac.bcn_paddr == first {
+            first + stride
+        } else {
+            first
+        };
+        let original = (mac.bcn_paddr, mac.bcn_len);
+        if !matches!(mac.bcn_paddr.checked_sub(first), Some(offset) if offset == 0 || offset == stride)
+            || u32::from(mac.bcn_len) > stride
+        {
+            return original;
+        }
+        // SAFETY: the scheduler calls this with both TX rings idle. These
+        // non-overlapping slots are reserved for this MAC in the DDR map.
+        let (template, dst) = unsafe {
+            (
+                slice::from_raw_parts(mac.bcn_paddr as *const u8, usize::from(mac.bcn_len)),
+                slice::from_raw_parts_mut(target as *mut u8, stride as usize),
+            )
+        };
+        let Some(len) = self
+            .rings
+            .beacon_with_tim(index as u8 + 1, template, dst, mac.bcn_tx_ok)
+        else {
+            return original;
+        };
+        smem::mem_barrier();
+        (target, len as u16)
+    }
+
+    pub(super) fn beacon_complete(&mut self, index: usize, sent: bool) {
+        if sent && self.rings.has_buffered(index as u8 + 1) {
+            // Allow a station to exit doze and clear the scheduler's PM bit.
+            let hw = HwschController::new(mac_idx_to_wmac(index));
+            self.wake_at[index] = Some(hw.read_tsf1_lo(&PhysMmio).wrapping_add(3_000));
+        }
+    }
+
+    pub(super) fn beacon_tick(&mut self, index: usize) {
+        self.rings.beacon_tick(index as u8 + 1);
+    }
+
+    pub(super) fn retire_peer(&mut self, index: usize, peer: u16) {
+        self.rings.discard_buffered(index as u8 + 1, Some(peer));
+        if let Transfer::Scheduled {
+            mac_idx,
+            peer_id,
+            bufferable,
+            ..
+        } = &mut self.transfer
+        {
+            if *mac_idx == index && *peer_id == peer {
+                *bufferable = false;
+            }
+        }
+    }
+
     pub(super) fn scheduled(&self, index: usize) -> bool {
         matches!(self.transfer, Transfer::Scheduled { mac_idx, .. } if mac_idx == index)
     }
 
     pub(super) fn observe(&mut self, index: usize, event: HwschTxEvent) -> Option<u8> {
         let Transfer::Scheduled {
-            mac_idx, tx, peer_id, ..
+            mac_idx,
+            tx,
+            peer_id,
+            bufferable,
+            ..
         } = &mut self.transfer
         else {
             return None;
@@ -88,6 +156,22 @@ impl State {
         }
         let status = tx.observe(event)?;
         clear_staging();
+        // A QCU filter result precedes PHY transmission. Retain only the
+        // host mapping and revalidate the controlled port on each retry.
+        const QCU_FILTERED: u8 = 5;
+        if status == QCU_FILTERED && *bufferable && (1..=MAX_PEERS).contains(&usize::from(*peer_id))
+        {
+            let (ast, _) = super::peer_addresses(*peer_id);
+            // SAFETY: the peer is live and its AST slot is owned by Q6.
+            let aid = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*ast).words[10])) };
+            if self
+                .rings
+                .defer_filtered(&mut PhysMmio, *peer_id, (aid & 0x1fff) as u16)
+            {
+                self.transfer = Transfer::Idle;
+                return None;
+            }
+        }
         self.transfer = Transfer::Releasing {
             peer_id: *peer_id,
             delivered: status == 0,
@@ -95,7 +179,13 @@ impl State {
         Some(status)
     }
 
-    pub(super) fn cancel(&mut self, index: usize) {
+    pub(super) fn stop(&mut self, index: usize) {
+        self.wake_at[index] = None;
+        self.rings.discard_buffered(index as u8 + 1, None);
+        self.cancel(index);
+    }
+
+    fn cancel(&mut self, index: usize) {
         if let Transfer::Scheduled {
             mac_idx, peer_id, ..
         } = self.transfer
@@ -146,6 +236,15 @@ impl State {
             }
             Transfer::Idle => {}
         }
+        for (index, wake) in self.wake_at.iter_mut().enumerate() {
+            if let Some(due) = *wake {
+                let hw = HwschController::new(mac_idx_to_wmac(index));
+                if hw.read_tsf1_lo(io).wrapping_sub(due) < 0x8000_0000 {
+                    self.rings.after_beacon(index as u8 + 1);
+                    *wake = None;
+                }
+            }
+        }
         let Some(exit) = self.rings.front(io).copied() else {
             return;
         };
@@ -153,7 +252,11 @@ impl State {
             let Some(mac) = macs.get(idx) else {
                 return false;
             };
-            mac.vdev_up && mac.bcn_active && mac.tx_armed && exit.vdev_id() == Some(mac.bcn_vdev_id)
+            !self.rings.retry_expired()
+                && mac.vdev_up
+                && mac.bcn_active
+                && mac.tx_armed
+                && exit.vdev_id() == Some(mac.bcn_vdev_id)
         });
         if let Some(index) = index {
             let mac = &mut macs[index];
@@ -191,7 +294,8 @@ impl State {
         // SAFETY: TCL validated this direct DMA mapping. Linux keeps the
         // buffer immutable and mapped through the WBM completion.
         let msdu = unsafe { slice::from_raw_parts(address as *const u8, length) };
-        let packet = ApTxPacket::parse(bss, exit, msdu)?;
+        let mut packet = ApTxPacket::parse(bss, exit, msdu)?;
+        packet.set_more_data(self.rings.more_data());
         let slot = if packet.is_group() {
             if bss.privacy {
                 let id = self.active_gtk[usize::from(bss.vdev_id)]?;
@@ -258,6 +362,7 @@ impl State {
             mac_idx: index,
             tx: PendingHwschTx::new(command.schedule_id, !packet.is_group()),
             peer_id,
+            bufferable: packet.can_buffer(),
             started,
             ticks: 0,
         })

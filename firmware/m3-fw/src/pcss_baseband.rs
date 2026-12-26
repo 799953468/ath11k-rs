@@ -2717,6 +2717,17 @@ unsafe fn handle_ofdm_sig_decoded() {
     publish_cck_xray(true);
 }
 
+/// A fresh RXTD detection can preempt the previous ROBE end interrupt.
+/// Match the outstanding PHYRX_RSSI_LEGACY with PHYRX_PKT_END before
+/// overwriting the PPDU state or handing the PHY interface to CCK.
+#[cfg(feature = "cck_rx")]
+#[inline]
+unsafe fn close_pending_ofdm(ofdm: *mut OfdmRxEngine) {
+    if read_volatile(addr_of_mut!((*ofdm).sig_parsed)) != 0 {
+        finish_ofdm_ppdu(true);
+    }
+}
+
 /// Complete an active OFDM PPDU on `ROBE IRQ 110` (`m3_fw.elf 0x32034 -> 0x457F8 + 0x46AB0`)
 /// or cleanly recover `RXTD`/`DEMFRONT`/`ROBE` on `RXTD IRQ 25` abort.
 #[cfg(feature = "cck_rx")]
@@ -3545,6 +3556,8 @@ unsafe fn handle_cck_irq32() -> bool {
 
         // Transition `[0x8028]` -> `8` (in-packet streaming, `m3_fw.elf 0x1F210..0x1F214`).
         write_volatile(addr_of_mut!((*eng).cck_sync_armed), 8);
+        // The CCK stream owns ROBE now. Only the pending MAC end is needed.
+        close_pending_ofdm(OFDM_RX_ENGINE.as_ptr());
 
         let rate_code = (plcp >> 22) & 0x3;
         let short_preamble = (plcp >> 24) & 0x1;
@@ -4884,7 +4897,8 @@ pub fn handle_rxtd_dfs_irq(irq_num: u32) {
                 let is_5g = read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0;
                 let coupled = is_5g && crate::pcss_ipc::is_coupled_secondary();
                 let streaming = read_volatile(addr_of_mut!((*eng).cck_sync_armed)) == 8;
-                if !streaming && read_volatile(addr_of_mut!((*ofdm).sig_parsed)) == 0 {
+                if !streaming {
+                    close_pending_ofdm(ofdm);
                     // 0x4958e supplies 0x88 to 0x3df34 before dispatching task 17.
                     let rx_mask = read_mmio(RXTD_IRQ_MASK);
                     write_mmio(RXTD_IRQ_MASK, 0xffff_8f1f);
@@ -5047,6 +5061,7 @@ pub fn handle_rxtd_dfs_irq(irq_num: u32) {
             let is_5g = read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0;
             let cck_streaming = !is_5g && read_volatile(addr_of_mut!((*eng).cck_sync_armed)) == 8;
             if read_volatile(addr_of_mut!((*ofdm).armed)) != 0 && !cck_streaming {
+                close_pending_ofdm(ofdm);
                 let trained = read_volatile(addr_of_mut!((*ofdm).training_ready));
                 let ts_raw = read_mmio(RXTD_OFDM_DET_TS_458);
                 let cfo_raw = read_mmio(RXTD_OFDM_DET_CFO_450);

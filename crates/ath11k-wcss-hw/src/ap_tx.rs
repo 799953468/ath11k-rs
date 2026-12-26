@@ -14,6 +14,7 @@ pub const MAX_MSDU: usize = 2304;
 pub const FRAME_CAPACITY: usize = MAX_MSDU + 64;
 
 const FC_PROTECTED: u16 = 1 << 14;
+const FC_MORE_DATA: u16 = 1 << 13;
 const FC_FROM_DS: u16 = 1 << 9;
 const FC_QOS: u16 = 1 << 7;
 const DATA_FROM_AP: u16 = FC_FROM_DS | 0x08;
@@ -108,6 +109,7 @@ pub struct ApTxPacket<'a> {
     payload: &'a [u8],
     checksum_flags: u8,
     protected: bool,
+    more_data: bool,
     raw_iv: Option<[u8; 8]>,
 }
 
@@ -212,6 +214,7 @@ impl<'a> ApTxPacket<'a> {
             checksum_flags: ((exit.words[25] >> 25) & 0x1f) as u8,
             protected: protect,
             raw_iv,
+            more_data: false,
         })
     }
 
@@ -225,6 +228,16 @@ impl<'a> ApTxPacket<'a> {
 
     pub fn tid(&self) -> Option<u8> {
         self.tid
+    }
+
+    /// Firmware can assign a fresh PN when replaying a filtered Ethernet
+    /// or native frame. Raw frames with a host IV retain their original owner.
+    pub fn can_buffer(&self) -> bool {
+        !self.is_group() && self.ethertype != EAPOL && self.raw_iv.is_none()
+    }
+
+    pub fn set_more_data(&mut self, pending: bool) {
+        self.more_data = pending && self.can_buffer();
     }
 
     fn check_port(&self, peer: Option<&HwPeerEntry>) -> Result<()> {
@@ -282,6 +295,9 @@ impl<'a> ApTxPacket<'a> {
             None
         };
         let mut fc = DATA_FROM_AP;
+        if self.more_data {
+            fc |= FC_MORE_DATA;
+        }
         let mut header_len = 24;
         if self.tid.is_some() {
             fc |= FC_QOS;
@@ -513,12 +529,42 @@ const _: () = assert!(RELEASE_SHADOW + 4 <= crate::ap_rx::RINGS_BASE);
 const _: () = assert!(crate::ap_rx::RINGS_END <= DATA_TLV_BASE);
 const _: () = assert!(DATA_TLV_BASE + HWSCH_CMD_TYPE2_TLV_BUF_SIZE as u32 <= DATA_FRAME_BASE);
 
-/// Keep ownership of the current TCL slot until its completion is visible to
-/// WBM. A full release ring applies backpressure without losing a host cookie.
+// Each entry holds an outstanding Linux DMA mapping. Only a scheduler
+// QCU filter result guarantees that the frame never reached the air.
+const PS_SLOTS: usize = 16;
+const PS_BEACONS: u8 = 10;
+const MAX_AID: u16 = 2007;
+
+#[derive(Clone, Copy)]
+struct BufferedTx {
+    exit: TclExit,
+    peer: u16,
+    aid: u16,
+    remaining: u8,
+    ready: bool,
+}
+
+impl BufferedTx {
+    const EMPTY: Self = Self {
+        exit: TclExit {
+            words: [0; TCL_EXIT_DWORDS],
+        },
+        peer: 0,
+        aid: 0,
+        remaining: 0,
+        ready: false,
+    };
+}
+
+/// Live TCL entries keep their tail until WBM accepts the completion.
+/// A sleeping station transfers that ownership to a bounded slot instead.
 pub struct ApTxRings {
     exit_tail: u32,
     release_head: u32,
     front: Option<TclExit>,
+    buffered: [BufferedTx; PS_SLOTS],
+    used: usize,
+    retry: Option<usize>,
 }
 
 impl ApTxRings {
@@ -527,6 +573,9 @@ impl ApTxRings {
             exit_tail: 0,
             release_head: 0,
             front: None,
+            buffered: [BufferedTx::EMPTY; PS_SLOTS],
+            used: 0,
+            retry: None,
         }
     }
 
@@ -584,6 +633,15 @@ impl ApTxRings {
 
     pub fn front(&mut self, io: &impl RegIo) -> Option<&TclExit> {
         if self.front.is_none() {
+            if let Some(slot) = self.buffered[..self.used]
+                .iter()
+                .position(|item| item.ready)
+            {
+                self.front = Some(self.buffered[slot].exit);
+                self.retry = Some(slot);
+            }
+        }
+        if self.front.is_none() {
             let head = io.read32(tcl::TCL2FW.r2_hp_phys());
             if head >= EXIT_SIZE
                 || !head.is_multiple_of(TCL_EXIT_DWORDS as u32)
@@ -599,6 +657,157 @@ impl ApTxRings {
             self.front = Some(TclExit { words });
         }
         self.front.as_ref()
+    }
+
+    fn advance_exit(&mut self, io: &mut impl RegIo) {
+        self.exit_tail = (self.exit_tail + TCL_EXIT_DWORDS as u32) % EXIT_SIZE;
+        io.write32_barrier(tcl::TCL2FW.r2_tp_phys(), self.exit_tail);
+    }
+
+    /// Park a filtered unicast. A retry keeps its original expiry and cookie.
+    pub fn defer_filtered(&mut self, io: &mut impl RegIo, peer: u16, aid: u16) -> bool {
+        let Some(exit) = self.front else {
+            return false;
+        };
+        if peer == 0 || !(1..=MAX_AID).contains(&aid) || !exit.has_host_owner() {
+            return false;
+        }
+        if let Some(slot) = self.retry {
+            let item = &self.buffered[slot];
+            if item.peer != peer || item.aid != aid || item.remaining == 0 {
+                return false;
+            }
+            // Keep later frames behind the first filtered frame for this station.
+            for pending in &mut self.buffered[slot..self.used] {
+                if pending.peer == peer
+                    && pending.exit.pdev_id() == exit.pdev_id()
+                    && pending.remaining != 0
+                {
+                    pending.ready = false;
+                }
+            }
+            self.retry = None;
+        } else {
+            let Some(item) = self.buffered.get_mut(self.used) else {
+                return false;
+            };
+            *item = BufferedTx {
+                exit,
+                peer,
+                aid,
+                remaining: PS_BEACONS,
+                ready: false,
+            };
+            self.used += 1;
+            self.advance_exit(io);
+        }
+        self.front = None;
+        true
+    }
+
+    /// Age host mappings at each TBTT, including missed beacons.
+    pub fn beacon_tick(&mut self, pdev: u8) {
+        for item in &mut self.buffered[..self.used] {
+            if item.exit.pdev_id() == pdev {
+                item.remaining = item.remaining.saturating_sub(1);
+                item.ready |= item.remaining == 0;
+            }
+        }
+    }
+
+    pub fn has_buffered(&self, pdev: u8) -> bool {
+        self.buffered[..self.used]
+            .iter()
+            .any(|item| item.exit.pdev_id() == pdev && item.remaining != 0)
+    }
+
+    /// Give the scheduler another chance after the station sees its TIM bit.
+    pub fn after_beacon(&mut self, pdev: u8) {
+        for item in &mut self.buffered[..self.used] {
+            if item.exit.pdev_id() == pdev {
+                item.ready = true;
+            }
+        }
+    }
+
+    pub fn more_data(&self) -> bool {
+        let Some(slot) = self.retry else {
+            return false;
+        };
+        let current = &self.buffered[slot];
+        self.buffered[slot + 1..self.used].iter().any(|item| {
+            item.peer == current.peer
+                && item.exit.pdev_id() == current.exit.pdev_id()
+                && item.remaining != 0
+        })
+    }
+
+    /// Drain through the same WBM backpressure path even on peer or AP teardown.
+    pub fn discard_buffered(&mut self, pdev: u8, peer: Option<u16>) {
+        for item in &mut self.buffered[..self.used] {
+            if item.exit.pdev_id() == pdev && peer.is_none_or(|id| item.peer == id) {
+                item.remaining = 0;
+                item.ready = true;
+            }
+        }
+    }
+
+    pub fn retry_expired(&self) -> bool {
+        self.retry
+            .is_some_and(|slot| self.buffered[slot].remaining == 0)
+    }
+
+    /// Merge firmware-buffered AIDs into the host TIM. Work in the inactive
+    /// slot so changing the partial bitmap cannot overwrite a live template.
+    pub fn beacon_with_tim(
+        &self,
+        pdev: u8,
+        template: &[u8],
+        dst: &mut [u8],
+        sent: u32,
+    ) -> Option<usize> {
+        let mut pos = 36;
+        while pos < template.len() {
+            let id = template[pos];
+            let size = usize::from(*template.get(pos + 1)?);
+            let end = pos + 2 + size;
+            let ie = template.get(pos + 2..end)?;
+            if id != 5 {
+                pos = end;
+                continue;
+            }
+            if size < 4 || ie[1] == 0 || ie[0] >= ie[1] {
+                return None;
+            }
+            let mut bitmap = [0u8; MAX_AID as usize / 8 + 1];
+            let offset = usize::from(ie[2] & 0xfe);
+            bitmap
+                .get_mut(offset..offset + size - 3)?
+                .copy_from_slice(&ie[3..]);
+            for item in &self.buffered[..self.used] {
+                if item.exit.pdev_id() == pdev && item.remaining != 0 {
+                    bitmap[usize::from(item.aid / 8)] |= 1 << (item.aid & 7);
+                }
+            }
+            let first = bitmap.iter().position(|&b| b != 0).unwrap_or(0) & !1;
+            let last = bitmap.iter().rposition(|&b| b != 0).unwrap_or(0);
+            let partial = &bitmap[first..=last];
+            let tail = pos + 5 + partial.len();
+            let len = tail + template.len() - end;
+            let output = dst.get_mut(..len)?;
+            let period = u32::from(ie[1]);
+            let count = (u32::from(ie[0]) + period - sent % period) % period;
+            let group = if count == 0 { ie[2] & 1 } else { 0 };
+            output[..=pos].copy_from_slice(&template[..=pos]);
+            output[pos + 1] = (3 + partial.len()) as u8;
+            output[pos + 2] = count as u8;
+            output[pos + 3] = ie[1];
+            output[pos + 4] = first as u8 | group;
+            output[pos + 5..tail].copy_from_slice(partial);
+            output[tail..].copy_from_slice(&template[end..]);
+            return Some(len);
+        }
+        None
     }
 
     /// A false result leaves the front descriptor owned by the caller.
@@ -623,8 +832,13 @@ impl ApTxRings {
             io.write32_barrier(ring.r2_hp_phys(), next);
             self.release_head = next;
         }
-        self.exit_tail = (self.exit_tail + TCL_EXIT_DWORDS as u32) % EXIT_SIZE;
-        io.write32_barrier(tcl::TCL2FW.r2_tp_phys(), self.exit_tail);
+        if let Some(slot) = self.retry.take() {
+            self.buffered.copy_within(slot + 1..self.used, slot);
+            self.used -= 1;
+            self.buffered[self.used] = BufferedTx::EMPTY;
+        } else {
+            self.advance_exit(io);
+        }
         self.front = None;
         true
     }

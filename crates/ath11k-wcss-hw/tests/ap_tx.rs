@@ -71,7 +71,7 @@ fn eapol_precedes_port_authorization_and_ordinary_traffic_requires_an_active_ptk
     assert_eq!(word(&tlvs, 0x214), 0x70);
     assert_eq!(peer.tx_pn, [0; 8]);
     let ip = ethernet(STA, 0x0800, &[1; 50]);
-    let data = ApTxPacket::parse(BSS, &exit(&ip, 2), &ip).unwrap();
+    let mut data = ApTxPacket::parse(BSS, &exit(&ip, 2), &ip).unwrap();
     assert!(data
         .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
         .is_err());
@@ -96,9 +96,12 @@ fn eapol_precedes_port_authorization_and_ordinary_traffic_requires_an_active_ptk
     assert_eq!(word(&tlvs, 0x3cc), 1);
     assert_eq!(u64::from_le_bytes(peer.tx_pn), 2);
     assert!(peer.apply_linux_key(4, 0, true, &[0x5a; 16], [0; 8]));
+    data.set_more_data(true);
     data.build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
         .unwrap();
     assert_eq!(word(&tlvs, 0x3cc), 2);
+    assert_eq!(&frame[..2], &[0x88, 0x62]);
+    assert_eq!(word(&tlvs, 0x27c), 0x0004_6288);
     peer.retire_pairwise_key();
     assert!(data
         .build(SCHEDULE, Some(&mut peer), &mut frame, &mut tlvs)
@@ -305,6 +308,128 @@ fn tcl_to_fw_to_wbm_wraps_with_backpressure_and_one_completion_per_buffer() {
         assert_eq!(io.read32(tcl::TCL2FW.r2_tp_phys()), head);
         assert_eq!(io.read32(wbm::FW2WBM_RELEASE.r2_hp_phys()), next);
     }
+}
+
+fn queue_sleeping_frame(bus: &mut Bus, rings: &mut ApTxRings, slot: u32, peer: u16, aid: u16) {
+    let mut descriptor = exit(&[1; 100], 2);
+    descriptor.words[1] = ((slot + 1) << 11) | (4 << 8);
+    let offset = slot * TCL_EXIT_DWORDS as u32;
+    for (i, value) in descriptor.words.iter().enumerate() {
+        bus.write32(TCL_EXIT_BASE + (offset + i as u32) * 4, *value);
+    }
+    let next = ((slot + 1) % 16) * TCL_EXIT_DWORDS as u32;
+    bus.write32(tcl::TCL2FW.r2_hp_phys(), next);
+    let release = bus.read32(wbm::FW2WBM_RELEASE.r2_hp_phys());
+    assert_eq!(rings.front(bus).unwrap().words[1], descriptor.words[1]);
+    assert!(rings.defer_filtered(bus, peer, aid));
+    assert_eq!(bus.read32(tcl::TCL2FW.r2_tp_phys()), next);
+    assert_eq!(bus.read32(wbm::FW2WBM_RELEASE.r2_hp_phys()), release);
+}
+
+#[test]
+fn sleeping_peer_uses_a_partial_tim_and_one_host_completion() {
+    let mut bus = Bus::default();
+    let mut rings = ApTxRings::new();
+    rings.init(&mut bus);
+    queue_sleeping_frame(&mut bus, &mut rings, 0, 7, 25);
+    assert!(rings.front(&bus).is_none());
+    let mut template = vec![0; 36];
+    template.extend([0, 1, b'x', 5, 4, 0, 3, 1, 0, 3, 1, 6]);
+    let mut dst = [0; 512];
+    let len = rings.beacon_with_tim(2, &template, &mut dst, 1).unwrap();
+    assert_eq!(&dst[39..len], &[5, 5, 2, 3, 2, 0, 2, 3, 1, 6]);
+    assert_eq!(
+        rings.beacon_with_tim(2, &template, &mut dst[..len - 1], 1),
+        None
+    );
+    assert_eq!(rings.beacon_with_tim(2, &template[..43], &mut dst, 0), None);
+    let len = rings.beacon_with_tim(1, &template, &mut dst, 0).unwrap();
+    assert_eq!(&dst[..len], &template);
+    rings.after_beacon(1);
+    assert!(rings.front(&bus).is_none());
+    rings.after_beacon(2);
+    let cookie = rings.front(&bus).unwrap().words[1];
+    assert!(rings.defer_filtered(&mut bus, 7, 25));
+    assert!(rings.front(&bus).is_none());
+    rings.after_beacon(2);
+    assert_eq!(rings.front(&bus).unwrap().words[1], cookie);
+    bus.write32(wbm::FW2WBM_RELEASE.r2_tp_phys(), 8);
+    assert!(!rings.finish(&mut bus, true, 7));
+    bus.write32(wbm::FW2WBM_RELEASE.r2_tp_phys(), 0);
+    assert!(rings.finish(&mut bus, true, 7));
+    assert!(!rings.finish(&mut bus, true, 7));
+    assert_eq!(bus.read32(FW_RELEASE_BASE + 4), cookie);
+    assert_eq!(bus.read32(tcl::TCL2FW.r2_tp_phys()), TCL_EXIT_DWORDS as u32);
+    assert_eq!(bus.read32(wbm::FW2WBM_RELEASE.r2_hp_phys()), 8);
+    let len = rings.beacon_with_tim(2, &template, &mut dst, 3).unwrap();
+    assert_eq!(&dst[..len], &template);
+}
+
+#[test]
+fn tim_merges_host_bits_and_expires_unclaimed_and_retired_frames() {
+    let mut bus = Bus::default();
+    let mut rings = ApTxRings::new();
+    rings.init(&mut bus);
+    queue_sleeping_frame(&mut bus, &mut rings, 0, 7, 2007);
+    queue_sleeping_frame(&mut bus, &mut rings, 1, 6, 1);
+    let mut template = vec![0; 36];
+    template.extend([5, 4, 0, 2, 3, 0x80]);
+    let mut dst = [0; 512];
+    let len = rings.beacon_with_tim(2, &template, &mut dst, 0).unwrap();
+    assert_eq!(&dst[36..44], &[5, 254, 0, 2, 1, 2, 0, 0x80]);
+    assert_eq!(dst[len - 1], 0x80);
+    rings.discard_buffered(2, Some(6));
+    assert_eq!(rings.front(&bus).unwrap().words[1], 2 << 11 | 4 << 8);
+    assert!(rings.retry_expired());
+    assert!(!rings.defer_filtered(&mut bus, 6, 1));
+    assert!(rings.finish(&mut bus, false, 6));
+    assert!(rings.front(&bus).is_none());
+    for _ in 0..10 {
+        rings.beacon_tick(2);
+    }
+    assert_eq!(rings.front(&bus).unwrap().words[1], 1 << 11 | 4 << 8);
+    assert!(rings.retry_expired());
+    assert!(rings.finish(&mut bus, false, 7));
+    assert!(rings.front(&bus).is_none());
+    assert_eq!(bus.read32(wbm::FW2WBM_RELEASE.r2_hp_phys()), 16);
+    assert_eq!(
+        bus.read32(tcl::TCL2FW.r2_tp_phys()),
+        2 * TCL_EXIT_DWORDS as u32
+    );
+}
+
+#[test]
+fn filtered_fifo_preserves_order_and_more_data_across_wakeups() {
+    let mut bus = Bus::default();
+    let mut rings = ApTxRings::new();
+    rings.init(&mut bus);
+    queue_sleeping_frame(&mut bus, &mut rings, 0, 6, 1);
+    queue_sleeping_frame(&mut bus, &mut rings, 1, 7, 2);
+    rings.after_beacon(2);
+    assert!(rings.front(&bus).is_some());
+    assert!(!rings.more_data());
+    assert!(rings.finish(&mut bus, true, 6));
+    let oldest = rings.front(&bus).unwrap().words[1];
+    assert!(rings.defer_filtered(&mut bus, 7, 2));
+    queue_sleeping_frame(&mut bus, &mut rings, 2, 7, 2);
+    queue_sleeping_frame(&mut bus, &mut rings, 3, 6, 1);
+    rings.after_beacon(2);
+    assert_eq!(rings.front(&bus).unwrap().words[1], oldest);
+    assert!(rings.more_data());
+    assert!(rings.defer_filtered(&mut bus, 7, 2));
+    assert_eq!(rings.front(&bus).unwrap().words[1], 4 << 11 | 4 << 8);
+    assert!(rings.finish(&mut bus, true, 6));
+    assert!(rings.front(&bus).is_none());
+    rings.after_beacon(2);
+    assert_eq!(rings.front(&bus).unwrap().words[1], oldest);
+    assert!(rings.more_data());
+    assert!(rings.finish(&mut bus, true, 7));
+    assert_eq!(rings.front(&bus).unwrap().words[1], 3 << 11 | 4 << 8);
+    assert!(!rings.more_data());
+    assert!(rings.finish(&mut bus, true, 7));
+    assert!(!rings.has_buffered(2));
+    assert!(rings.front(&bus).is_none());
+    assert_eq!(bus.read32(wbm::FW2WBM_RELEASE.r2_hp_phys()), 32);
 }
 
 #[test]

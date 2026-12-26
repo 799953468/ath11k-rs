@@ -1715,6 +1715,7 @@ mod ipq8074_impl {
                     return;
                 };
                 st.pending_bcn = None;
+                self.data_tx.beacon_complete(mac_idx, status == 0);
                 if status == 0 {
                     st.bcn_tx_ok = st.bcn_tx_ok.saturating_add(1);
                 }
@@ -2083,7 +2084,7 @@ mod ipq8074_impl {
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
             let g = &mut *RADIO_STATE.0.get();
-            g.data_tx.cancel(mac_idx);
+            g.data_tx.stop(mac_idx);
             let st = &mut g.macs[mac_idx];
             st.tx_armed = false;
             st.bcn_active = false;
@@ -2991,6 +2992,8 @@ mod ipq8074_impl {
     pub fn on_peer_delete(pdev_id: u32, sw_peer_id: u16, was_associated: bool) {
         let mac_idx = pdev_to_mac_idx(pdev_id);
         let (ast, rx) = peer_addresses(sw_peer_id);
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        retire_buffered_peer(pdev_id, sw_peer_id);
         // SAFETY: invalidate the unique AST slot before releasing its target.
         unsafe { ptr::write_volatile(ptr::addr_of_mut!((*ast).words[1]), 0) };
         smem::mem_barrier();
@@ -3234,6 +3237,16 @@ mod ipq8074_impl {
         };
     }
 
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    pub(super) fn retire_buffered_peer(pdev_id: u32, sw_peer_id: u16) {
+        // SAFETY: peer changes and scheduler polling run on the Q6 worker.
+        unsafe {
+            (*RADIO_STATE.0.get())
+                .data_tx
+                .retire_peer(pdev_to_mac_idx(pdev_id), sw_peer_id);
+        }
+    }
+
     pub fn poll_ota_tx_rx(out_frame: &mut [u8]) -> Option<OtaRxMgmtMeta> {
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
@@ -3388,19 +3401,21 @@ mod ipq8074_impl {
                             // Preserve the TBTT cadence across TSF wrap and skip missed intervals.
                             let base = if late >= period { now } else { due };
                             st.next_bcn_tsf = Some(base.wrapping_add(period));
+                            state.data_tx.beacon_tick(mac_idx);
                             if st.pending_bcn.is_none()
                                 && st.pending_mgmt.is_none()
                                 && !data_scheduled
                                 && hwsch.read_cmd_ring_tp(&io, HWSCH_RING_BEACON).ok()
                                     == Some(st.hwsch_bcn_hp)
                             {
+                                let (frame, length) = state.data_tx.beacon(mac_idx, st);
                                 let _ = submit_1chain_cmd_type2_frame(
                                     &mut io,
                                     mac_idx,
                                     HWSCH_RING_BEACON,
                                     bcn_tlv_paddr(mac_idx),
-                                    st.bcn_paddr,
-                                    st.bcn_len,
+                                    frame,
+                                    length,
                                     st.bcn_vdev_id,
                                     true,
                                     true,
@@ -5761,6 +5776,12 @@ fn commit_peer_entry(pdev_id: u32, slot: usize, previous: HwPeerEntry, next: HwP
         let installed = next.flags & HwPeerEntry::FLAG_VALID != 0;
         let owner = if installed { &next } else { &previous };
         ipq8074_impl::update_group_tx_key(owner.vdev_id, owner.key_id, installed);
+    } else if previous.key != next.key
+        || previous.key_type != next.key_type
+        || previous.key_id != next.key_id
+        || (next.flags & HwPeerEntry::FLAG_AUTHORIZED) == 0
+    {
+        ipq8074_impl::retire_buffered_peer(pdev_id, previous.sw_peer_id);
     }
     true
 }
