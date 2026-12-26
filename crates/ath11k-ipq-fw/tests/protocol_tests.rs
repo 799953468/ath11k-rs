@@ -463,6 +463,9 @@ fn linux_key_install_distinguishes_pairwise_group_and_disable() {
 
     let mut cmd = [0u8; 124];
     cmd[..4].copy_from_slice(&0x0060_0064u32.to_le_bytes());
+    cmd[4] = 1;
+    cmd[8..14].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
+    cmd[16] = 2;
     cmd[24] = 4;
     cmd[28] = 19;
     cmd[84] = 16;
@@ -470,6 +473,9 @@ fn linux_key_install_distinguishes_pairwise_group_and_disable() {
     cmd[108..].fill(0xab);
     let ptk = parse_linux_key_install(&cmd).unwrap();
     assert!(ptk.pairwise);
+    assert_eq!(ptk.vdev_id, 1);
+    assert_eq!(ptk.mac, [2, 1, 2, 3, 4, 5]);
+    assert_eq!(ptk.key_idx, 2);
     assert_eq!(ptk.cipher, 4);
     assert_eq!(ptk.rx_pn[0], 19);
     assert_eq!(ptk.key, &[0xab; 16]);
@@ -487,6 +493,141 @@ fn linux_key_install_distinguishes_pairwise_group_and_disable() {
     assert!(parse_linux_key_install(&cmd).unwrap().key.is_empty());
     cmd[20] = 2;
     assert!(parse_linux_key_install(&cmd).is_none());
+}
+
+#[test]
+fn linux_key_command_checks_tkip_mics_key_slot_and_tlv_boundaries() {
+    use ath11k_ipq_fw::wmi::parse_linux_key_install;
+
+    let mut cmd = [0u8; 140];
+    cmd[..4].copy_from_slice(&0x0060_0064u32.to_le_bytes());
+    cmd[24] = 2;
+    cmd[84] = 32;
+    cmd[88] = 8;
+    cmd[92] = 8;
+    cmd[104..108].copy_from_slice(&0x0011_0020u32.to_le_bytes());
+    cmd[108..124].fill(1);
+    cmd[124..132].fill(2);
+    cmd[132..140].fill(3);
+    let tkip = parse_linux_key_install(&cmd).unwrap();
+    assert_eq!(tkip.key, &cmd[108..]);
+    for (offset, invalid) in [(2, 0x61), (5, 1), (16, 4), (88, 0), (92, 7), (104, 31)] {
+        let mut bad = cmd;
+        bad[offset] = invalid;
+        assert!(parse_linux_key_install(&bad).is_none());
+    }
+}
+
+#[test]
+fn linux_ap_port_requires_the_current_pairwise_handshake() {
+    use ath11k_ipq_fw::wmi::{parse_linux_peer_assoc_command, LinuxKeyInstall, LinuxPeerPort};
+
+    let mut cmd = [0u8; 28];
+    cmd[..4].copy_from_slice(&0x0065_0018u32.to_le_bytes());
+    cmd[4..10].copy_from_slice(&[2, 3, 4, 5, 6, 7]);
+    cmd[12] = 1;
+    cmd[16] = 1;
+    cmd[20] = 27;
+    cmd[24..].copy_from_slice(&0x0800_0004u32.to_le_bytes());
+    let assoc = parse_linux_peer_assoc_command(&cmd).unwrap();
+    assert!(assoc.new_assoc && assoc.pmf && assoc.needs_ptk && !assoc.authorized);
+    assert_eq!(assoc.aid, 27);
+
+    let mut port = LinuxPeerPort::closed();
+    port.associate(&assoc, true);
+    assert!(port.associated() && !port.authorized() && !port.pmf_active());
+    let mut key = LinuxKeyInstall {
+        vdev_id: assoc.vdev_id,
+        mac: assoc.mac,
+        key_idx: 1,
+        pairwise: false,
+        cipher: 4,
+        key: &[0x12; 16],
+        rx_pn: [0; 8],
+    };
+    port.update_key(&key, false);
+    assert!(!port.authorized());
+    port.set_authorized(true);
+    assert!(!port.authorized());
+    key.pairwise = true;
+    key.key_idx = 0;
+    let mut uncommitted = port;
+    uncommitted.update_key(&key, false);
+    assert!(!port.authorized());
+    port = uncommitted;
+    assert!(port.authorized() && port.pmf_active());
+
+    cmd[16] = 0;
+    cmd[24] |= 1;
+    let refresh = parse_linux_peer_assoc_command(&cmd).unwrap();
+    port.associate(&refresh, true);
+    assert!(port.authorized());
+    port.set_authorized(false);
+    port.associate(&refresh, true);
+    port.update_key(&key, true);
+    assert!(!port.authorized());
+    port.set_authorized(true);
+    assert!(port.authorized());
+
+    port.associate(&assoc, true);
+    assert!(!port.authorized());
+    port.update_key(&key, true);
+    assert!(!port.authorized());
+    key.key = &[0x34; 16];
+    port.update_key(&key, false);
+    assert!(port.authorized());
+    key.cipher = 0;
+    key.key = &[];
+    key.key_idx = 1;
+    port.update_key(&key, false);
+    assert!(port.authorized());
+    key.key_idx = 0;
+    port.update_key(&key, false);
+    assert!(!port.authorized() && !port.pmf_active());
+}
+
+#[test]
+fn linux_ap_supports_ptk_before_association_and_open_networks() {
+    use ath11k_ipq_fw::wmi::{LinuxKeyInstall, LinuxPeerAssoc, LinuxPeerPort};
+
+    let mut assoc = LinuxPeerAssoc {
+        vdev_id: 1,
+        mac: [2; 6],
+        new_assoc: true,
+        aid: 1,
+        authorized: false,
+        needs_ptk: true,
+        pmf: false,
+    };
+    let key = LinuxKeyInstall {
+        vdev_id: 1,
+        mac: assoc.mac,
+        key_idx: 0,
+        pairwise: true,
+        cipher: 9,
+        key: &[0x54; 32],
+        rx_pn: [0; 8],
+    };
+    let mut port = LinuxPeerPort::closed();
+    port.update_key(&key, false);
+    assert!(!port.authorized());
+    let mut sta = port;
+    port.associate(&assoc, true);
+    assert!(port.authorized());
+    sta.associate(&assoc, false);
+    assert!(!sta.authorized());
+    sta.set_authorized(true);
+    assert!(sta.authorized());
+
+    assoc.needs_ptk = false;
+    assoc.authorized = true;
+    let mut open = LinuxPeerPort::closed();
+    open.associate(&assoc, true);
+    assert!(open.authorized());
+    open.set_authorized(false);
+    assoc.new_assoc = false;
+    open.associate(&assoc, true);
+    assert!(!open.authorized());
 }
 
 #[test]

@@ -171,6 +171,9 @@ fn ipq8074_2g_tx_restart_preserves_installed_key_cache() {
 #[test]
 fn linux_keys_keep_peer_state_and_packet_numbers_across_retries() {
     for (cipher, len, mode) in [
+        (1, 5, HwCipherType::Wep40),
+        (1, 13, HwCipherType::Wep104),
+        (2, 32, HwCipherType::TkipWithMic),
         (4, 16, HwCipherType::Ccmp128),
         (4, 32, HwCipherType::Ccmp256),
         (9, 16, HwCipherType::Gcmp128),
@@ -178,6 +181,10 @@ fn linux_keys_keep_peer_state_and_packet_numbers_across_retries() {
     ] {
         let mut entry = HwPeerEntry::new_open([2; 6], 1, 7, 7, 7);
         entry.metadata[0] = 123;
+        assert!(entry.matches_peer(1, 7, [2; 6]));
+        assert!(!entry.matches_peer(0, 7, [2; 6]));
+        assert!(!entry.matches_peer(1, 8, [2; 6]));
+        assert!(!entry.matches_peer(1, 7, [4; 6]));
         let key = [0x55; 32];
         assert!(entry.apply_linux_key(cipher, 0, true, &key[..len], 5u64.to_le_bytes()));
         assert_eq!(entry.key_type, mode as u8);
@@ -188,6 +195,7 @@ fn linux_keys_keep_peer_state_and_packet_numbers_across_retries() {
         assert!(entry.apply_linux_key(cipher, 0, true, &key[..len], [0; 8]));
         assert_eq!(entry, installed);
         assert!(!entry.apply_linux_key(cipher, 0, true, &key[..15], [0; 8]));
+        assert!(!entry.apply_linux_key(cipher, 4, true, &key[..len], [0; 8]));
         assert_eq!(entry, installed);
         entry.set_authorized(true);
         assert!(entry.apply_linux_key(0, 1, true, &[], [0; 8]));

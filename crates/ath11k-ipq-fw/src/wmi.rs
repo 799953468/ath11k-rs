@@ -1167,9 +1167,23 @@ impl WmiMgmtRxMeta {
     }
 }
 
-/// Extract the station identity from a Linux WMI_PEER_ASSOC_COMPLETE_CMD.
+/// Fixed fields used by the Linux peer association and rate update paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxPeerAssoc {
+    pub vdev_id: u8,
+    pub mac: [u8; 6],
+    pub new_assoc: bool,
+    pub aid: u16,
+    pub authorized: bool,
+    pub needs_ptk: bool,
+    pub pmf: bool,
+}
+
 /// The 8-byte MAC field precedes vdev_id, unlike PEER_CREATE and SET_PARAM.
-pub fn parse_linux_peer_assoc(tlvs: &[u8]) -> Option<(u8, [u8; 6])> {
+pub fn parse_linux_peer_assoc_command(tlvs: &[u8]) -> Option<LinuxPeerAssoc> {
+    const PEER_AUTH: u32 = 1;
+    const PEER_NEED_PTK_4_WAY: u32 = 1 << 2;
+    const PEER_PMF: u32 = 1 << 27;
     const PEER_ASSOC_COMPLETE: u32 = 0x0065;
     let header = u32::from_le_bytes(tlvs.get(..4)?.try_into().ok()?);
     let fixed_len = (header & 0xffff) as usize;
@@ -1183,7 +1197,104 @@ pub fn parse_linux_peer_assoc(tlvs: &[u8]) -> Option<(u8, [u8; 6])> {
     if mac == [0; 6] || mac[0] & 1 != 0 {
         return None;
     }
-    Some((vdev_id, mac))
+    let new_assoc = match read_u32(fixed, 12) {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let flags = read_u32(fixed, 20);
+    Some(LinuxPeerAssoc {
+        vdev_id,
+        mac,
+        new_assoc,
+        aid: u16::try_from(read_u32(fixed, 16)).ok()?,
+        authorized: flags & PEER_AUTH != 0,
+        needs_ptk: flags & PEER_NEED_PTK_4_WAY != 0,
+        pmf: flags & PEER_PMF != 0,
+    })
+}
+
+/// Extract just the station identity for callers that do not manage the port.
+pub fn parse_linux_peer_assoc(tlvs: &[u8]) -> Option<(u8, [u8; 6])> {
+    let assoc = parse_linux_peer_assoc_command(tlvs)?;
+    Some((assoc.vdev_id, assoc.mac))
+}
+
+/// Controlled port for one mapped peer. EAPOL can use the association's
+/// queues while protected data waits for a successfully committed PTK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxPeerPort {
+    aid: Option<u16>,
+    needs_ptk: bool,
+    allow_data: bool,
+    ptk_index: Option<u8>,
+    pmf: bool,
+}
+
+impl LinuxPeerPort {
+    pub const fn closed() -> Self {
+        Self {
+            aid: None,
+            needs_ptk: false,
+            allow_data: false,
+            ptk_index: None,
+            pmf: false,
+        }
+    }
+
+    pub fn associated(&self) -> bool {
+        self.aid.is_some()
+    }
+
+    pub fn authorized(&self) -> bool {
+        self.associated() && self.allow_data && (!self.needs_ptk || self.ptk_index.is_some())
+    }
+
+    pub fn pmf_active(&self) -> bool {
+        self.pmf && self.ptk_index.is_some() && self.associated()
+    }
+
+    pub fn associate(&mut self, assoc: &LinuxPeerAssoc, is_ap: bool) {
+        // ath11k sends PEER_ASSOC with AUTH set for rate-only changes.
+        // Such a refresh must preserve both a working PTK and a host denial.
+        if self.aid == Some(assoc.aid)
+            && !assoc.new_assoc
+            && assoc.authorized
+            && self.needs_ptk == assoc.needs_ptk
+        {
+            return;
+        }
+        if self.associated() {
+            self.ptk_index = None;
+        }
+        self.aid = Some(assoc.aid);
+        self.needs_ptk = assoc.needs_ptk;
+        self.pmf = assoc.pmf;
+        // In AP mode Linux clears AUTH for the four-way handshake and
+        // expects key installation to release the data port.
+        self.allow_data = assoc.authorized || (is_ap && assoc.needs_ptk);
+    }
+
+    pub fn set_authorized(&mut self, allow: bool) {
+        self.allow_data = allow;
+    }
+
+    /// Stage a PTK transition. Commit this copy only after hardware accepts
+    /// the key and the authorization bit together.
+    pub fn update_key(&mut self, request: &LinuxKeyInstall<'_>, same_material: bool) {
+        if !request.pairwise {
+            return;
+        }
+        if request.cipher == 0 {
+            if self.ptk_index == Some(request.key_idx) {
+                self.ptk_index = None;
+                self.needs_ptk = true;
+            }
+        } else if !same_material || self.ptk_index.is_some() {
+            self.ptk_index = Some(request.key_idx);
+            self.needs_ptk = true;
+        }
+    }
 }
 
 /// Linux wmi_peer_reorder_queue_setup_cmd with a 40-bit REO queue address.
@@ -1228,6 +1339,9 @@ const LINUX_ARRAY_BYTE: u32 = 0x0011;
 /// Borrow the exact bytes from the Linux key command. Linux can retain the
 /// original key length on DISABLE_KEY, even though it supplies no key data.
 pub struct LinuxKeyInstall<'a> {
+    pub vdev_id: u8,
+    pub mac: [u8; 6],
+    pub key_idx: u8,
     pub pairwise: bool,
     pub cipher: u32,
     pub key: &'a [u8],
@@ -1235,10 +1349,15 @@ pub struct LinuxKeyInstall<'a> {
 }
 
 pub fn parse_linux_key_install(tlvs: &[u8]) -> Option<LinuxKeyInstall<'_>> {
-    let header = tlvs.get(..4)?;
-    let fixed_len = u16::from_le_bytes([header[0], header[1]]) as usize;
+    const VDEV_INSTALL_KEY: u32 = 0x0060;
+    let header = read_u32(tlvs.get(..4)?, 0);
+    let fixed_len = (header & 0xffff) as usize;
+    if header >> 16 != VDEV_INSTALL_KEY || fixed_len < 84 || fixed_len % 4 != 0 {
+        return None;
+    }
     let fixed = tlvs.get(4..4 + fixed_len)?;
-    if fixed.len() < 84 {
+    let key_idx = u8::try_from(read_u32(fixed, 12)).ok()?;
+    if key_idx > 3 {
         return None;
     }
     let pairwise = match read_u32(fixed, 16) {
@@ -1251,18 +1370,29 @@ pub fn parse_linux_key_install(tlvs: &[u8]) -> Option<LinuxKeyInstall<'_>> {
     let key = if cipher == 0 {
         &[][..]
     } else {
-        let array = tlvs.get(4 + ((fixed_len + 3) & !3)..)?;
+        let array = tlvs.get(4 + fixed_len..)?;
+        // Linux TKIP includes the temporal key and both 8-byte MIC keys.
+        if cipher == 2
+            && (fixed_len < 92 || len != 32 || read_u32(fixed, 84) != 8 || read_u32(fixed, 88) != 8)
+        {
+            return None;
+        }
         if array.len() < 4 || !(1..=32).contains(&len) {
             return None;
         }
         let array_header = read_u32(array, 0);
-        if array_header >> 16 != LINUX_ARRAY_BYTE {
+        if array_header >> 16 != LINUX_ARRAY_BYTE
+            || (array_header & 0xffff) as usize != (len + 3) & !3
+        {
             return None;
         }
         let bytes = array.get(4..4 + (array_header & 0xffff) as usize)?;
         bytes.get(..len)?
     };
     Some(LinuxKeyInstall {
+        vdev_id: u8::try_from(read_u32(fixed, 0)).ok()?,
+        mac: fixed[4..10].try_into().ok()?,
+        key_idx,
         pairwise,
         cipher,
         key,

@@ -23,6 +23,8 @@
 
 use core::cell::UnsafeCell;
 
+use ath11k_ipq_fw::wmi::{LinuxKeyInstall, LinuxPeerAssoc, LinuxPeerPort};
+
 use crate::boot_asm;
 use crate::ce_dma::{CeDmaEngine, CE_BUF_SIZE};
 use crate::mailbox;
@@ -399,6 +401,7 @@ impl AsciiBuf {
 struct VdevRecord {
     active: bool,
     up: bool,
+    is_ap: bool,
     pdev_id: u32,
     mac: [u8; 6],
 }
@@ -408,6 +411,7 @@ impl VdevRecord {
         Self {
             active: false,
             up: false,
+            is_ap: false,
             pdev_id: 1,
             mac: [0x02, 0x80, 0x74, 0x52, 0x55, 0x54],
         }
@@ -418,9 +422,7 @@ impl VdevRecord {
 #[derive(Clone, Copy)]
 struct PeerRecord {
     active: bool,
-    associated: bool,
-    authorized: bool,
-    use_4addr: bool,
+    port: LinuxPeerPort,
     pdev_id: u32,
     vdev_id: u8,
     sw_peer_id: u16,
@@ -432,9 +434,7 @@ impl PeerRecord {
     const fn empty() -> Self {
         Self {
             active: false,
-            associated: false,
-            authorized: false,
-            use_4addr: false,
+            port: LinuxPeerPort::closed(),
             pdev_id: 1,
             vdev_id: 0,
             sw_peer_id: 0,
@@ -689,16 +689,15 @@ impl HtcWmiHttEngine {
         (pdev, default_mac)
     }
 
+    fn peer_slot(&self, vdev_id: u8, mac: [u8; 6]) -> Option<usize> {
+        self.peers
+            .iter()
+            .position(|p| p.active && p.vdev_id == vdev_id && p.mac == mac)
+    }
+
     fn lookup_peer_id(&self, vdev_id: u8, mac: [u8; 6]) -> Option<u16> {
-        let mut i = 0usize;
-        while i < self.peers.len() {
-            let p = self.peers[i];
-            if p.active && p.vdev_id == vdev_id && p.mac == mac {
-                return Some(p.sw_peer_id);
-            }
-            i += 1;
-        }
-        None
+        self.peer_slot(vdev_id, mac)
+            .map(|slot| self.peers[slot].sw_peer_id)
     }
 
     fn record_peer(
@@ -727,9 +726,7 @@ impl HtcWmiHttEngine {
         if let Some(slot) = free_slot {
             self.peers[slot] = PeerRecord {
                 active: true,
-                associated: false,
-                authorized: false,
-                use_4addr: false,
+                port: LinuxPeerPort::closed(),
                 pdev_id,
                 vdev_id,
                 sw_peer_id,
@@ -739,44 +736,78 @@ impl HtcWmiHttEngine {
         }
     }
 
-    /// Mark peer associated and return `Some((sw_peer_id, pdev_id, first_assoc))`.
-    fn mark_peer_associated(&mut self, vdev_id: u8, mac: [u8; 6]) -> Option<(u16, u32, bool)> {
-        let mut i = 0usize;
-        while i < self.peers.len() {
-            if self.peers[i].active && self.peers[i].vdev_id == vdev_id && self.peers[i].mac == mac
-            {
-                let first_assoc = !self.peers[i].associated;
-                self.peers[i].associated = true;
-                return Some((self.peers[i].sw_peer_id, self.peers[i].pdev_id, first_assoc));
-            }
-            i += 1;
+    fn associate_peer(&mut self, assoc: &LinuxPeerAssoc) -> bool {
+        let Some(vdev) = self.vdevs.get(usize::from(assoc.vdev_id)) else {
+            return false;
+        };
+        let Some(slot) = self.peer_slot(assoc.vdev_id, assoc.mac) else {
+            return false;
+        };
+        let peer = &mut self.peers[slot];
+        if !vdev.active || peer.pdev_id != vdev.pdev_id || (vdev.is_ap && assoc.mac == vdev.mac) {
+            return false;
         }
-        None
+        let mut port = peer.port;
+        port.associate(assoc, vdev.is_ap);
+        if port != peer.port
+            && !radio_hw::on_peer_assoc(
+                peer.pdev_id,
+                peer.vdev_id,
+                peer.sw_peer_id,
+                peer.mac,
+                !peer.port.associated(),
+                port.authorized(),
+            )
+        {
+            return false;
+        }
+        peer.port = port;
+        true
     }
 
-    /// Update peer parameter (`WMI_PEER_AUTHORIZE` / `WMI_PEER_USE_4ADDR`) and return
-    /// `Some((sw_peer_id, pdev_id))`.
-    fn update_peer_param(
-        &mut self,
-        vdev_id: u8,
-        mac: [u8; 6],
-        param_id: u32,
-        param_value: u32,
-    ) -> Option<(u16, u32)> {
-        let mut i = 0usize;
-        while i < self.peers.len() {
-            if self.peers[i].active && self.peers[i].vdev_id == vdev_id && self.peers[i].mac == mac
-            {
-                if param_id == WMI_PEER_AUTHORIZE {
-                    self.peers[i].authorized = param_value != 0;
-                } else if param_id == WMI_PEER_USE_4ADDR {
-                    self.peers[i].use_4addr = param_value != 0;
-                }
-                return Some((self.peers[i].sw_peer_id, self.peers[i].pdev_id));
-            }
-            i += 1;
+    fn install_peer_key(&mut self, request: LinuxKeyInstall<'_>) -> bool {
+        let Some(vdev) = self.vdevs.get(usize::from(request.vdev_id)) else {
+            return false;
+        };
+        if !vdev.active || (vdev.is_ap && request.pairwise == (request.mac == vdev.mac)) {
+            return false;
         }
-        None
+        let Some(slot) = self.peer_slot(request.vdev_id, request.mac) else {
+            // A late remove can arrive after the corresponding peer was freed.
+            return request.cipher == 0;
+        };
+        let peer = &mut self.peers[slot];
+        if peer.pdev_id != vdev.pdev_id {
+            return false;
+        }
+        radio_hw::on_install_key(peer.pdev_id, peer.sw_peer_id, &mut peer.port, request)
+    }
+
+    fn update_peer_param(&mut self, vdev_id: u8, mac: [u8; 6], param_id: u32, value: u32) {
+        let Some(slot) = self.peer_slot(vdev_id, mac) else {
+            return;
+        };
+        let peer = &mut self.peers[slot];
+        let mut port = peer.port;
+        let hw_value = match param_id {
+            WMI_PEER_AUTHORIZE => {
+                port.set_authorized(value != 0);
+                u32::from(port.authorized())
+            }
+            WMI_PEER_USE_4ADDR => value,
+            _ => return,
+        };
+        if radio_hw::on_peer_set_param(
+            peer.pdev_id,
+            u32::from(vdev_id),
+            mac,
+            peer.sw_peer_id,
+            param_id,
+            hw_value,
+        ) || (param_id == WMI_PEER_AUTHORIZE && value == 0)
+        {
+            peer.port = port;
+        }
     }
 
     fn remove_peer(&mut self, ce_dma: &mut CeDmaEngine, slot: usize) {
@@ -787,7 +818,7 @@ impl HtcWmiHttEngine {
         write_htc_hdr_full(&mut unmap, EP_HTT);
         unmap[HTC_HDR_SIZE..].copy_from_slice(&payload);
         if self.send_t2h_reliable(ce_dma, CE_HTC_HTT_T2H, &unmap) {
-            radio_hw::on_peer_delete(peer.pdev_id, peer.sw_peer_id, peer.associated);
+            radio_hw::on_peer_delete(peer.pdev_id, peer.sw_peer_id, peer.port.associated());
             self.peers[slot] = PeerRecord::empty();
         }
     }
@@ -839,6 +870,10 @@ impl HtcWmiHttEngine {
         }
         let mut v = 0usize;
         while v < self.vdevs.len() {
+            #[cfg(feature = "ipq8074")]
+            if self.vdevs[v].active {
+                radio_hw::clear_vdev_group_key(self.vdevs[v].pdev_id, v as u32);
+            }
             self.vdevs[v] = VdevRecord::empty();
             v += 1;
         }
@@ -848,7 +883,7 @@ impl HtcWmiHttEngine {
                 radio_hw::on_peer_delete(
                     self.peers[p].pdev_id,
                     self.peers[p].sw_peer_id,
-                    self.peers[p].associated,
+                    self.peers[p].port.associated(),
                 );
             }
             self.peers[p] = PeerRecord::empty();
@@ -1572,15 +1607,18 @@ impl HtcWmiHttEngine {
                 mailbox::set_wmi_ready(1);
             }
             WMI_VDEV_CREATE_CMDID => {
-                if first_tlv_body.len() >= 32 {
+                if first_tlv_body.len() >= 32
+                    && read_u32_le(first_tlv_body, 0) < self.vdevs.len() as u32
+                {
                     let vdev_id = read_u32_le(first_tlv_body, 0);
                     let mut mac = [0u8; 6];
                     mac.copy_from_slice(&first_tlv_body[12..18]);
                     let pdev_id = read_u32_le(first_tlv_body, 24);
-                    let idx = (vdev_id as usize) & 0x0f;
+                    let idx = vdev_id as usize;
                     self.vdevs[idx] = VdevRecord {
                         active: true,
                         up: false,
+                        is_ap: read_u32_le(first_tlv_body, 4) == 1,
                         pdev_id: if pdev_id == 0 { 1 } else { pdev_id },
                         mac,
                     };
@@ -1654,12 +1692,14 @@ impl HtcWmiHttEngine {
                 let _ = self.send_vdev_start_resp(ce_dma, reply_eid, pdev_id, &resp);
             }
             WMI_VDEV_UP_CMDID => {
-                if first_tlv_body.len() >= 14 {
+                if first_tlv_body.len() >= 14
+                    && read_u32_le(first_tlv_body, 0) < self.vdevs.len() as u32
+                {
                     let vdev_id = read_u32_le(first_tlv_body, 0);
                     let mut bssid = [0u8; 6];
                     bssid.copy_from_slice(&first_tlv_body[8..14]);
                     let (pdev_id, vdev_mac) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                    let idx = (vdev_id as usize) & 0x0f;
+                    let idx = vdev_id as usize;
                     self.vdevs[idx].active = true;
                     self.vdevs[idx].up = true;
                     self.vdevs[idx].pdev_id = pdev_id;
@@ -1753,14 +1793,13 @@ impl HtcWmiHttEngine {
                     );
                 }
             }
-            WMI_VDEV_STOP_CMDID => {
-                let vdev_id = if first_tlv_body.len() >= 4 {
-                    read_u32_le(first_tlv_body, 0)
-                } else {
-                    0
-                };
+            WMI_VDEV_STOP_CMDID
+                if first_tlv_body.len() >= 4
+                    && read_u32_le(first_tlv_body, 0) < self.vdevs.len() as u32 =>
+            {
+                let vdev_id = read_u32_le(first_tlv_body, 0);
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                let idx = (vdev_id as usize) & 0x0f;
+                let idx = vdev_id as usize;
                 self.vdevs[idx].up = false;
                 if !self.has_other_up_vdev_on_pdev(pdev_id, idx) {
                     radio_hw::on_vdev_stop(pdev_id, vdev_id);
@@ -1772,14 +1811,13 @@ impl HtcWmiHttEngine {
                 write_u32_le(&mut resp, 16, vdev_id);
                 let _ = self.send_t2h_with_credits(ce_dma, CE_WMI_T2H, reply_eid, &resp);
             }
-            WMI_VDEV_DELETE_CMDID => {
-                let vdev_id = if first_tlv_body.len() >= 4 {
-                    read_u32_le(first_tlv_body, 0)
-                } else {
-                    0
-                };
+            WMI_VDEV_DELETE_CMDID
+                if first_tlv_body.len() >= 4
+                    && read_u32_le(first_tlv_body, 0) < self.vdevs.len() as u32 =>
+            {
+                let vdev_id = read_u32_le(first_tlv_body, 0);
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                let idx = (vdev_id as usize) & 0x0f;
+                let idx = vdev_id as usize;
                 #[cfg(feature = "ipq8074")]
                 radio_hw::clear_vdev_group_key(pdev_id, vdev_id);
                 self.vdevs[idx].up = false;
@@ -1826,23 +1864,7 @@ impl HtcWmiHttEngine {
                     0
                 };
                 let installed = ath11k_ipq_fw::wmi::parse_linux_key_install(tlv_stream)
-                    .is_some_and(|request| {
-                        if vdev_id >= self.vdevs.len() as u32 || key_ix > u8::MAX as u32 {
-                            return false;
-                        }
-                        let mut mac = [0u8; 6];
-                        mac.copy_from_slice(&peer_mac[..6]);
-                        let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                        let peer_id = self.lookup_peer_id(vdev_id as u8, mac).unwrap_or(0);
-                        radio_hw::on_install_key(
-                            pdev_id,
-                            vdev_id,
-                            mac,
-                            peer_id,
-                            key_ix as u8,
-                            request,
-                        )
-                    });
+                    .is_some_and(|request| self.install_peer_key(request));
 
                 let mut resp = [0u8; HTC_HDR_SIZE + 4 + 4 + 24];
                 write_htc_hdr_full(&mut resp, reply_eid);
@@ -1911,39 +1933,22 @@ impl HtcWmiHttEngine {
                     mac6.copy_from_slice(&first_tlv_body[4..10]);
                     let param_id = read_u32_le(first_tlv_body, 12);
                     let param_value = read_u32_le(first_tlv_body, 16);
-                    if let Some((sw_peer_id, pdev_id)) =
-                        self.update_peer_param(vdev_id as u8, mac6, param_id, param_value)
-                    {
-                        radio_hw::on_peer_set_param(
-                            pdev_id,
-                            vdev_id,
-                            mac6,
-                            sw_peer_id,
-                            param_id,
-                            param_value,
-                        );
-                    }
+                    self.update_peer_param(vdev_id as u8, mac6, param_id, param_value);
                 }
             }
             WMI_PEER_ASSOC_CMDID => {
-                let Some((vdev_id, mac)) = ath11k_ipq_fw::wmi::parse_linux_peer_assoc(tlv_stream)
+                let Some(assoc) = ath11k_ipq_fw::wmi::parse_linux_peer_assoc_command(tlv_stream)
+                    .filter(|assoc| self.associate_peer(assoc))
                 else {
                     self.maybe_flush_credits(ce_dma, CE_WMI_T2H, reply_eid, true);
                     return;
                 };
-                let Some((sw_peer_id, pdev_id, first_assoc)) =
-                    self.mark_peer_associated(vdev_id, mac)
-                else {
-                    self.maybe_flush_credits(ce_dma, CE_WMI_T2H, reply_eid, true);
-                    return;
-                };
-                radio_hw::on_peer_assoc(pdev_id, vdev_id, sw_peer_id, mac, first_assoc);
                 let mut resp = [0u8; HTC_HDR_SIZE + 4 + 4 + 12];
                 write_htc_hdr_full(&mut resp, reply_eid);
                 write_u32_le(&mut resp, 8, WMI_PEER_ASSOC_CONF_EVENTID);
                 write_u32_le(&mut resp, 12, tlv_hdr(WMI_TAG_PEER_ASSOC_CONF_EVENT, 12));
-                write_u32_le(&mut resp, 16, u32::from(vdev_id));
-                resp[20..26].copy_from_slice(&mac);
+                write_u32_le(&mut resp, 16, u32::from(assoc.vdev_id));
+                resp[20..26].copy_from_slice(&assoc.mac);
                 let _ = self.send_t2h_with_credits(ce_dma, CE_WMI_T2H, reply_eid, &resp);
             }
             WMI_PEER_REORDER_QUEUE_SETUP_CMDID => {

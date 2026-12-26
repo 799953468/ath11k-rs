@@ -4986,6 +4986,13 @@ impl HwPeerEntry {
         }
     }
 
+    pub fn matches_peer(&self, vdev_id: u8, sw_peer_id: u16, mac: [u8; 6]) -> bool {
+        self.flags & Self::FLAG_VALID != 0
+            && self.vdev_id == vdev_id
+            && self.sw_peer_id == sw_peer_id
+            && self.peer_mac == mac
+    }
+
     /// Toggle the 802.1X / WPA2 / WPA3 peer authorization flag (`WMI_PEER_AUTHORIZE`).
     pub fn set_authorized(&mut self, authorized: bool) {
         if authorized {
@@ -5014,6 +5021,9 @@ impl HwPeerEntry {
         key: &[u8],
         rx_pn: [u8; 8],
     ) -> bool {
+        if key_id > 3 {
+            return false;
+        }
         let Some(mode) = HwCipherType::from_linux_wmi(cipher, key.len()) else {
             return false;
         };
