@@ -1823,6 +1823,8 @@ impl HtcWmiHttEngine {
                 };
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
                 let idx = (vdev_id as usize) & 0x0f;
+                #[cfg(feature = "ipq8074")]
+                radio_hw::clear_vdev_group_key(pdev_id, vdev_id);
                 self.vdevs[idx].up = false;
                 self.vdevs[idx].active = false;
                 if !self.has_other_up_vdev_on_pdev(pdev_id, idx) {
@@ -1866,51 +1868,24 @@ impl HtcWmiHttEngine {
                 } else {
                     0
                 };
-                let key_cipher = if first_tlv_body.len() >= 24 {
-                    read_u32_le(first_tlv_body, 20)
-                } else {
-                    0
-                };
-                let key_len = if first_tlv_body.len() >= 84 {
-                    read_u32_le(first_tlv_body, 80) as usize
-                } else {
-                    0
-                };
-
-                // Locate TLV 2 (`WMI_TAG_ARRAY_BYTE`, 0x0011) dynamically by walking TLV 1's length
-                // (typically `+0x68`, bytes at `+0x6c` when `tlv1_len == 100`).
-                let mut key_bytes: &[u8] = &[];
-                if tlv_stream.len() >= 4 && key_len > 0 {
-                    let tlv1_len = (read_u32_le(tlv_stream, 0) & 0xffff) as usize;
-                    let tlv2_off = 4usize.saturating_add((tlv1_len + 3) & !3);
-                    if tlv2_off + 4 <= tlv_stream.len() {
-                        let t2 = read_u32_le(tlv_stream, tlv2_off);
-                        let t2_tag = ((t2 >> 16) & 0xffff) as u16;
-                        let t2_len = (t2 & 0xffff) as usize;
-                        if t2_tag == WMI_TAG_ARRAY_BYTE {
-                            let body = tlv2_off + 4;
-                            let avail = tlv_stream.len().saturating_sub(body);
-                            let take = key_len.min(t2_len).min(avail).min(32);
-                            key_bytes = &tlv_stream[body..body + take];
+                let installed = ath11k_ipq_fw::wmi::parse_linux_key_install(tlv_stream)
+                    .is_some_and(|request| {
+                        if vdev_id >= self.vdevs.len() as u32 || key_ix > u8::MAX as u32 {
+                            return false;
                         }
-                    }
-                }
-                let mut mac6 = [0u8; 6];
-                mac6.copy_from_slice(&peer_mac[0..6]);
-                let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                let sw_peer_id = self
-                    .lookup_peer_id((vdev_id & 0xff) as u8, mac6)
-                    .unwrap_or(0);
-                radio_hw::on_install_key(
-                    pdev_id,
-                    vdev_id,
-                    mac6,
-                    sw_peer_id,
-                    key_cipher,
-                    (key_ix & 0xff) as u8,
-                    (key_flags & 1) != 0,
-                    key_bytes,
-                );
+                        let mut mac = [0u8; 6];
+                        mac.copy_from_slice(&peer_mac[..6]);
+                        let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
+                        let peer_id = self.lookup_peer_id(vdev_id as u8, mac).unwrap_or(0);
+                        radio_hw::on_install_key(
+                            pdev_id,
+                            vdev_id,
+                            mac,
+                            peer_id,
+                            key_ix as u8,
+                            request,
+                        )
+                    });
 
                 let mut resp = [0u8; HTC_HDR_SIZE + 4 + 4 + 24];
                 write_htc_hdr_full(&mut resp, reply_eid);
@@ -1924,7 +1899,7 @@ impl HtcWmiHttEngine {
                 resp[20..28].copy_from_slice(&peer_mac);
                 write_u32_le(&mut resp, 28, key_ix);
                 write_u32_le(&mut resp, 32, key_flags);
-                write_u32_le(&mut resp, 36, 0); // status = OK
+                write_u32_le(&mut resp, 36, u32::from(!installed));
                 let _ = self.send_t2h_with_credits(ce_dma, CE_WMI_T2H, reply_eid, &resp);
             }
             WMI_PEER_CREATE_CMDID

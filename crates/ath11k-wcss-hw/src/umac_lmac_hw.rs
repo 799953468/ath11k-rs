@@ -4766,7 +4766,7 @@ pub enum HwCipherType {
 }
 
 impl HwCipherType {
-    /// Map a Linux `ath11k` `WMI_CIPHER_*` constant (`WMI_VDEV_INSTALL_KEY_CMDID`) into a hardware cipher.
+    /// Legacy simulator cipher IDs. Linux WMI commands also require the key length.
     pub const fn from_wmi_cipher(wmi_cipher: u32) -> Option<Self> {
         match wmi_cipher {
             0 => Some(HwCipherType::Open),
@@ -4776,6 +4776,21 @@ impl HwCipherType {
             8 => Some(HwCipherType::Gcmp128),
             9 => Some(HwCipherType::Gcmp256),
             10 => Some(HwCipherType::Ccmp256),
+            _ => None,
+        }
+    }
+
+    /// Linux uses one cipher ID for both key sizes of each AES mode.
+    pub const fn from_linux_wmi(cipher: u32, key_len: usize) -> Option<Self> {
+        match (cipher, key_len) {
+            (0, 0) => Some(Self::Open),
+            (1, 5) => Some(Self::Wep40),
+            (1, 13) => Some(Self::Wep104),
+            (2, 32) => Some(Self::TkipWithMic),
+            (4, 16) => Some(Self::Ccmp128),
+            (4, 32) => Some(Self::Ccmp256),
+            (9, 16) => Some(Self::Gcmp128),
+            (9, 32) => Some(Self::Gcmp256),
             _ => None,
         }
     }
@@ -4905,6 +4920,46 @@ impl HwPeerEntry {
         } else {
             self.flags &= !Self::FLAG_USE_4ADDR;
         }
+    }
+
+    /// Update only the selected key. A repeated install keeps the live packet
+    /// counters, and a late delete of the old GTK cannot clear its replacement.
+    pub fn apply_linux_key(
+        &mut self,
+        cipher: u32,
+        key_id: u8,
+        pairwise: bool,
+        key: &[u8],
+        rx_pn: [u8; 8],
+    ) -> bool {
+        let Some(mode) = HwCipherType::from_linux_wmi(cipher, key.len()) else {
+            return false;
+        };
+        if mode == HwCipherType::Open {
+            if self.key_id != key_id {
+                return true;
+            }
+            if !pairwise {
+                *self = Self::zeroed();
+                return true;
+            }
+        } else if self.key_type == mode as u8
+            && self.key[..key.len()] == *key
+            && (self.flags & Self::FLAG_PAIRWISE != 0) == pairwise
+        {
+            self.key_id = key_id;
+            if u64::from_le_bytes(rx_pn) > u64::from_le_bytes(self.rx_pn) {
+                self.rx_pn = rx_pn;
+            }
+            return true;
+        }
+        if self.install_key(mode, key_id, pairwise, key).is_err() {
+            return false;
+        }
+        if mode != HwCipherType::Open {
+            self.rx_pn = rx_pn;
+        }
+        true
     }
 
     /// Install a hardware key (`Open`, `Ccmp128`, `Gcmp128`, `Gcmp256`, etc.) and reset TX/RX PN.

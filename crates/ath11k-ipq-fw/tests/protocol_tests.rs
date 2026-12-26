@@ -458,6 +458,38 @@ fn wmi_tlv_codec_and_full_vdev_peer_lifecycle() {
 }
 
 #[test]
+fn linux_key_install_distinguishes_pairwise_group_and_disable() {
+    use ath11k_ipq_fw::wmi::parse_linux_key_install;
+
+    let mut cmd = [0u8; 124];
+    cmd[..4].copy_from_slice(&0x0060_0064u32.to_le_bytes());
+    cmd[24] = 4;
+    cmd[28] = 19;
+    cmd[84] = 16;
+    cmd[104..108].copy_from_slice(&0x0011_0010u32.to_le_bytes());
+    cmd[108..].fill(0xab);
+    let ptk = parse_linux_key_install(&cmd).unwrap();
+    assert!(ptk.pairwise);
+    assert_eq!(ptk.cipher, 4);
+    assert_eq!(ptk.rx_pn[0], 19);
+    assert_eq!(ptk.key, &[0xab; 16]);
+    cmd[20] = 1;
+    assert!(!parse_linux_key_install(&cmd).unwrap().pairwise);
+    for end in 0..cmd.len() {
+        assert!(parse_linux_key_install(&cmd[..end]).is_none());
+    }
+    cmd[84] = 32;
+    assert!(parse_linux_key_install(&cmd).is_none());
+    cmd[84] = 16;
+    cmd[106] = 0x12;
+    assert!(parse_linux_key_install(&cmd).is_none());
+    cmd[24] = 0;
+    assert!(parse_linux_key_install(&cmd).unwrap().key.is_empty());
+    cmd[20] = 2;
+    assert!(parse_linux_key_install(&cmd).is_none());
+}
+
+#[test]
 fn linux_reorder_setup_keeps_queue_number_separate_from_ba_window() {
     use ath11k_ipq_fw::wmi::parse_linux_reorder_queue;
 

@@ -154,6 +154,46 @@ impl RegIo for SetBitPollingMockIo {
 }
 
 #[test]
+fn linux_keys_keep_peer_state_and_packet_numbers_across_retries() {
+    for (cipher, len, mode) in [
+        (4, 16, HwCipherType::Ccmp128),
+        (4, 32, HwCipherType::Ccmp256),
+        (9, 16, HwCipherType::Gcmp128),
+        (9, 32, HwCipherType::Gcmp256),
+    ] {
+        let mut entry = HwPeerEntry::new_open([2; 6], 1, 7, 7, 7);
+        entry.metadata[0] = 123;
+        let key = [0x55; 32];
+        assert!(entry.apply_linux_key(cipher, 0, true, &key[..len], 5u64.to_le_bytes()));
+        assert_eq!(entry.key_type, mode as u8);
+        assert_eq!(entry.rx_pn, 5u64.to_le_bytes());
+        entry.tx_pn = 18u64.to_le_bytes();
+        entry.rx_replay_bitmap = 3;
+        let installed = entry;
+        assert!(entry.apply_linux_key(cipher, 0, true, &key[..len], [0; 8]));
+        assert_eq!(entry, installed);
+        assert!(!entry.apply_linux_key(cipher, 0, true, &key[..15], [0; 8]));
+        assert_eq!(entry, installed);
+        assert!(entry.apply_linux_key(0, 0, true, &[], [0; 8]));
+        assert_eq!(entry.key, [0; 32]);
+        assert_eq!(entry.metadata[0], 123);
+        assert_eq!(entry.key_type, HwCipherType::Open as u8);
+    }
+}
+
+#[test]
+fn linux_group_rekey_ignores_late_removal_of_the_previous_key() {
+    let mut entry = HwPeerEntry::new_open([2; 6], 1, 7, 7, 7);
+    assert!(entry.apply_linux_key(4, 1, false, &[1; 16], [0; 8]));
+    assert!(entry.apply_linux_key(4, 2, false, &[2; 16], [0; 8]));
+    let replaced = entry;
+    assert!(entry.apply_linux_key(0, 1, false, &[], [0; 8]));
+    assert_eq!(entry, replaced);
+    assert!(entry.apply_linux_key(0, 2, false, &[], [0; 8]));
+    assert_eq!(entry, HwPeerEntry::zeroed());
+}
+
+#[test]
 fn hw_peer_entry_layout_and_ciphers_match_ipq8074() {
     assert_eq!(core::mem::size_of::<HwPeerEntry>(), 128);
     assert_eq!(core::mem::align_of::<HwPeerEntry>(), 8);

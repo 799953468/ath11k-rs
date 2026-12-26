@@ -1146,10 +1146,56 @@ pub fn parse_linux_reorder_queue(tlvs: &[u8]) -> Option<LinuxReorderQueue> {
     })
 }
 
+const LINUX_ARRAY_BYTE: u32 = 0x0011;
+
+/// Borrow the exact bytes from the Linux key command. Linux can retain the
+/// original key length on DISABLE_KEY, even though it supplies no key data.
+pub struct LinuxKeyInstall<'a> {
+    pub pairwise: bool,
+    pub cipher: u32,
+    pub key: &'a [u8],
+    pub rx_pn: [u8; 8],
+}
+
+pub fn parse_linux_key_install(tlvs: &[u8]) -> Option<LinuxKeyInstall<'_>> {
+    let header = tlvs.get(..4)?;
+    let fixed_len = u16::from_le_bytes([header[0], header[1]]) as usize;
+    let fixed = tlvs.get(4..4 + fixed_len)?;
+    if fixed.len() < 84 {
+        return None;
+    }
+    let pairwise = match read_u32(fixed, 16) {
+        0 => true,
+        1 => false,
+        _ => return None,
+    };
+    let cipher = read_u32(fixed, 20);
+    let len = read_u32(fixed, 80) as usize;
+    let key = if cipher == 0 {
+        &[][..]
+    } else {
+        let array = tlvs.get(4 + ((fixed_len + 3) & !3)..)?;
+        if array.len() < 4 || !(1..=32).contains(&len) {
+            return None;
+        }
+        let array_header = read_u32(array, 0);
+        if array_header >> 16 != LINUX_ARRAY_BYTE {
+            return None;
+        }
+        let bytes = array.get(4..4 + (array_header & 0xffff) as usize)?;
+        bytes.get(..len)?
+    };
+    Some(LinuxKeyInstall {
+        pairwise,
+        cipher,
+        key,
+        rx_pn: fixed[24..32].try_into().ok()?,
+    })
+}
+
 /// Decode the Linux ath11k WMI_BCN_TMPL_CMDID payload after the command header.
 /// The byte array can include alignment padding. Only buf_len belongs in the MPDU.
 pub fn parse_linux_beacon_template(tlvs: &[u8]) -> Option<(u32, &[u8])> {
-    const LINUX_ARRAY_BYTE: u32 = 0x0011;
     const MIN_BEACON_LEN: usize = 24 + 12;
 
     if tlvs.len() < 16 {
