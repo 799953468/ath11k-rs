@@ -1598,35 +1598,32 @@ fn htt_sring_setup_rx_ring_selection_cfg_wmi_mgmt_tx_rx_and_reorder_queue_integr
         "HTT SRING_SETUP for RemotePktBuf must NOT clobber Q6 LOCAL_PKT ring"
     );
 
-    // 2. Verify exact 56-byte `HTT_H2T_MSG_TYPE_RX_RING_SELECTION_CFG (0x0c)` decoding,
-    //    `RXDMA0 + 0x0434` bit[0..6] permutation, and 7 Host TLV offsets without touching LOCAL_PKT
-    //    or host-owned REO registers.
+    // Check extended HTT offsets against RXDMA hardware and the RXOLE SW filter.
     let mut sel_cmd = [0u8; 56];
     sel_cmd[0] = 0x0c; // HTT_H2T_MSG_TYPE_RX_RING_SELECTION_CFG
     sel_cmd[1] = 1; // pdev_id = 1 (WMAC0)
     sel_cmd[2] = 0; // ring_type = 0
-    sel_cmd[3] = 0x07; // offset_valid | drop_thresh_valid | tlv_offset_valid
+    sel_cmd[3] = 0x07; // offset_valid | packet_swap | struct_swap
     sel_cmd[0x04..0x08].copy_from_slice(&2048u32.to_le_bytes()); // rx_buf_size = 2048
-                                                                 // Set bits 7, 0, 1, 3, 4, 5, 2 in byte +0x18 -> expect all 7 bits (`0x7f`) in RXDMA0 + 0x0434!
     sel_cmd[0x18..0x1c].copy_from_slice(&0x0000_00bfu32.to_le_bytes());
     sel_cmd[0x1c..0x1e].copy_from_slice(&0x0114u16.to_le_bytes()); // rx_packet_offset
     sel_cmd[0x1e..0x20].copy_from_slice(&0x00f4u16.to_le_bytes()); // rx_header_offset
-    sel_cmd[0x20..0x22].copy_from_slice(&0x007cu16.to_le_bytes()); // rx_mpdu_start_offset
-    sel_cmd[0x22..0x24].copy_from_slice(&0x00a0u16.to_le_bytes()); // rx_msdu_end_offset
-    sel_cmd[0x24..0x26].copy_from_slice(&0x0008u16.to_le_bytes()); // rx_attention_offset
-    sel_cmd[0x26..0x28].copy_from_slice(&0x00e8u16.to_le_bytes()); // rx_mpdu_end_offset
-    sel_cmd[0x28..0x2a].copy_from_slice(&0x0018u16.to_le_bytes()); // rx_msdu_start_offset
+    sel_cmd[0x20..0x22].copy_from_slice(&0x00e8u16.to_le_bytes()); // rx_mpdu_end_offset
+    sel_cmd[0x22..0x24].copy_from_slice(&0x0018u16.to_le_bytes()); // rx_mpdu_start_offset
+    sel_cmd[0x24..0x26].copy_from_slice(&0x00a0u16.to_le_bytes()); // rx_msdu_end_offset
+    sel_cmd[0x26..0x28].copy_from_slice(&0x007cu16.to_le_bytes()); // rx_msdu_start_offset
+    sel_cmd[0x28..0x2a].copy_from_slice(&0x0008u16.to_le_bytes()); // rx_attention_offset
 
     let parsed_sel =
         HttRxRingSelectionCfg::parse(&sel_cmd).expect("parse 56B RX_RING_SELECTION_CFG");
     assert_eq!(parsed_sel.rxdma0_tlv_mask_0x434(), 0x7f);
     rxdma0.apply_rx_ring_selection_cfg(&mut sim.bus, &parsed_sel);
-    assert_eq!(
-        sim.bus
-            .peek_reg(rxdma0.rxdma0_base() + RxdmaController::RXDMA0_RX_FILTER_TLV_CFG)
-            & 0x7f,
-        0x7f
-    );
+    assert_eq!(sim.bus.peek_reg(WmacId::Wmac0.phys_base() + 0x15060), 0xbf);
+    let base = rxdma0.rxdma0_base();
+    assert_eq!(sim.bus.peek_reg(base + 0x13c), 3);
+    assert_eq!(sim.bus.peek_reg(base + 0x144), 0x00e8_0018);
+    assert_eq!(sim.bus.peek_reg(base + 0x148), 0x00a0_007c);
+    assert_eq!(sim.bus.peek_reg(base + 0x14c), 8);
     assert_eq!(
         sim.bus
             .peek_reg(rxdma0.rxdma0_base() + RxdmaController::REMOTE_PKT_BUF_SIZE),

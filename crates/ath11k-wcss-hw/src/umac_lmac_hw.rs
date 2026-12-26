@@ -1083,6 +1083,9 @@ impl HttRxRingSelectionCfg {
         if payload.len() < 28 || payload[0] != 0x0c {
             return None;
         }
+        if payload[3] & 4 != 0 && payload.len() < 0x2a {
+            return None;
+        }
         let ru16 = |off: usize| -> u16 {
             if off + 2 <= payload.len() {
                 u16::from_le_bytes([payload[off], payload[off + 1]])
@@ -1113,18 +1116,17 @@ impl HttRxRingSelectionCfg {
             rx_filter_tlv: ru32(0x18),
             rx_packet_offset: ru16(0x1c),
             rx_header_offset: ru16(0x1e),
-            rx_mpdu_start_offset: ru16(0x20),
-            rx_msdu_end_offset: ru16(0x22),
-            rx_attention_offset: ru16(0x24),
-            rx_mpdu_end_offset: ru16(0x26),
-            rx_msdu_start_offset: ru16(0x28),
+            rx_mpdu_end_offset: ru16(0x20),
+            rx_mpdu_start_offset: ru16(0x22),
+            rx_msdu_end_offset: ru16(0x24),
+            rx_msdu_start_offset: ru16(0x26),
+            rx_attention_offset: ru16(0x28),
             rx_drop_threshold: ru16(0x2c) & 0x03ff,
         })
     }
 
-    /// Compute the exact stock `RXDMA0 + 0x0434` (`bit[0..6]`) TLV filter mask from byte `+0x18`
-    /// (`ring_selection_cfg 0x4b1fcda4..0x4b1fce44`):
-    /// `in[7]->bit0, in[0]->bit1, in[1]->bit2, in[3]->bit3, in[4]->bit4, in[5]->bit5, in[2]->bit6`.
+    /// Stock per-pdev software bookkeeping at +0x434 (0x4b1fcda4).
+    /// RXOLE accepts the HTT bit order directly.
     pub const fn rxdma0_tlv_mask_0x434(&self) -> u32 {
         let b = (self.rx_filter_tlv & 0xff) as u8;
         let mut out = 0u32;
@@ -1177,12 +1179,10 @@ impl RxdmaController {
     pub const REMOTE_PKT_HDR_OFF1: u32 = 0x0144;
     pub const REMOTE_PKT_HDR_OFF2: u32 = 0x0148;
     pub const REMOTE_PKT_HDR_OFF3: u32 = 0x014c;
-    pub const RXDMA0_MISC_CFG: u32 = 0x0138;
-    pub const RXDMA0_REO_ROUTE_CTL0: u32 = 0x013c;
-    pub const RXDMA0_REO_ROUTE_CTL1: u32 = 0x014c;
-    /// Stock `whal_recv.c` (`0x4b19e21c..0x4b19e288`) & `wal_rx_setup` (`0x4b1e6058..0x4b1e60b8`)
-    /// local-pkt watermark, FW destination-ring map (`+0x03dc/+0x03e0`), and mode/enable regs.
-    pub const RXDMA_WATERMARK_EN: u32 = 0x03c4;
+    pub const REMOTE_PKT_SWAP: u32 = 0x013c;
+    pub const LINK_SOURCE_SELECT: u32 = 0x03c4;
+    pub const SW_ERROR_ROUTE_0: u32 = 0x03d4;
+    pub const SW_ERROR_ROUTE_1: u32 = 0x03d8;
     pub const RXDMA_MODE_CFG: u32 = 0x03c8;
     /// `RXDMA0 + 0x03dc` / `+0x03e0`: 15 x 3-bit `LOCAL_PKT` destination-ring routing map
     /// (`wal_rx_setup 0x4b1e6068..0x4b1e60b8`: `0x0924_9249` / `0x0000_1249` routes all 15 slots
@@ -1192,9 +1192,7 @@ impl RxdmaController {
     pub const LOCAL_DST_RING_MAP0_FW: u32 = 0x0924_9249;
     pub const LOCAL_DST_RING_MAP1_FW: u32 = 0x0000_1249;
     pub const RXDMA0_ENABLE: u32 = 0x03e8;
-    /// Stock `ring_selection_cfg` (`0x4b1fcda4..0x4b1fce44`) RXDMA0 TLV filter mask (`bit[0..6]`).
-    pub const RXDMA0_RX_FILTER_TLV_CFG: u32 = 0x0434;
-    pub const RXDMA0_STATUS: u32 = 0x0438;
+    pub const RXDMA0_USER_STATS: u32 = 0x0434;
 
     pub const RXDMA1_FILTER_CFG0: u32 = 0x0138;
     pub const RXDMA1_FILTER_CFG1: u32 = 0x013c;
@@ -1321,36 +1319,80 @@ impl RxdmaController {
         Some(kind)
     }
 
-    /// Apply `HTT_H2T_MSG_TYPE_RX_RING_SELECTION_CFG (0x0c)` (`0x4b1fca98..0x4b1fce64`) to
-    /// `RXDMA0` without touching host-owned `REO` registers or clobbering Q6's `LOCAL_PKT`
-    /// (`+0x00c8..+0x00dc`) Mgmt RX setup.
-    pub fn apply_rx_ring_selection_cfg<IO: RegIo>(&self, io: &mut IO, cfg: &HttRxRingSelectionCfg) {
+    /// Select WBM link descriptors for SW buffers, keeping local FW buffers
+    /// on the FW link pool. RXDMA errors go to the WBM release ring.
+    pub fn configure_host_links(&self, io: &mut impl RegIo) {
         let base = self.rxdma0_base();
-        if cfg.ring_type == 0 && cfg.rx_filter_tlv != 0 {
-            let mask = cfg.rxdma0_tlv_mask_0x434();
-            io.rmw_keep(base + Self::RXDMA0_RX_FILTER_TLV_CFG, !0x0000_007f, mask);
-        }
-        if cfg.rx_buf_size != 0 {
-            io.write32(base + Self::REMOTE_PKT_BUF_SIZE, u32::from(cfg.rx_buf_size));
-        }
-        // Apply the 7 Host TLV byte/dword offsets when `tlv_offset_valid` (`flags bit[2]`) is set.
-        if (cfg.flags & (1 << 2)) != 0 {
-            let off0 = (u32::from(cfg.rx_packet_offset) << 16) | u32::from(cfg.rx_header_offset);
-            let off1 =
-                (u32::from(cfg.rx_mpdu_end_offset) << 16) | u32::from(cfg.rx_msdu_start_offset);
-            let off2 =
-                (u32::from(cfg.rx_msdu_end_offset) << 16) | u32::from(cfg.rx_mpdu_start_offset);
-            let off3 = u32::from(cfg.rx_attention_offset);
-            io.write32(base + Self::REMOTE_PKT_HDR_OFF0, off0);
-            io.write32(base + Self::REMOTE_PKT_HDR_OFF1, off1);
-            io.write32(base + Self::REMOTE_PKT_HDR_OFF2, off2);
-            io.write32(base + Self::REMOTE_PKT_HDR_OFF3, off3);
+        io.rmw_keep(base + Self::LINK_SOURCE_SELECT, !(1 << 2), 0);
+        io.write32(base + Self::SW_ERROR_ROUTE_0, 0);
+        io.write32(base + Self::SW_ERROR_ROUTE_1, 0);
+
+        // Linux IPQ8074 uses a fixed 384-byte hal_rx_desc_ipq8074 before
+        // the MSDU payload. Preserve a host-supplied selection across vdev up.
+        if io.read32(base + Self::REMOTE_PKT_BUF_SIZE) == 0 {
+            self.configure_linux_rx(io, 2048);
         }
         io.barrier();
     }
 
-    /// Configure `RXDMA0` data -> `REO` vs mgmt/ctrl -> `FW_DEST` routing and enable `RXDMA0`
-    /// using verified stock registers `+0x03c8 = 2` and `+0x03e8 |= 1` (`0x4b19e21c..0x4b19e288`).
+    fn configure_linux_rx(&self, io: &mut impl RegIo, buffer_size: u32) {
+        let base = self.rxdma0_base();
+        let rxole = RxOleController::new(self.mac).phys_base();
+        io.write32(base + Self::REMOTE_PKT_BUF_SIZE, buffer_size);
+        io.write32(base + Self::REMOTE_PKT_SWAP, 0);
+        io.write32(base + Self::REMOTE_PKT_HDR_OFF0, 0x0180_0100);
+        io.write32(base + Self::REMOTE_PKT_HDR_OFF1, 0x00e4_0080);
+        io.write32(base + Self::REMOTE_PKT_HDR_OFF2, 0x0000_0058);
+        io.write32(base + Self::REMOTE_PKT_HDR_OFF3, 0x48);
+        io.rmw_keep(rxole + 0x04, !0x0003_f000, 0);
+        io.write32(rxole + 0x60, 0xbf);
+    }
+
+    /// Apply HTT host RX selection. Monitor TLVs and lengths describe
+    /// separate buffers and must never change RXDMA0's packet layout.
+    pub fn apply_rx_ring_selection_cfg<IO: RegIo>(&self, io: &mut IO, cfg: &HttRxRingSelectionCfg) {
+        if cfg.ring_type != 0 && cfg.ring_type != 0x0e {
+            return;
+        }
+        let base = self.rxdma0_base();
+        let rxole = RxOleController::new(self.mac).phys_base();
+        let buffer_size = u32::from(cfg.rx_buf_size);
+        if cfg.flags & 4 != 0 {
+            let pair = |upper: u16, lower: u16| {
+                ((u32::from(upper) << 16) | u32::from(lower)) & 0x0ffc_0ffc
+            };
+            let packet_offset = u32::from(cfg.rx_packet_offset);
+            io.rmw_keep(rxole + 0x04, !0x0003_f000, (packet_offset & 0xfc) << 10);
+            io.write32(
+                base + Self::REMOTE_PKT_HDR_OFF0,
+                pair(cfg.rx_packet_offset, cfg.rx_header_offset),
+            );
+            io.write32(
+                base + Self::REMOTE_PKT_HDR_OFF1,
+                pair(cfg.rx_mpdu_end_offset, cfg.rx_mpdu_start_offset),
+            );
+            io.write32(
+                base + Self::REMOTE_PKT_HDR_OFF2,
+                pair(cfg.rx_msdu_end_offset, cfg.rx_msdu_start_offset),
+            );
+            io.write32(
+                base + Self::REMOTE_PKT_HDR_OFF3,
+                u32::from(cfg.rx_attention_offset) & 0xffc,
+            );
+            if buffer_size != 0 {
+                io.write32(base + Self::REMOTE_PKT_BUF_SIZE, buffer_size);
+            }
+        } else if buffer_size != 0 {
+            self.configure_linux_rx(io, buffer_size);
+        }
+        io.write32(base + Self::REMOTE_PKT_SWAP, u32::from(cfg.flags & 3));
+        if cfg.rx_filter_tlv != 0 {
+            io.write32(rxole + 0x60, cfg.rx_filter_tlv & 0xff);
+        }
+        io.barrier();
+    }
+
+    /// Configure SW-buffer error destinations and enable RXDMA0.
     pub fn enable_rxdma0_reo_routing<IO: RegIo>(
         &self,
         io: &mut IO,
@@ -1358,8 +1400,8 @@ impl RxdmaController {
         reo_route1: u32,
     ) {
         let base = self.rxdma0_base();
-        io.write32(base + Self::RXDMA0_REO_ROUTE_CTL0, reo_route0);
-        io.write32(base + Self::RXDMA0_REO_ROUTE_CTL1, reo_route1);
+        io.write32(base + Self::SW_ERROR_ROUTE_0, reo_route0);
+        io.write32(base + Self::SW_ERROR_ROUTE_1, reo_route1);
         io.write32(base + Self::RXDMA_MODE_CFG, Self::RXDMA0_MODE_VAL);
         io.rmw_keep(base + Self::RXDMA0_ENABLE, !0x1, 0x1);
         io.barrier();
@@ -1367,7 +1409,7 @@ impl RxdmaController {
 
     /// Enable `RXDMA0` local packet buffer size (`+0x00c8`), local TLV byte offsets
     /// (`+0x00d0..+0x00dc`, matching `whal_recv_setup_filter_ring 0x4b19f4b8..0x4b19f500`),
-    /// local watermark (`+0x03c4 |= 2`), FW destination-ring routing map (`+0x03dc = 0x0924_9249`,
+    /// FW link source (`+0x03c4 |= 2`), FW destination-ring routing map (`+0x03dc = 0x0924_9249`,
     /// `+0x03e0 = 0x0000_1249` from `wal_rx_setup 0x4b1e6068..0x4b1e60b8`), mode (`+0x03c8 = 2`),
     /// and global RXDMA0 enable (`+0x03e8 |= 1`) for Q6 OTA Management RX.
     pub fn enable_rxdma0_local_fw_rx<IO: RegIo>(&self, io: &mut IO, buf_size_bytes: u32) {
@@ -1389,7 +1431,7 @@ impl RxdmaController {
             base + Self::LOCAL_PKT_HDR_OFF3,
             Self::LOCAL_PKT_HDR_OFF3_DEFAULT,
         );
-        io.rmw_keep(base + Self::RXDMA_WATERMARK_EN, !0x2, 0x2);
+        io.rmw_keep(base + Self::LINK_SOURCE_SELECT, !0x2, 0x2);
         io.write32(
             base + Self::LOCAL_DST_RING_MAP0,
             Self::LOCAL_DST_RING_MAP0_FW,
@@ -3364,17 +3406,13 @@ impl RxPcuController {
     /// 3 classes (`FP`, `MD`, `MO`) are enabled on FW `ring_id == 1`: `0xbf | (0xbf << 11) | (0xbf << 22)`.
     pub const RXPCU_FW_RING_TLV_EN0_FP_MD_MO: u32 = 0x2fc5_f8bf;
 
-    /// Stock `whal_recv_set_filters` (`0x4b19ea60..0x4b19f3cc`) & `whal_reset` (`0x4b1c09a8..0x4b1c09bc`)
-    /// 2-bit-per-slot `RXOLE` destination ring-select (`+0x1500c..+0x15030`) & buffer-select
-    /// (`+0x150b4..+0x150d4`): `0b00` = Ring 0 (Host/REO), `0b01` = Ring 1 (FW `LOCAL_PKT`/`FW_DEST`),
-    /// `0b10` = Ring 2 (MON), `0b11` = DROP before `RXDMA0`!
-    /// Host/NSS `FP` my-BSS DATA bits (`0x0000_30c3` in `+0x1500c`/`+0x150b4`), `+0x15060`, and
-    /// `+0x15074..+0x15090` are ALWAYS preserved 100% untouched.
+    /// RXOLE uses distinct 2-bit selectors. Source 0/1/2/3 is WBM/FW/SW/none.
+    /// Destination 0/1/2/3 is WBM/FW/SW/REO (Q6 0x4b19f1d4 and 0x4b19f504).
+    /// The public offset names predate identification of the two fields.
     pub const WMAC_RXOLE_DATA_RING_SEL_OFF: u32 = 0x1500c;
     pub const WMAC_RXOLE_DATA_BUF_SEL_OFF: u32 = 0x150b4;
-    /// Stock `whal_reset` (`0x4b1c09a8..0x4b1c09bc`) initializes ALL 20 `RXOLE` destination ring-select
-    /// dwords (`+0x1500c..+0x15058`) to `0xffff_ffff` (`0b11` = DROP before `RXDMA0`), paired `+0xa8`
-    /// with the 20 buffer-select dwords (`+0x150b4..+0x15100`, `0x4b19e820..0x4b19e854`).
+    /// Stock reset fills the 20 buffer source words with no-buffer and the
+    /// corresponding destinations with WBM release.
     pub const RXOLE_RING_SEL_DWORDS: u32 = 20;
     pub const WMAC_RXOLE_RING_SEL_BASE_OFF: u32 = 0x1500c;
     pub const WMAC_RXOLE_BUF_SEL_BASE_OFF: u32 = 0x150b4;
@@ -3402,18 +3440,11 @@ impl RxPcuController {
     /// `0b11` = DROP in `RXOLE` before `RXDMA0` (`whal_reset 0x4b1c09a8..bc`, `whal_recv_set_filters 0x4b19efe8`).
     pub const RXOLE_RING_DROP_WORD: u32 = 0x3fff_ffff;
     pub const RXOLE_RING_DROP_TAIL: u32 = 0x0000_003f;
-    /// Stock `whal_recv_set_filters` my-BSS `FP` Data 2-bit slots inside `WMAC + 0x1500c`
-    /// (`0b00` = Ring 0 Host/NSS `REO`/`SW`; `0b11` = DROP before `RXDMA0`).
+    /// FP multicast, unicast and null data. MD and MO remain disabled.
     pub const RXOLE_FP_DATA_SLOT_MASK: u32 = 0x0000_30c3;
-    /// `WMAC + 0x1500c` value when >= 1 STA is associated (`assoc_peer_count > 0`): routes
-    /// my-BSS `FP` Data slots (`0x0000_30c3`) to Ring 0 (`0b00` -> `REO`/`SW`) while dropping
-    /// all unrelated non-`FP` / `MD` / `MO` Data frames (`0b11`) so neighbor traffic never
-    /// head-of-line blocks the 8-deep `RXOLE -> RXDMA0` FIFO.
-    pub const RXOLE_DATA_RING_FP_REO: u32 = !Self::RXOLE_FP_DATA_SLOT_MASK;
-    /// `WMAC + 0x1500c` value when 0 STAs are associated (`assoc_peer_count == 0`): DROP-all.
+    pub const RXOLE_DATA_RING_FP_REO: u32 = !Self::RXOLE_FP_DATA_SLOT_MASK | 0x2082;
     pub const RXOLE_DATA_RING_DROP_ALL: u32 = 0xffff_ffff;
-    /// `WMAC + 0x150b4` buffer pool select for Ring 0 (`0b00` = Host/NSS `REMOTE_PKT_BUF`).
-    pub const RXOLE_DATA_BUF_HOST_REO: u32 = 0x0000_0000;
+    pub const RXOLE_DATA_BUF_HOST_REO: u32 = Self::RXOLE_FP_DATA_SLOT_MASK;
 
     /// Stock `whal_init` / `whal_reset` / `whal_recv` WMAC RXPCU, RXOLE, RXDMA0 & MCMN registers
     /// (`0x4b1be118..0x4b1be24c`, `0x4b1bfc38..0x4b1bfd54`, `0x4b1c0870..0x4b1c08a8`, `0x4b19e108..0x4b19e378`).
@@ -3739,12 +3770,7 @@ impl RxPcuController {
         //    and WDOG registers (`wal_rx_setup 0x4b1e6448`, `whal_recv_set_filters 0x4b19e7a8..0x4b19f3cc`,
         //    `whal_reset 0x4b1bfc48..0x4b1bfd54`, `0x4b1c09a8..0x4b1c09bc`).
         //    CRITICAL (`0.4rx9v` + `0.4rx10g`):
-        //    - First match stock `whal_reset` (`0x4b1c09a8..0x4b1c09bc`) by filling ALL 20 `RXOLE`
-        //      destination ring-select dwords (`+0x1500c..+0x15058`, strictly `< +0x15060`) with
-        //      `0xffff_ffff` (`0b11` = DROP before `RXDMA0`) and clearing all 20 paired buffer-select
-        //      dwords (`+0x150b4..+0x15100`) to `0`. This eliminates EVERY hardware-reset `0b00`
-        //      (Ring 0 `RXDMA2REO`) leak (`+0x15034..+0x15058` + unassociated `FP` Data `+0x1500c`)
-        //      that previously head-of-line blocked the 8-deep `RXOLE -> RXDMA0` FIFO!
+        // Reset each RXOLE buffer source to no-buffer and its destination to WBM.
         //    - Then route ONLY 802.11 Management (`FP | MD | MO`, subtypes `0..15`) to FW `ring_id == 1`
         //      (`+0x15098 = 0x3fff_ffff`, `+0x1509c = 0x0103_ffff`, `+0x150ac = 0x2fc5_f8bf`,
         //      `+0x15010..1c = 0x1555_5555`/`0x15`, `+0x150b8..c4 = 0x1555_5555`/`0x15`).
@@ -4074,30 +4100,25 @@ impl RxPcuController {
         }
     }
 
-    /// Dynamically toggle `RXOLE` `FP` my-BSS Data routing (`WMAC + 0x1500c` / `+0x150b4`) based
-    /// on associated STA count (`assoc_peer_count: 0 -> 1` enables `0x0000_30c3` -> Ring 0 `REO`/`SW`;
-    /// `1 -> 0` restores Mgmt-only DROP-all `0xffff_ffff`).
-    ///
-    /// Strictly preserves Management routing (`+0x15010..+0x1501c`, `+0x150b8..+0x150c4`),
-    /// CTRL/OTHER DROP (`+0x15020..+0x15058`), and host-owned `+0x15060` / `+0x15074..+0x15090`.
+    /// Select host SW buffers and RXDMA2REO for associated data frames.
+    /// Enable the source last and disable it first during teardown.
     pub fn set_rxole_fp_data_routing<IO: RegIo>(&self, io: &mut IO, enable_fp_data: bool) {
-        let ring_sel = if enable_fp_data {
-            Self::RXOLE_DATA_RING_FP_REO
+        let source = self.wmac_reg(Self::WMAC_RXOLE_DATA_RING_SEL_OFF);
+        let destination = self.wmac_reg(Self::WMAC_RXOLE_DATA_BUF_SEL_OFF);
+        if enable_fp_data {
+            io.write32_barrier(destination, Self::RXOLE_DATA_BUF_HOST_REO);
+            io.write32_barrier(source, Self::RXOLE_DATA_RING_FP_REO);
         } else {
-            Self::RXOLE_DATA_RING_DROP_ALL
-        };
-        io.write32(self.wmac_reg(Self::WMAC_RXOLE_DATA_RING_SEL_OFF), ring_sel);
-        io.write32_barrier(
-            self.wmac_reg(Self::WMAC_RXOLE_DATA_BUF_SEL_OFF),
-            Self::RXOLE_DATA_BUF_HOST_REO,
-        );
+            io.write32_barrier(source, Self::RXOLE_DATA_RING_DROP_ALL);
+            io.write32_barrier(destination, 0);
+        }
     }
 
-    /// Return `true` when `WMAC + 0x1500c` currently routes `FP` my-BSS Data (`0x0000_30c3`) to
-    /// Ring 0 (`0b00` -> `REO`/`SW`), or `false` when in Mgmt-only DROP-all (`0xffff_ffff`).
     pub fn read_rxole_fp_data_routing_enabled<IO: RegIo>(&self, io: &IO) -> bool {
-        let cur = io.read32(self.wmac_reg(Self::WMAC_RXOLE_DATA_RING_SEL_OFF));
-        (cur & Self::RXOLE_FP_DATA_SLOT_MASK) == 0
+        let source = io.read32(self.wmac_reg(Self::WMAC_RXOLE_DATA_RING_SEL_OFF));
+        let destination = io.read32(self.wmac_reg(Self::WMAC_RXOLE_DATA_BUF_SEL_OFF));
+        (source & Self::RXOLE_FP_DATA_SLOT_MASK) == 0x2082
+            && (destination & Self::RXOLE_FP_DATA_SLOT_MASK) == Self::RXOLE_DATA_BUF_HOST_REO
     }
 
     /// Execute stock `StopPcuReceive` (`0x4b19d150..0x4b19d1a8`) on `WLAN_MODE_OFF` / warm
@@ -4176,8 +4197,7 @@ impl RxPcuController {
 /// Enforces the `0.4rx10g` invariant:
 /// - `assoc_peer_count == 0`: `RXOLE +0x1500c = 0xffff_ffff` (Mgmt-only DROP-all so unrelated
 ///   neighbor CTRL/Data frames NEVER head-of-line block the 8-deep `RXOLE -> RXDMA0` FIFO).
-/// - `assoc_peer_count: 0 -> 1`: enables `FP` my-BSS Data routing (`0xffff_ffff & !0x0000_30c3`
-///   -> Ring 0 `REO`/`SW`).
+/// - The first association enables SW buffers and the REO destination for FP data.
 /// - `assoc_peer_count: 1 -> 0`: restores Mgmt-only DROP-all (`0xffff_ffff`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacAssocPeerRouter {

@@ -569,6 +569,7 @@ mod ipq8074_impl {
     use core::ptr;
     use core::slice;
 
+    use ath11k_wcss_hw::ap_rx;
     use ath11k_wcss_hw::bdf::{BdfImage, IPQ8074_BDF_SIZE};
     use ath11k_wcss_hw::lmac::WmacId;
     use ath11k_wcss_hw::peer::{
@@ -750,7 +751,8 @@ mod ipq8074_impl {
     const _: () = assert!(crate::htc_wmi_htt::MAX_PEERS == ath11k_wcss_hw::peer::MAX_PEERS);
     const _: () = assert!(AST_DDR_BASE + AST_ENTRIES as u32 * 64 <= RX_PEER_DDR_BASE);
     const _: () =
-        assert!(RX_PEER_DDR_BASE + crate::htc_wmi_htt::MAX_PEERS as u32 * 448 <= BCN_TMPL_DDR_BASE);
+        assert!(RX_PEER_DDR_BASE + crate::htc_wmi_htt::MAX_PEERS as u32 * 448 <= ap_rx::RINGS_BASE);
+    const _: () = assert!(ap_rx::RINGS_END <= BCN_TMPL_DDR_BASE);
     const _: () =
         assert!(RXDMA_LOCAL_LINK_BUF_BASE + 2 * RXDMA_LOCAL_LINK_POOL_STRIDE <= 0x4b95_b000);
     const _: () = assert!(
@@ -1553,9 +1555,8 @@ mod ipq8074_impl {
             },
         );
 
-        // Enable RXDMA0 local-pkt engine (`+0x00c8..dc`, `+0x03c4`, `+0x03dc = 0x0924_9249`,
-        // `+0x03e0 = 0x0000_1249`, `+0x03c8 = 2`, `+0x03e8 |= 1`) + aux buffer sizes (`+0x01a8`,
-        // `+0x0260`) BEFORE advancing SRC ring HPs (matching stock `wal_rx_setup`).
+        // Keep the per-MAC internal links quiesced until both ends are configured.
+        ap_rx::init_mac(io, mac_idx_to_wmac(mac_idx));
         rxdma.configure_local_aux_buf_sizes(
             io,
             RXDMA_LOCAL_STATUS_BUF_SIZE,
@@ -2202,6 +2203,11 @@ mod ipq8074_impl {
             crate::htc_wmi_htt::MAX_PEERS * core::mem::size_of::<RxPeerEntry>(),
         );
         let _ = umac_lmac_hw::init_umac_datapath(&mut reg_io, u64::from(AST_DDR_BASE), AST_ENTRIES);
+        zero_ddr(
+            ap_rx::RINGS_BASE,
+            (ap_rx::RINGS_END - ap_rx::RINGS_BASE) as usize,
+        );
+        ap_rx::init_common(&mut reg_io);
         #[cfg(feature = "experimental_ota_tx_1chain")]
         // SAFETY: the Q6 boot thread initializes both private DMA rings before polling.
         unsafe {
@@ -2566,7 +2572,7 @@ mod ipq8074_impl {
         rxpcu.set_mac_and_bssid(&mut io, mac_addr, bssid);
         rxpcu.enable_nss_safe_fw_mgmt_rx(&mut io, 0x0f);
         // Preserve dynamic RXOLE FP Data routing state (0 peers -> Mgmt-only DROP-all;
-        // >= 1 associated STA -> FP my-BSS Data -> Ring 0 REO/SW).
+        // An associated STA can receive data through SW buffers and RXDMA2REO.
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
             (*RADIO_STATE.0.get()).macs[mac_idx]
@@ -2848,8 +2854,7 @@ mod ipq8074_impl {
         }
         let mut io = PhysMmio;
 
-        // 4. Peer-counted dynamic `RXOLE` `FP` Data routing (`assoc_peer_count: 0 -> 1` enables
-        //    my-BSS `FP` Data `0x0000_30c3` -> Ring 0 `REO`/`SW` while dropping neighbor CTRL/Data).
+        // Enable the SW buffer source and REO destination at the first peer association.
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
             let _ = (*RADIO_STATE.0.get()).macs[mac_idx]

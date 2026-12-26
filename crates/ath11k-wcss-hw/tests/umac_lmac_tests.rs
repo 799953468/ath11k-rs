@@ -1377,6 +1377,90 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
 }
 
 #[test]
+fn ipq8074_rx_links_share_memory_and_cross_wire_hardware_pointers() {
+    use ath11k_wcss_hw::ap_rx;
+    use ath11k_wcss_hw::srng_hw::{reo, wbm};
+
+    let mut io = MockRegIo::new();
+    ap_rx::init_common(&mut io);
+    ap_rx::init_mac(&mut io, WmacId::Wmac0);
+    let mac0 = WmacId::Wmac0.phys_base();
+    let mac2 = WmacId::Wmac2.phys_base();
+    let first_rx_tail = mac0 + 0x8034;
+    io.write32(first_rx_tail, 24);
+    io.write32(mac2 + 0x63c4, 6);
+    io.write32(mac2 + 0x60e0, 0x6111_2000);
+    ap_rx::init_mac(&mut io, WmacId::Wmac2);
+    assert_eq!(io.read32(first_rx_tail), 24);
+    assert_eq!(io.read32(mac2 + 0x63c4), 2);
+    assert_eq!(io.read32(mac2 + 0x60e0), 0x6111_2000);
+    assert_eq!(io.read32(wbm::BASE + 4), 0xa4);
+    assert_eq!(io.read32(wbm::BASE + 0xc), 0x52);
+    assert_eq!(io.read32(reo::BASE) & 0x0000_0f00, 0x0d00);
+
+    let pairs = [
+        (wbm::BASE + 0x5f8, wbm::BASE + 0x3078, reo::BASE + 0x13c, reo::BASE + 0x3018, 2),
+        (reo::BASE + 0x4ac, reo::BASE + 0x3068, wbm::BASE + 0x180, wbm::BASE + 0x3010, 8),
+        (wbm::BASE + 0x700, wbm::BASE + 0x3090, mac0 + 0x61ac, mac0 + 0x8020, 2),
+        (mac0 + 0x6264, mac0 + 0x8030, reo::BASE + 0x34, reo::BASE + 0x3000, 8),
+        (mac0 + 0x636c, mac0 + 0x8048, wbm::BASE + 0x288, wbm::BASE + 0x3028, 8),
+        (wbm::BASE + 0x7b0, wbm::BASE + 0x30a0, mac2 + 0x61ac, mac2 + 0x8020, 2),
+        (mac2 + 0x6264, mac2 + 0x8030, reo::BASE + 0xe4, reo::BASE + 0x3010, 8),
+        (mac2 + 0x636c, mac2 + 0x8048, wbm::BASE + 0x338, wbm::BASE + 0x3038, 8),
+    ];
+    let mut end = ap_rx::RINGS_BASE;
+    for (producer, hp, consumer, remote_hp, words) in pairs {
+        assert_eq!(io.read32(producer + 0x14), remote_hp - 0x0c00_0000);
+        assert_eq!(io.read32(producer + 0x18), 0x10);
+        assert_eq!(io.read32(consumer + 0x1c), hp + 4 - 0x0c00_0000);
+        assert_eq!(io.read32(consumer + 0x20), 0x10);
+        assert_eq!(io.read32(producer), io.read32(consumer));
+        assert_eq!(io.read32(producer + 4), io.read32(consumer + 4));
+        assert_eq!(io.read32(producer + 8), words);
+        assert_eq!(io.read32(consumer + 8), words);
+        assert_ne!(io.read32(producer + 0x10) & 0x40, 0);
+        assert_ne!(io.read32(consumer + 0x10) & 0x40, 0);
+        let size = io.read32(producer + 4) >> 8;
+        assert!(size > words && size % words == 0);
+        assert!(io.read32(producer) >= end);
+        end = io.read32(producer) + size * 4;
+    }
+    assert_eq!(end, ap_rx::RINGS_END);
+}
+
+#[test]
+fn linux_rx_layout_survives_monitor_setup_and_fw_management_arm() {
+    use ath11k_wcss_hw::umac_lmac_hw::HttRxRingSelectionCfg;
+
+    let mut io = MockRegIo::new();
+    let rx = RxdmaController::new(WmacId::Wmac2);
+    let mac = WmacId::Wmac2.phys_base();
+    io.write32(mac + 0x15004, 0x00ff_ffff);
+    rx.configure_host_links(&mut io);
+    rx.enable_rxdma0_local_fw_rx(&mut io, 1536);
+    let mut raw = [0u8; 28];
+    raw[0] = 0x0c;
+    raw[1] = 2;
+    raw[2] = 1;
+    raw[4..6].copy_from_slice(&1024u16.to_le_bytes());
+    raw[24] = 0x01;
+    let monitor = HttRxRingSelectionCfg::parse(&raw).unwrap();
+    rx.apply_rx_ring_selection_cfg(&mut io, &monitor);
+    assert_eq!(io.read32(mac + 0x15060), 0xbf);
+    assert_eq!(io.read32(mac + 0x6138), 2048);
+    assert_eq!(io.read32(mac + 0x6140), 0x0180_0100);
+    assert_eq!(io.read32(mac + 0x6144), 0x00e4_0080);
+    assert_eq!(io.read32(mac + 0x6148), 0x58);
+    assert_eq!(io.read32(mac + 0x614c), 0x48);
+    assert_eq!(io.read32(mac + 0x60c8), 1536);
+    assert_eq!(io.read32(mac + 0x15004) & 0xfff, 0xfff);
+    assert!(!io.was_written(mac + 0x6434));
+    raw[2] = 0;
+    raw[3] = 4;
+    assert!(HttRxRingSelectionCfg::parse(&raw).is_none());
+}
+
+#[test]
 fn stage_d_dynamic_rxole_fp_data_routing_and_full_htt_sring_decode() {
     use ath11k_wcss_hw::umac_lmac_hw::{
         pdev_thermal, HttPpduStatsIndHeader, HttSringSetupParams, HttSringTarget,
@@ -1394,17 +1478,17 @@ fn stage_d_dynamic_rxole_fp_data_routing_and_full_htt_sring_decode() {
     assert!(!rxpcu.read_rxole_fp_data_routing_enabled(&io));
 
     let mut router = MacAssocPeerRouter::new(WmacId::Wmac2);
-    assert!(router.on_peer_assoc(&mut io)); // 0 -> 1 enables FP Data (0x0000_30c3 -> Ring 0)
+    assert!(router.on_peer_assoc(&mut io));
     assert_eq!(router.assoc_peer_count(), 1);
     assert!(router.is_fp_data_enabled());
     assert!(rxpcu.read_rxole_fp_data_routing_enabled(&io));
     assert_eq!(
         io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_DATA_RING_SEL_OFF)),
-        !0x0000_30c3
+        0xffff_efbe
     );
     assert_eq!(
         io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_DATA_BUF_SEL_OFF)),
-        0x0000_0000
+        0x0000_30c3
     );
     // Mgmt slots & CTRL DROP & host-owned REO/RXPCU filters remain completely intact!
     assert_eq!(

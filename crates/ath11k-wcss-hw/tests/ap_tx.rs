@@ -280,23 +280,23 @@ fn tcl_to_fw_to_wbm_wraps_with_backpressure_and_one_completion_per_buffer() {
     assert!(rings.front(&io).is_none());
     for i in 0..130u32 {
         let descriptor = exit(&[1; 100], 1);
-        let slot = TCL_EXIT_BASE + (i % 32) * 46 * 4;
+        let slot = TCL_EXIT_BASE + (i % 16) * 46 * 4;
         for (offset, value) in descriptor.words.iter().enumerate() {
             io.write32(slot + 4 * offset as u32, *value);
         }
         let cookie = (i << 11) | (4 << 8);
         io.write32(slot + 4, cookie);
-        let head = ((i + 1) % 32) * 46;
+        let head = ((i + 1) % 16) * 46;
         io.write32(tcl::TCL2FW.r2_hp_phys(), head);
         let current = rings.front(&io).unwrap();
         assert_eq!(current.host_buffer(), Some((0x6724_2000, 100)));
         assert_eq!(current.words[1], cookie);
-        let release = FW_RELEASE_BASE + (i % 64) * 32;
-        let next = ((i + 1) % 64) * 8;
+        let release = FW_RELEASE_BASE + (i % 32) * 32;
+        let next = ((i + 1) % 32) * 8;
         io.write32(wbm::FW2WBM_RELEASE.r2_tp_phys(), next);
         assert!(!rings.finish(&mut io, true, 7));
-        assert_eq!(io.read32(tcl::TCL2FW.r2_tp_phys()), (i % 32) * 46);
-        io.write32(wbm::FW2WBM_RELEASE.r2_tp_phys(), (i % 64) * 8);
+        assert_eq!(io.read32(tcl::TCL2FW.r2_tp_phys()), (i % 16) * 46);
+        io.write32(wbm::FW2WBM_RELEASE.r2_tp_phys(), (i % 32) * 8);
         assert!(rings.finish(&mut io, i % 2 == 0, 7));
         assert!(!rings.finish(&mut io, false, 7));
         assert_eq!(io.read32(release + 4), cookie);

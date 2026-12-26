@@ -17,6 +17,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod ap_rx;
 pub mod ap_tx;
 pub mod bdf;
 pub mod ce_hw;

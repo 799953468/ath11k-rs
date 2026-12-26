@@ -500,16 +500,17 @@ fn internet_checksum(bytes: &[u8]) -> u16 {
 
 /// DMA scratch between the RX peer table and the AP beacon templates.
 pub const TCL_EXIT_BASE: u32 = 0x4b95_4000;
-pub const FW_RELEASE_BASE: u32 = 0x4b95_5800;
-const EXIT_SHADOW: u32 = 0x4b95_6000;
-const RELEASE_SHADOW: u32 = 0x4b95_6040;
+pub const FW_RELEASE_BASE: u32 = 0x4b95_4c00;
+const EXIT_SHADOW: u32 = 0x4b95_5000;
+const RELEASE_SHADOW: u32 = 0x4b95_5040;
 pub const DATA_TLV_BASE: u32 = 0x4b95_6800;
 pub const DATA_FRAME_BASE: u32 = 0x4b95_7000;
-const EXIT_SIZE: u32 = 32 * TCL_EXIT_DWORDS as u32;
-const RELEASE_SIZE: u32 = 64 * WBM_RELEASE_DWORDS as u32;
+const EXIT_SIZE: u32 = 16 * TCL_EXIT_DWORDS as u32;
+const RELEASE_SIZE: u32 = 32 * WBM_RELEASE_DWORDS as u32;
 const _: () = assert!(TCL_EXIT_BASE + EXIT_SIZE * 4 <= FW_RELEASE_BASE);
 const _: () = assert!(FW_RELEASE_BASE + RELEASE_SIZE * 4 <= EXIT_SHADOW);
-const _: () = assert!(RELEASE_SHADOW + 4 <= DATA_TLV_BASE);
+const _: () = assert!(RELEASE_SHADOW + 4 <= crate::ap_rx::RINGS_BASE);
+const _: () = assert!(crate::ap_rx::RINGS_END <= DATA_TLV_BASE);
 const _: () = assert!(DATA_TLV_BASE + HWSCH_CMD_TYPE2_TLV_BUF_SIZE as u32 <= DATA_FRAME_BASE);
 
 /// Keep ownership of the current TCL slot until its completion is visible to
