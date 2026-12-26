@@ -1653,21 +1653,29 @@ impl HtcWmiHttEngine {
                 // TLV 2 (`WMI_TAG_CHANNEL`, 0x0050) begins at offset 0x6c from `tlv_stream` start:
                 // `+0x70 = mhz`, `+0x74 = band_center_freq1`, `+0x78 = band_center_freq2`,
                 // `+0x7c = info ([5:0] = enum wmi_phy_mode)`.
-                let (freq_mhz, bw_mhz) = if tlv_stream.len() >= 0x80 {
+                let channel = if tlv_stream.len() >= 0x80 {
                     let mhz = read_u32_le(tlv_stream, 0x70) as u16;
                     let center1 = read_u32_le(tlv_stream, 0x74) as u16;
                     let center2 = read_u32_le(tlv_stream, 0x78) as u16;
                     let info = read_u32_le(tlv_stream, 0x7c);
                     let bw = Self::wmi_chan_mode_to_bw_mhz(info & 0x3f);
                     let tune_freq = Self::wmi_chan_tune_freq_mhz(mhz, center1, center2, bw);
-                    (tune_freq, bw)
+                    radio_hw::VdevChannel {
+                        primary_mhz: mhz,
+                        tune_mhz: tune_freq,
+                        width_mhz: bw,
+                    }
                 } else {
-                    (0, 20)
+                    radio_hw::VdevChannel {
+                        primary_mhz: 0,
+                        tune_mhz: 0,
+                        width_mhz: 20,
+                    }
                 };
 
                 let (pdev_id, vdev_mac) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
                 Self::dispatch_vdev_start(
-                    ce_dma, reply_eid, pdev_id, vdev_id, freq_mhz, bw_mhz, bcn_intval, vdev_mac,
+                    ce_dma, reply_eid, pdev_id, vdev_id, channel, bcn_intval, vdev_mac,
                 );
 
                 // `wmi_tlv_policies[0x28]` in Linux 7.3.9 `ath11k.ko` enforces `min_len == 40` bytes (`10 * u32`).
@@ -2499,8 +2507,7 @@ impl HtcWmiHttEngine {
         reply_eid: u8,
         pdev_id: u32,
         vdev_id: u32,
-        freq_mhz: u16,
-        bw_mhz: u16,
+        channel: radio_hw::VdevChannel,
         bcn_intval: u32,
         vdev_mac: [u8; 6],
     ) {
@@ -2512,8 +2519,7 @@ impl HtcWmiHttEngine {
             radio_hw::on_vdev_start_traced(
                 pdev_id,
                 vdev_id,
-                freq_mhz,
-                bw_mhz,
+                channel,
                 bcn_intval,
                 vdev_mac,
                 |step| {
@@ -2526,7 +2532,14 @@ impl HtcWmiHttEngine {
         #[cfg(not(feature = "hk09_5g_phya1"))]
         {
             let _ = (ce_dma, reply_eid);
-            radio_hw::on_vdev_start(pdev_id, vdev_id, freq_mhz, bw_mhz, bcn_intval, vdev_mac);
+            radio_hw::on_vdev_start(
+                pdev_id,
+                vdev_id,
+                channel.tune_mhz,
+                channel.width_mhz,
+                bcn_intval,
+                vdev_mac,
+            );
         }
     }
 

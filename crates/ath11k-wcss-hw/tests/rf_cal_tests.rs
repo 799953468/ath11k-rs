@@ -203,6 +203,46 @@ fn wl_rfa_serial_command_encoding_and_transactions() {
 }
 
 #[test]
+fn primary_channel_follows_wmi_on_both_bands_and_restarts() {
+    use ath11k_wcss_hw::rf_cal::{apply_hk09_coupled_rx_chain_mask, apply_phy_rx_chain_mask};
+
+    let mut bus = MockRfMmio::new();
+    for (mode, primary, center1, center2, expected) in [
+        (20, 5320, 5290, 5250, 7),
+        (20, 5200, 5210, 5250, 1),
+        (20, 5180, 5210, 5250, 0),
+        (15, 5280, 5250, 0, 5),
+        (18, 5240, 5210, 0, 7),
+        (18, 5220, 5210, 0, 6),
+        (18, 5200, 5210, 0, 1),
+        (22, 2432, 2422, 0, 7),
+        (22, 2412, 2422, 0, 0),
+        (21, 2412, 2412, 0, 0),
+    ] {
+        let width = ChannelBandwidth::from_wmi_phy_mode_mhz(mode);
+        let center = ChannelBandwidth::resolve_wmi_tune_freq_mhz(primary, center1, center2, width);
+        let index = ChannelBandwidth::primary_20_selector(primary, center, width).unwrap();
+        assert_eq!(index, expected);
+        let phys: &[PhyId] = if primary < 5000 {
+            apply_phy_rx_chain_mask(&mut bus, PhyId::PhyB_2g, 0xf, index);
+            &[PhyId::PhyB_2g]
+        } else {
+            apply_hk09_coupled_rx_chain_mask(&mut bus, width, index);
+            &[PhyId::PhyA0_5gHi, PhyId::PhyA1_5gLo]
+        };
+        for phy in phys {
+            let demf = bus.get(phy.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20));
+            let rxtd = bus.get(phy.reg(phy_regs::RXTD_PRI20_CHAN));
+            assert_eq!((demf >> 8) & 7, u32::from(expected));
+            assert_eq!(rxtd & 7, u32::from(expected));
+        }
+    }
+    assert_eq!(ChannelBandwidth::primary_20_selector(5250, 5250, 160), None);
+    assert_eq!(ChannelBandwidth::primary_20_selector(5160, 5250, 160), None);
+    assert_eq!(ChannelBandwidth::primary_20_selector(5340, 5250, 160), None);
+}
+
+#[test]
 fn pll_grid_and_fractional_sdm_math_matches_q6_disassembly() {
     // 5 MHz grid channel indices (2.4 GHz Ch 1..14, 4.9 GHz, 5 GHz Ch 36..165)
     let grid_cases: &[(u16, u8)] = &[

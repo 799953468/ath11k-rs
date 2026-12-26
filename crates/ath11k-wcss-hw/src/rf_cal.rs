@@ -246,6 +246,8 @@ pub mod phy_regs {
     pub const RXTD_NFCAL_CTRL_1: u32 = 0x0012_8048;
     /// `RXTD` primary-20 subband select (`bits[2:0]`, `0x4b372ea0`).
     pub const RXTD_PRI20_CHAN: u32 = 0x0012_8050;
+    /// TXTD primary 20 MHz segment, encoded like RXTD (0x4b372e74).
+    pub const TXTD_PRI20_CHAN: u32 = 0x0008_8480;
     /// `RXTD` active chain count (`N_chains - 1` in `bits[3:0]`, `0x4b3749e4`).
     pub const RXTD_ACTIVE_CHAIN_CNT: u32 = 0x0012_8058;
     /// `RXTD` `phySetRxfePerNrx` 4-chain gain/CCA threshold registers (`0x4b375960..0x4b375b04`).
@@ -1720,6 +1722,28 @@ impl ChannelBandwidth {
             center1
         } else {
             mhz
+        }
+    }
+
+    /// Encode phySetPri20Chan (0x4b372df4). Narrower widths use the outer
+    /// positions of the eight-entry selector for the upper half of the channel.
+    pub const fn primary_20_selector(
+        primary_mhz: u16,
+        center_mhz: u16,
+        width_mhz: u16,
+    ) -> Option<u8> {
+        if !matches!(width_mhz, 20 | 40 | 80 | 160) {
+            return None;
+        }
+        let offset = primary_mhz as i32 - center_mhz as i32 + (width_mhz as i32 / 2 - 10);
+        if offset < 0 || offset >= width_mhz as i32 || offset % 20 != 0 {
+            return None;
+        }
+        let index = (offset / 20) as u8;
+        match (width_mhz, index) {
+            (40, 1) => Some(7),
+            (80, 2 | 3) => Some(index | 4),
+            _ => Some(index),
         }
     }
 }
@@ -4036,7 +4060,7 @@ pub fn apply_phy_rx_chain_mask<B: RfMmio>(
     let cur_df = bus.read32(phy.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20));
     bus.write32(
         phy.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20),
-        (cur_df & 0x0100_0707) | (cm << 16) | (p20 << 8),
+        (cur_df & 0x0100_0007) | (cm << 16) | (p20 << 8),
     );
     let cur_50 = bus.read32(phy.reg(phy_regs::RXTD_PRI20_CHAN));
     bus.write32(phy.reg(phy_regs::RXTD_PRI20_CHAN), (cur_50 & !0x7u32) | p20);
@@ -4305,12 +4329,12 @@ pub fn apply_hk09_coupled_rx_chain_mask<B: RfMmio>(bus: &mut B, bw_mhz: u16, pri
     let a0_df = bus.read32(phya0.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20));
     bus.write32(
         phya0.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20),
-        (a0_df & 0x0100_0707) | (df_a0 << 16) | (p20 << 8),
+        (a0_df & 0x0100_0007) | (df_a0 << 16) | (p20 << 8),
     );
     let a1_df = bus.read32(phya1.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20));
     bus.write32(
         phya1.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20),
-        (a1_df & 0x0100_0707) | (df_a1 << 16) | (p20 << 8),
+        (a1_df & 0x0100_0007) | (df_a1 << 16) | (p20 << 8),
     );
     let a0_50 = bus.read32(phya0.reg(phy_regs::RXTD_PRI20_CHAN));
     bus.write32(
@@ -4546,6 +4570,18 @@ pub fn bring_up_hk09_5g_phya1_rx_only_with_params<B: RfMmio>(
     rx_chain_mask: u8,
     tpc_agc: BdfTpcAgcParams,
 ) -> RfCalResult<RxOnlyBringUpReport> {
+    bring_up_hk09_5g_phya1_rx_only_on_channel(bus, freq_mhz, bw_mhz, 0, rx_chain_mask, tpc_agc)
+}
+
+/// Select the primary 20 MHz segment on both PHYs before enabling reception.
+pub fn bring_up_hk09_5g_phya1_rx_only_on_channel<B: RfMmio>(
+    bus: &mut B,
+    freq_mhz: u16,
+    bw_mhz: u16,
+    pri20_idx: u8,
+    rx_chain_mask: u8,
+    tpc_agc: BdfTpcAgcParams,
+) -> RfCalResult<RxOnlyBringUpReport> {
     if rx_chain_mask == 0 || (rx_chain_mask & !0x0f) != 0 {
         return Err(RfCalError::InvalidChainMask(rx_chain_mask));
     }
@@ -4610,7 +4646,7 @@ pub fn bring_up_hk09_5g_phya1_rx_only_with_params<B: RfMmio>(
 
     // Stock HK09 coupled `phySetRxChainMask` + `phySetXbar` (`0x0023_76ac` 160M / `0x0068_8fac`
     // 20/40/80M, `PHYA1 + 0x1a0060 = 0x000c_0002`) + post-RFA BB config on BOTH `PHYA0` & `PHYA1`.
-    apply_hk09_coupled_rx_chain_mask(bus, bw_mhz, 0);
+    apply_hk09_coupled_rx_chain_mask(bus, bw_mhz, pri20_idx);
     apply_post_rfa_rx_bb_config(bus, phya0, synth_freq1, rx_chain_mask);
     apply_post_rfa_rx_bb_config(bus, phya1, synth_freq1, rx_chain_mask);
 

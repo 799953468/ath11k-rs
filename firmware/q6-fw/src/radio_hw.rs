@@ -10,6 +10,14 @@
 
 use crate::version;
 
+/// WMI reports the primary channel separately from the synthesizer center.
+#[derive(Clone, Copy)]
+pub struct VdevChannel {
+    pub primary_mhz: u16,
+    pub tune_mhz: u16,
+    pub width_mhz: u16,
+}
+
 /// Metadata for an over-the-air 802.11 Management frame popped from `RXDMA0 FW_DEST`.
 #[derive(Clone, Copy)]
 pub struct OtaRxMgmtMeta {
@@ -2004,6 +2012,12 @@ mod ipq8074_impl {
             let g = &*RADIO_STATE.0.get();
             (g.bdf_params[mac_idx], g.macs[mac_idx].chan_freq_mhz)
         };
+        // phySetPri20Chan uses the same selector for both baseband paths.
+        let primary = rf_bus.read32(master_phy.reg(phy_regs::RXTD_PRI20_CHAN)) & 7;
+        let tx_primary_reg = master_phy.reg(phy_regs::TXTD_PRI20_CHAN);
+        let tx_primary = rf_bus.read32(tx_primary_reg);
+        rf_bus.write32(tx_primary_reg, (tx_primary & 0x0001_0100) | primary);
+        rf_bus.barrier();
 
         let arm_rep = if is_5ghz && master_phy != rf_phy {
             match rf_cal::enable_hk09_5g_1chain_calibrated_tx_with_params(
@@ -2199,9 +2213,9 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx32 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx34 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx88 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx101 m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")
@@ -2387,8 +2401,11 @@ mod ipq8074_impl {
         on_vdev_start_traced(
             pdev_id,
             vdev_id,
-            freq_mhz,
-            bw_mhz,
+            super::VdevChannel {
+                primary_mhz: 0,
+                tune_mhz: freq_mhz,
+                width_mhz: bw_mhz,
+            },
             bcn_intval_tu,
             mac_addr,
             |_| {},
@@ -2400,14 +2417,15 @@ mod ipq8074_impl {
     pub fn on_vdev_start_traced<F: FnMut(u32)>(
         pdev_id: u32,
         _vdev_id: u32,
-        freq_mhz: u16,
-        bw_mhz: u16,
+        channel: super::VdevChannel,
         bcn_intval_tu: u32,
         mac_addr: [u8; 6],
         mut trace: F,
     ) {
         let mac_idx = pdev_to_mac_idx(pdev_id);
         let phy = pdev_to_phy(pdev_id);
+        let freq_mhz = channel.tune_mhz;
+        let bw_mhz = channel.width_mhz;
         let safe_bw = match bw_mhz {
             20 | 40 | 80 | 160 => bw_mhz,
             _ => 20,
@@ -2419,13 +2437,25 @@ mod ipq8074_impl {
         } else {
             5180
         };
+        let (primary_mhz, pri20_idx) = match rf_cal::ChannelBandwidth::primary_20_selector(
+            channel.primary_mhz,
+            target_freq,
+            safe_bw,
+        ) {
+            Some(index) => (channel.primary_mhz, index),
+            // Center-only callers historically used the lowest 20 MHz segment.
+            None if freq_mhz >= 2400 && channel.primary_mhz == 0 => {
+                (target_freq - (safe_bw / 2 - 10), 0)
+            }
+            None => (target_freq, 0),
+        };
 
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
             let g = &mut *RADIO_STATE.0.get();
             g.vdev_start_mask |= 1u32 << mac_idx;
             let st = &mut g.macs[mac_idx];
-            st.chan_freq_mhz = target_freq;
+            st.chan_freq_mhz = primary_mhz;
             st.chan_bw_mhz = safe_bw;
             st.bcn_intval_tu = bcn_intval_tu;
             st.mac_addr = mac_addr;
@@ -2493,10 +2523,11 @@ mod ipq8074_impl {
 
         if !phy.is_2g() {
             #[cfg(feature = "hk09_5g_phya1")]
-            let bringup_res = rf_cal::bring_up_hk09_5g_phya1_rx_only_with_params(
+            let bringup_res = rf_cal::bring_up_hk09_5g_phya1_rx_only_on_channel(
                 &mut rf_bus,
                 target_freq,
                 safe_bw,
+                pri20_idx,
                 0x0f,
                 cached_params,
             );
@@ -2589,7 +2620,7 @@ mod ipq8074_impl {
         rf_bus.write32(phy.reg(phy_regs::RXTD_RSSI_THR_L), 0x0c88_0a14);
         trace(7);
 
-        rf_cal::apply_phy_rx_chain_mask(&mut rf_bus, phy, 0x0f, 0);
+        rf_cal::apply_phy_rx_chain_mask(&mut rf_bus, phy, 0x0f, pri20_idx);
         rf_cal::apply_post_rfa_rx_bb_config(&mut rf_bus, phy, target_freq, 0x0f);
         trace(8);
 
@@ -3488,13 +3519,12 @@ mod ipq8074_impl {
         let mut rx_mac = 0usize;
         while rx_mac < 2 {
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-            let (rx_armed, tp_dw, chan_freq, chan_bw) = unsafe {
+            let (rx_armed, tp_dw, chan_freq) = unsafe {
                 let st = &(*RADIO_STATE.0.get()).macs[rx_mac];
                 (
                     st.rx_armed && st.vdev_up,
                     st.rx_fw_dest_tp_dw,
                     st.chan_freq_mhz,
-                    st.chan_bw_mhz,
                 )
             };
 
@@ -3700,22 +3730,10 @@ mod ipq8074_impl {
                                 if new_pkts == 1 || (new_pkts & 0x3f) == 0 {
                                     publish_smem_telemetry();
                                 }
-                                // Map 80/160 MHz center frequency (e.g. 5250 MHz) to a valid
-                                // primary 20 MHz IEEE channel (e.g. 5180 MHz / ch 36) so Linux
-                                // `cfg80211_get_channel` accepts 5 GHz Management RX frames!
-                                let mgmt_freq = match (chan_freq, chan_bw) {
-                                    (5250, 160) | (5210, 80) => 5180,
-                                    (5290, 80) => 5260,
-                                    (5570, 160) | (5530, 80) => 5500,
-                                    (5610, 80) => 5580,
-                                    (5690, 80) => 5660,
-                                    (5775, 80) => 5745,
-                                    _ => chan_freq,
-                                };
                                 result_meta = Some(OtaRxMgmtMeta {
                                     pdev_id: (rx_mac as u32) + 1,
-                                    channel: freq_mhz_to_ieee_channel(mgmt_freq),
-                                    freq_mhz: u32::from(mgmt_freq),
+                                    channel: freq_mhz_to_ieee_channel(chan_freq),
+                                    freq_mhz: u32::from(chan_freq),
                                     rssi_dbm: info.rssi_dbm,
                                     snr_db: info.snr_db,
                                     rate_kbps: if is_5g { 6000 } else { 1000 },
@@ -5641,8 +5659,7 @@ mod ipq6018_impl {
     pub fn on_vdev_start_traced<F: FnMut(u32)>(
         _pdev_id: u32,
         _vdev_id: u32,
-        _freq_mhz: u16,
-        _bw_mhz: u16,
+        _channel: super::VdevChannel,
         _bcn_intval_tu: u32,
         _mac_addr: [u8; 6],
         _trace: F,
@@ -5800,8 +5817,7 @@ pub fn on_vdev_start(
 pub fn on_vdev_start_traced<F: FnMut(u32)>(
     pdev_id: u32,
     vdev_id: u32,
-    freq_mhz: u16,
-    bw_mhz: u16,
+    channel: VdevChannel,
     bcn_intval_tu: u32,
     mac_addr: [u8; 6],
     trace: F,
@@ -5811,8 +5827,7 @@ pub fn on_vdev_start_traced<F: FnMut(u32)>(
         ipq8074_impl::on_vdev_start_traced(
             pdev_id,
             vdev_id,
-            freq_mhz,
-            bw_mhz,
+            channel,
             bcn_intval_tu,
             mac_addr,
             trace,
@@ -5823,8 +5838,7 @@ pub fn on_vdev_start_traced<F: FnMut(u32)>(
         ipq6018_impl::on_vdev_start_traced(
             pdev_id,
             vdev_id,
-            freq_mhz,
-            bw_mhz,
+            channel,
             bcn_intval_tu,
             mac_addr,
             trace,
