@@ -901,9 +901,12 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(read_u32(0x250), 0x0010_0000);
     assert_eq!(read_u32(0x25c), 0x0640_0001);
     assert_eq!(read_u32(0x260), 0x0003_0003);
+    assert_eq!(read_u32(0x270), 0x02a0_a487);
     assert_eq!(read_u32(0x2a8), 0x0000_0041);
     assert_eq!(read_u32(0x2ac), 0x0000_000c);
     assert_eq!(read_u32(0x2b8), 0x0008_ffff);
+    assert_eq!(read_u32(0x318), hw_tlv_header(0x06d, 160, 0));
+    assert_eq!(read_u32(0x3b8), 0x0000_0000);
     assert_eq!(
         read_u32(0x3c0),
         0x4b96_a000 + HWSCH_CMD_TYPE2_MSDU_LINK_OFF as u32
@@ -926,10 +929,14 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     );
     assert_eq!(read_u32(HWSCH_CMD_TYPE2_MSDU_LINK_OFF + 0x18), 0x0000_0000);
 
-    // Verify `TxPcuController::configure_ota_tx_single_chain` & `read_tx_pipeline_xray` (`0.5tx11`/`0.5tx13`).
+    // Verify `TxPcuController::configure_ota_tx_single_chain` & `read_tx_pipeline_xray` (`0.5tx11`/`0.5tx13`/`0.5tx26`).
     let mut tx_io = MockRegIo::new();
+    tx_io.preload(0x0caa_7014, 0x0001_0000); // stale invalid CRYPTO bits[20:16]=1 must be replaced!
     let txpcu = TxPcuController::new(WmacId::Wmac0);
     txpcu.configure_ota_tx_single_chain(&mut tx_io, true);
+    assert_eq!(tx_io.last_write(0x0ca8_00d4), Some(0x00fa_c688));
+    assert_eq!(tx_io.last_write(0x0ca8_00e4), Some(0x01fa_c688));
+    assert_eq!(tx_io.last_write(0x0caa_7014), Some(0x010f_0000));
     assert_eq!(tx_io.last_write(0x0ca8_9230), Some(0xc000_0280));
     assert_eq!(tx_io.last_write(0x0ca8_925c), Some(0x0000_0003));
     assert_eq!(tx_io.last_write(0x0ca8_926c), Some(0x0003_ffff));

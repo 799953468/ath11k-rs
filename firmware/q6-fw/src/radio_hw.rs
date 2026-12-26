@@ -2158,7 +2158,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx25 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx26 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx23 m3=a0:");
         #[cfg(all(
@@ -2282,7 +2282,7 @@ mod ipq8074_impl {
             let mac = mac_idx_to_wmac(mac_idx);
             let crypto = CryptoController::new(mac);
             crypto.set_peer_table_base(&mut reg_io, u64::from(PEER_TABLE_DDR_BASE));
-            crypto.configure_global(&mut reg_io, false, 0x0001_0000);
+            crypto.configure_global(&mut reg_io, true, 0);
             let _ = crypto.flush_key_cache(&mut reg_io, 16);
 
             // NOTE (`0.4rx6`): Do NOT call `RxOleController` at `WMAC + 0x15000` here — in Hawkeye

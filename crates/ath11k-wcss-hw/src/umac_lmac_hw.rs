@@ -2884,9 +2884,11 @@ pub fn build_hwsch_cmd_type2_tx(
     let start_rate_lo = rate_code & 0x0f;
     write_u32_le_buf(out, 0x240 + 0x20, start_rate_lo | (start_rate_lo << 16));
 
-    // +0x26c: WIFITX_RAW_OR_NATIVE_FRAME_SETUP_E (tag=0x09b, len=8, word0 = 0x0020_a4c7)
+    // +0x26c: WIFITX_RAW_OR_NATIVE_FRAME_SETUP_E (tag=0x09b, len=8, verified `0x4b1add20..0x4b1adde8`):
+    // Open/unencrypted raw 802.11 Beacon/Mgmt (`frame_ctl` bit[14] == 0): `0x0020_a4c7` with
+    // `bit[23]=1`, `bit[25]=1`, `bit[6]=0` => `0x02a0_a487`.
     write_u32_le_buf(out, 0x26c, hw_tlv_header(0x09b, 8, 0));
-    write_u32_le_buf(out, 0x270, 0x0020_a4c7);
+    write_u32_le_buf(out, 0x270, 0x02a0_a487);
 
     // +0x278: WIFITX_QUEUE_EXTENSION_E (tag=0x119, len=40, word0 = frame_ctl)
     write_u32_le_buf(out, 0x278, hw_tlv_header(0x119, 40, 0));
@@ -2908,10 +2910,10 @@ pub fn build_hwsch_cmd_type2_tx(
     write_u32_le_buf(out, 0x2d4, hw_tlv_header(0x06d, 60, 0));
     // +0x314: WIFIPCU_PPDU_SETUP_END_INFO_E (tag=0x0e4, len=0)
     write_u32_le_buf(out, 0x314, hw_tlv_header(0x0e4, 0, 0));
-    // +0x318: 160 B WIFIDUMMY_E (len=156)
-    write_u32_le_buf(out, 0x318, hw_tlv_header(0x06d, 156, 0));
-    // +0x3b8: WIFITX_FLUSH_E / barrier marker (tag=0x12c, len=0)
-    write_u32_le_buf(out, 0x3b8, hw_tlv_header(0x12c, 0, 0));
+    // +0x318..+0x3bb: 164 B WIFIDUMMY_E (len=160) covering the unused TQM instruction region AND
+    // eliminating the orphan `tag 0x12c` (`WIFITQM_SCH_INSTR_GLOBAL_END_E`, `0x4b42f430[1] == 0`)
+    // that stock non-TQM `cmd_type = 1` omits before `WIFITX_MPDU_START_E` (`+0x3bc`).
+    write_u32_le_buf(out, 0x318, hw_tlv_header(0x06d, 160, 0));
 
     // +0x3bc: WIFITX_MPDU_START_E slot 0 (tag=0x096, len=20, verified `0x4b1a8ec0..0x4b1a8f8c`,
     // `0x4b1a914c..0x4b1a9154`, `0x4b2383e4..0x4b238440`):
@@ -4534,7 +4536,10 @@ impl TxPcuController {
         io.write32(wmac_base + 0x00b4, 0xecec_ecec);
         io.write32(wmac_base + 0x00b8, 0x0000_7f7f);
         io.write32(wmac_base + 0x000bc, 0x0000_6000);
+        // Stock `whal_reset` (`0x4b1a9b40..54`): PDG rate/time limits `+0x000d4` & `+0x000e4`.
+        io.write32(wmac_base + 0x000d4, 0x00fa_c688);
         io.write32(wmac_base + 0x000e0, 0x0000_00ff);
+        io.write32(wmac_base + 0x000e4, 0x01fa_c688);
         io.write32(wmac_base + 0x000e8, 0x0000_0001);
         // Stock `whal_coex_enable_hwsch_coex(mac, 0)` (`0x4b35af2c`): clear `PDG+0x0010 bit[3]`
         // alongside `bits[15:13] = 0x3` (`0x6000`) so PDG never waits on BTCOEX grant.
@@ -4576,7 +4581,13 @@ impl TxPcuController {
         io.write32(wmac_base + 0x18054, 0xffff_ffff);
         io.rmw_keep(wmac_base + 0x18094, !(1u32 << 8), 1u32 << 8);
         io.write32(wmac_base + 0x27018, 0xffff_ffff);
-        io.rmw_keep(wmac_base + 0x27014, 0x1eff_00ff, 1u32 << 24);
+        // Stock `whal_init` (`0x4b1bfb88..9c`, `bit[24] = 1`) + `whal_reset` (`0x4b1a1498..dc`,
+        // `0x000f_0000` Open/bypass, `0x0010_0000` Active — NEVER invalid `0x0001_0000`!).
+        io.rmw_keep(
+            wmac_base + 0x27014,
+            0x1e00_00ff,
+            (1u32 << 24) | CryptoController::GLOBAL_CTRL_BYPASS_CFG,
+        );
         io.write32(wmac_base + 0x27084, 0x0000_ff07);
         io.write32(wmac_base + 0x28018, 0x0000_55f0);
         io.write32(wmac_base + 0x2801c, 0x0000_7fff);
