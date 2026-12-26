@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Safe RAM-only OpenWrt router deployment & memory-leak soak harness with dual
     hardware + dead-man's switch watchdog protection for bare-metal Rust ath11k firmware.
@@ -63,6 +63,9 @@ param(
 
     [ValidateRange(0, 86400)]
     [int]$SoakSeconds = 0,
+
+    [ValidateRange(40, 105)]
+    [double]$MaxSafeTempC = 65.0,
 
     [ValidateRange(3, 30)]
     [int]$SshConnectTimeoutSec = 8,
@@ -708,7 +711,19 @@ echo "=== PDEV_STATS ==="
 for P in /sys/kernel/debug/ath11k/*/mac*/fw_stats/pdev_stats /sys/kernel/debug/ieee80211/phy*/ath11k/fw_stats/pdev_stats; do
     if [ -r "$P" ]; then
         echo "--- $P ---"
-        cat "$P" 2>/dev/null | head -n 45 || true
+        cat "$P" 2>/dev/null | head -n 90 || true
+    fi
+done
+
+echo "=== SOAK_LINKS ==="
+for IFACE in eth0 lan2 lan3 10g-1 10g-2 br-lan; do
+    LINE=$(ip -o link show dev "$IFACE" 2>/dev/null || true)
+    if [ -z "$LINE" ]; then
+        echo "SOAK_LINK:${IFACE}=MISSING"
+    elif echo "$LINE" | grep -q "LOWER_UP" && echo "$LINE" | grep -qE "<[^>]*\bUP\b[^>]*>"; then
+        echo "SOAK_LINK:${IFACE}=UP_LOWER_UP"
+    else
+        echo "SOAK_LINK:${IFACE}=DEGRADED"
     fi
 done
 '@
@@ -719,6 +734,13 @@ done
     $sUnreclaimKb = 0L
     $skbuffActive = 0L
     $maxTempMilliC = 0L
+    $q6HeapFound = $false
+    $q6HeapFreeBytes = 0L
+    $q6HeapPeakBytes = 0L
+    $q6HeapUsedBytes = 0L
+    $q6HeapFreeBlocks = 0L
+    $q6HeapOomCount = 0L
+    $degradedLinks = New-Object System.Collections.Generic.List[string]
 
     foreach ($line in $res.Lines) {
         if ($line -match '^MemAvailable:\s+(\d+)\s+kB') {
@@ -739,21 +761,60 @@ done
                 $maxTempMilliC = $val
             }
         }
+        elseif ($line -match '^\s*HTT MSDUs\s*:\s*(-?\d+)') {
+            $raw = [int64]$Matches[1]
+            $q6HeapFreeBytes = ($raw -band 0xffffffffL)
+            $q6HeapFound = $true
+        }
+        elseif ($line -match '^\s*HTT MPDUs\s*:\s*(-?\d+)') {
+            $raw = [int64]$Matches[1]
+            $q6HeapPeakBytes = ($raw -band 0xffffffffL)
+        }
+        elseif ($line -match '^\s*Oversize AMSDU\s*:\s*(-?\d+)') {
+            $raw = [int64]$Matches[1]
+            $q6HeapUsedBytes = ($raw -band 0xffffffffL)
+            $q6HeapFound = $true
+        }
+        elseif ($line -match '^\s*PHY errors drop\s*:\s*(-?\d+)') {
+            $raw = ([int64]$Matches[1]) -band 0xffffffffL
+            $q6HeapFreeBlocks = ($raw -shr 16) -band 0xffffL
+            $q6HeapOomCount = $raw -band 0xffffL
+        }
+        elseif ($line -match '^SOAK_LINK:([^=]+)=(.+)$') {
+            $iface = $Matches[1]
+            $status = $Matches[2].Trim()
+            if (($RequiredLinks -contains $iface) -and ($status -ne "UP_LOWER_UP")) {
+                $degradedLinks.Add("${iface}=${status}")
+            }
+        }
     }
 
     $maxTempC = [Math]::Round($maxTempMilliC / 1000.0, 1)
-    Write-Host ("  [{0}] MemAvailable={1} kB | Slab={2} kB | SUnreclaim={3} kB | skbuff_head_cache={4} objs | MaxTemp={5} C" -f `
-        $Label, $memAvailKb, $slabKb, $sUnreclaimKb, $skbuffActive, $maxTempC) -ForegroundColor White
+    $q6Summary = if ($q6HeapFound) {
+        "Q6Heap used=${q6HeapUsedBytes}B free=${q6HeapFreeBytes}B peak=${q6HeapPeakBytes}B oom=${q6HeapOomCount}"
+    }
+    else {
+        "Q6Heap=N/A"
+    }
+    Write-Host ("  [{0}] MemAvail={1} kB | Slab={2} kB | SUnreclaim={3} kB | skbuff={4} objs | {5} | MaxTemp={6} C | DegradedLinks={7}" -f `
+        $Label, $memAvailKb, $slabKb, $sUnreclaimKb, $skbuffActive, $q6Summary, $maxTempC, $degradedLinks.Count) -ForegroundColor White
 
     return [PSCustomObject]@{
-        Label         = $Label
-        Timestamp     = (Get-Date)
-        MemAvailKb    = $memAvailKb
-        SlabKb        = $slabKb
-        SUnreclaimKb  = $sUnreclaimKb
-        SkbuffActive  = $skbuffActive
-        MaxTempC      = $maxTempC
-        RawOutput     = $res.Output
+        Label             = $Label
+        Timestamp         = (Get-Date)
+        MemAvailKb        = $memAvailKb
+        SlabKb            = $slabKb
+        SUnreclaimKb      = $sUnreclaimKb
+        SkbuffActive      = $skbuffActive
+        MaxTempC          = $maxTempC
+        Q6HeapFound       = $q6HeapFound
+        Q6HeapFreeBytes   = $q6HeapFreeBytes
+        Q6HeapPeakBytes   = $q6HeapPeakBytes
+        Q6HeapUsedBytes   = $q6HeapUsedBytes
+        Q6HeapFreeBlocks  = $q6HeapFreeBlocks
+        Q6HeapOomCount    = $q6HeapOomCount
+        DegradedLinks     = @($degradedLinks)
+        RawOutput         = $res.Output
     }
 }
 
@@ -800,22 +861,66 @@ function Invoke-MemoryLeakSoak {
     $slabDelta = $sampleEnd.SlabKb - $sample0.SlabKb
     $sunrecDelta = $sampleEnd.SUnreclaimKb - $sample0.SUnreclaimKb
     $skbDelta = $sampleEnd.SkbuffActive - $sample0.SkbuffActive
+    $q6UsedDelta = $sampleEnd.Q6HeapUsedBytes - $sample0.Q6HeapUsedBytes
+    $q6FreeDelta = $sampleEnd.Q6HeapFreeBytes - $sample0.Q6HeapFreeBytes
+    $peakTempC = [Math]::Max($sample0.MaxTempC, [Math]::Max($sampleMid.MaxTempC, $sampleEnd.MaxTempC))
 
     Write-Step "Memory-Leak Soak Summary (T=0 -> T=mid -> T=end)"
     Write-Host ("  MemAvailable delta : {0:+#;-#;0} kB  (T0={1}, Tmid={2}, Tend={3})" -f $memDelta, $sample0.MemAvailKb, $sampleMid.MemAvailKb, $sampleEnd.MemAvailKb)
     Write-Host ("  Slab delta         : {0:+#;-#;0} kB  (T0={1}, Tmid={2}, Tend={3})" -f $slabDelta, $sample0.SlabKb, $sampleMid.SlabKb, $sampleEnd.SlabKb)
     Write-Host ("  SUnreclaim delta   : {0:+#;-#;0} kB  (T0={1}, Tmid={2}, Tend={3})" -f $sunrecDelta, $sample0.SUnreclaimKb, $sampleMid.SUnreclaimKb, $sampleEnd.SUnreclaimKb)
     Write-Host ("  skbuff_head delta  : {0:+#;-#;0} objs (T0={1}, Tmid={2}, Tend={3})" -f $skbDelta, $sample0.SkbuffActive, $sampleMid.SkbuffActive, $sampleEnd.SkbuffActive)
-    Write-Host ("  Peak Thermal       : T0={0} C, Tmid={1} C, Tend={2} C" -f $sample0.MaxTempC, $sampleMid.MaxTempC, $sampleEnd.MaxTempC)
+    if ($sample0.Q6HeapFound -and $sampleEnd.Q6HeapFound) {
+        Write-Host ("  Q6 heap used delta : {0:+#;-#;0} B   (T0={1}, Tmid={2}, Tend={3}, oom={4})" -f $q6UsedDelta, $sample0.Q6HeapUsedBytes, $sampleMid.Q6HeapUsedBytes, $sampleEnd.Q6HeapUsedBytes, $sampleEnd.Q6HeapOomCount)
+        Write-Host ("  Q6 heap free delta : {0:+#;-#;0} B   (T0={1}, Tmid={2}, Tend={3})" -f $q6FreeDelta, $sample0.Q6HeapFreeBytes, $sampleMid.Q6HeapFreeBytes, $sampleEnd.Q6HeapFreeBytes)
+    }
+    Write-Host ("  Peak Thermal       : {0} C (T0={1} C, Tmid={2} C, Tend={3} C; limit < {4} C)" -f $peakTempC, $sample0.MaxTempC, $sampleMid.MaxTempC, $sampleEnd.MaxTempC, $MaxSafeTempC)
+
+    $soakFailures = New-Object System.Collections.Generic.List[string]
+
+    if ($sample0.Q6HeapFound -and $sampleEnd.Q6HeapFound) {
+        if (($q6UsedDelta -ne 0) -or ($q6FreeDelta -ne 0) -or ($sampleEnd.Q6HeapOomCount -ne 0)) {
+            $soakFailures.Add("Q6 heap drift detected (used_delta=${q6UsedDelta} B, free_delta=${q6FreeDelta} B, oom=$($sampleEnd.Q6HeapOomCount))")
+        }
+        else {
+            Write-Ok "Q6 heap zero-leak gate PASSED (delta == 0 B, oom == 0)."
+        }
+    }
 
     $monotonicSunrecLeak = ($sampleMid.SUnreclaimKb -gt $sample0.SUnreclaimKb) -and ($sampleEnd.SUnreclaimKb -gt $sampleMid.SUnreclaimKb) -and ($sunrecDelta -gt 4096)
     $monotonicSkbLeak = ($sampleMid.SkbuffActive -gt $sample0.SkbuffActive) -and ($sampleEnd.SkbuffActive -gt $sampleMid.SkbuffActive) -and ($skbDelta -gt 512)
-
     if ($monotonicSunrecLeak -or $monotonicSkbLeak) {
-        Write-WarnMsg "POTENTIAL KERNEL LEAK DETECTED during soak (SUnreclaim delta=${sunrecDelta} kB, skbuff_head_cache delta=${skbDelta} objs)!"
+        $soakFailures.Add("Monotonic Linux kernel slab/skbuff leak detected (SUnreclaim delta=${sunrecDelta} kB, skbuff_head_cache delta=${skbDelta} objs)")
     }
     else {
-        Write-Ok "Soak memory trend stable (no monotonic slab or skbuff_head_cache leak detected)."
+        Write-Ok "Linux Slab / skbuff_head_cache drift gate PASSED."
+    }
+
+    if ($peakTempC -ge $MaxSafeTempC) {
+        $soakFailures.Add("Thermal safety ceiling exceeded (peak=${peakTempC} C >= limit=${MaxSafeTempC} C)")
+    }
+    else {
+        Write-Ok "Thermal safety gate PASSED (peak=${peakTempC} C < ${MaxSafeTempC} C)."
+    }
+
+    foreach ($s in @($sample0, $sampleMid, $sampleEnd)) {
+        if ($s.DegradedLinks.Count -gt 0) {
+            $soakFailures.Add("Wired link drop at $($s.Label): $($s.DegradedLinks -join ', ')")
+        }
+    }
+    if (($sample0.DegradedLinks.Count -eq 0) -and ($sampleMid.DegradedLinks.Count -eq 0) -and ($sampleEnd.DegradedLinks.Count -eq 0)) {
+        Write-Ok "All $($RequiredLinks.Count) required wired links stayed UP,LOWER_UP throughout soak."
+    }
+
+    if ($soakFailures.Count -gt 0) {
+        foreach ($f in $soakFailures) {
+            Write-FailMsg "SOAK GATE FAILURE: $f"
+        }
+    }
+
+    return [PSCustomObject]@{
+        Passed   = ($soakFailures.Count -eq 0)
+        Failures = @($soakFailures)
     }
 }
 
@@ -931,7 +1036,15 @@ if (-not $health.Healthy) {
 
 # Optional Memory-Leak Soak Check (watchdog stays armed & petted throughout soak!)
 if ($SoakSeconds -gt 0) {
-    Invoke-MemoryLeakSoak -DurationSec $SoakSeconds
+    $soakResult = Invoke-MemoryLeakSoak -DurationSec $SoakSeconds
+    if (-not $soakResult.Passed) {
+        Write-FailMsg "MEMORY-LEAK / THERMAL SOAK GATE FAILED — REFUSING TO DISARM DEAD-MAN'S SWITCH!"
+        foreach ($failItem in $soakResult.Failures) {
+            Write-FailMsg "  - $failItem"
+        }
+        Write-WarnMsg "Router will automatically reboot back to untouched stock Flash within ${WatchdogTimeoutSec}s."
+        exit 1
+    }
     $finalHealth = Test-RouterHealthGate
     if (-not $finalHealth.Healthy) {
         Write-FailMsg "POST-SOAK HEALTH GATE FAILED — REFUSING TO DISARM DEAD-MAN'S SWITCH!"

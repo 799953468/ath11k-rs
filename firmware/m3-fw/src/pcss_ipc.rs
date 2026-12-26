@@ -142,8 +142,14 @@ pub struct PcssPdmemHeader {
     pub reserved_944: u32,
     /// `+0x4C8` (`0x0948`): VREG `phyOff` request (`bit 24` = Q6 req -> M3 clears).
     pub vreg_phy_off: u32,
-    /// `+0x4CC..+0x553` (`0x094C..0x09D3`): Tail padding up to `0x09D4`.
-    pub reserved_94c: [u32; 34],
+    /// `+0x4CC..+0x54B` (`0x094C..0x09CB`): Tail padding up to `0x09CC`.
+    pub reserved_94c: [u32; 32],
+    /// `+0x54C` (`0x09CC`): Live M3 opt-in `ota_tx_1chain` TX status word (disjoint from `0x09D8..0x09FC`):
+    /// `(tx_armed << 31) | (pa_muted << 30) | ((wdog_trips & 0x3F) << 24) | ((tx_abort & 0xFF) << 16) | ((tx_done & 0xFF) << 8) | (tx_start & 0xFF)`.
+    pub tx_xray_status: u32,
+    /// `+0x550` (`0x09D0`): Live M3 opt-in `ota_tx_1chain` 16-bit counter pair (disjoint from `0x09D8..0x09FC`):
+    /// `((tx_done & 0xFFFF) << 16) | (tx_start & 0xFFFF)`.
+    pub tx_xray_counts: u32,
     /// `+0x554` (`0x09D4`): Live M3 `RXTD` IRQ 24 latched status/abort word for Q6 X-ray:
     /// `((rxtd_irq_128018 & 0xFFFF) << 16) | (rxtd_abort_128028 & 0xFFFF)`.
     /// Offset `0x09D4` has zero references in stock `m3_fw.elf`.
@@ -191,6 +197,8 @@ const _: () = assert!(offset_of!(PcssPdmemHeader, dfs_det1_cnt) == 0x404);
 const _: () = assert!(offset_of!(PcssPdmemHeader, dfs_det2_cnt) == 0x444);
 const _: () = assert!(offset_of!(PcssPdmemHeader, feature_enable_mask) == 0x4C0);
 const _: () = assert!(offset_of!(PcssPdmemHeader, vreg_phy_off) == 0x4C8);
+const _: () = assert!(offset_of!(PcssPdmemHeader, tx_xray_status) == 0x54C);
+const _: () = assert!(offset_of!(PcssPdmemHeader, tx_xray_counts) == 0x550);
 const _: () = assert!(offset_of!(PcssPdmemHeader, rxtd_irq_abort_xray) == 0x554);
 const _: () = assert!(offset_of!(PcssPdmemHeader, demf_robe_irq_xray) == 0x560);
 const _: () = assert!(offset_of!(PcssPdmemHeader, cck_last_w0_xray) == 0x564);
@@ -241,7 +249,9 @@ impl PcssPdmemHeader {
             feature_enable_mask: 0,
             reserved_944: 0,
             vreg_phy_off: 0,
-            reserved_94c: [0; 34],
+            reserved_94c: [0; 32],
+            tx_xray_status: 0x4000_0000, // pa_muted = 1 at cold reset
+            tx_xray_counts: 0,
             rxtd_irq_abort_xray: 0,
             reserved_9d8: [0; 2],
             demf_robe_irq_xray: 0,
@@ -562,6 +572,8 @@ pub fn init_pcss_pdmem_and_rings() {
         // Clear `runtime_ctrl` bit 4 (`0x04C0`) as done in `GlobalSw::phyOn`.
         let rctrl = read_volatile(addr_of_mut!((*hdr).runtime_ctrl));
         write_volatile(addr_of_mut!((*hdr).runtime_ctrl), rctrl & !(1u32 << 4));
+        write_volatile(addr_of_mut!((*hdr).tx_xray_status), 0x4000_0000);
+        write_volatile(addr_of_mut!((*hdr).tx_xray_counts), 0);
         write_volatile(addr_of_mut!((*hdr).rxtd_irq_abort_xray), 0);
         write_volatile(addr_of_mut!((*hdr).rx_irq_xray_packed), 0);
     }
@@ -742,12 +754,7 @@ pub fn update_ofdm_xray_pdmem(ofdm_pkts_done: u32, ofdm_irq_cnt: u32) {
 /// - `bits[7:0]`: sticky bitmask of fired IRQs (`b0=35, b1=170, b2=60, b3=178, b4=182, b5=161/27, b6=110/109, b7=25`)
 #[cfg(feature = "cck_rx")]
 #[inline]
-pub fn update_ofdm_stage_xray_pdmem(
-    irq_mask: u32,
-    max_sym: u32,
-    demf_cnt: u32,
-    robe_sig_cnt: u32,
-) {
+pub fn update_ofdm_stage_xray_pdmem(irq_mask: u32, max_sym: u32, demf_cnt: u32, robe_sig_cnt: u32) {
     let hdr = PCSS_PDMEM_HDR.as_ptr();
     let packed = ((robe_sig_cnt & 0xFF) << 24)
         | ((demf_cnt & 0xFF) << 16)
@@ -784,6 +791,35 @@ pub fn update_cck_detail_xray_pdmem(last_w0: u32, robe_c0_hi16: u32, psdu_len: u
     unsafe {
         write_volatile(addr_of_mut!((*hdr).cck_last_w0_xray), last_w0);
         write_volatile(addr_of_mut!((*hdr).cck_robe_psdu_xray), robe_psdu);
+    }
+}
+
+/// Mirror live M3 opt-in `ota_tx_1chain` TX telemetry (`tx_start`, `tx_done`, `tx_abort`,
+/// `wdog_trips`, `pa_muted`) into dedicated `PDMEM + 0x09CC` and `PDMEM + 0x09D0` slots
+/// (strictly disjoint from RX X-ray slots `0x09D8..=0x09FC`).
+#[cfg(feature = "ota_tx_1chain")]
+#[inline]
+pub fn update_ota_tx_xray_pdmem(
+    armed: bool,
+    pa_muted: bool,
+    wdog_trips: u32,
+    tx_abort: u32,
+    tx_done: u32,
+    tx_start: u32,
+) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    let armed_bit = if armed { 0x8000_0000u32 } else { 0u32 };
+    let muted_bit = if pa_muted { 0x4000_0000u32 } else { 0u32 };
+    let status = armed_bit
+        | muted_bit
+        | ((wdog_trips & 0x3F) << 24)
+        | ((tx_abort & 0xFF) << 16)
+        | ((tx_done & 0xFF) << 8)
+        | (tx_start & 0xFF);
+    let counts = ((tx_done & 0xFFFF) << 16) | (tx_start & 0xFFFF);
+    unsafe {
+        write_volatile(addr_of_mut!((*hdr).tx_xray_status), status);
+        write_volatile(addr_of_mut!((*hdr).tx_xray_counts), counts);
     }
 }
 
@@ -1023,10 +1059,20 @@ fn process_ring0_commands() -> u32 {
         let opcode = ((word0 >> 24) & 0xFF) as u8;
 
         // Apply Ring 1 backpressure BEFORE consuming Ring 0 so a response is never dropped.
+        #[allow(unused_mut)]
+        let mut needs_rsp = opcode == 1 || opcode == 2 || opcode == 3;
         #[cfg(feature = "cck_rx")]
-        let needs_rsp = opcode == 1 || opcode == 2 || opcode == 3 || opcode == 4 || opcode == 5;
-        #[cfg(not(feature = "cck_rx"))]
-        let needs_rsp = opcode == 1 || opcode == 2 || opcode == 3;
+        {
+            if opcode == 4 || opcode == 5 {
+                needs_rsp = true;
+            }
+        }
+        #[cfg(feature = "ota_tx_1chain")]
+        {
+            if opcode == 5 || opcode == 6 || opcode == 7 {
+                needs_rsp = true;
+            }
+        }
         if needs_rsp {
             let r1_w = unsafe { read_volatile(addr_of_mut!((*r1).write_idx)) };
             let r1_r = unsafe { read_volatile(addr_of_mut!((*r1).read_idx)) };
@@ -1062,19 +1108,53 @@ fn process_ring0_commands() -> u32 {
             set_op_params_phy_state(true, false);
             push_ring1_response(dir, r1, r1_buf, r1_entries, opcode);
         } else {
+            #[allow(unused_mut)]
+            let mut handled_ext = false;
             #[cfg(feature = "cck_rx")]
-            if opcode == 4 {
-                // `0.4rx9b` deferred 2.4 GHz CCK RX arming strictly after `WMI_VDEV_UP` unpauses `RXPCU`.
-                let chan_num = if (word1 & 0xFF) != 0 {
-                    word1 & 0xFF
-                } else {
-                    unsafe { (read_volatile(addr_of_mut!((*hdr).op_params_3_u)) >> 24) & 0xFF }
-                };
-                pcss_baseband::on_ring0_cck_arm(chan_num);
-                push_ring1_response(dir, r1, r1_buf, r1_entries, opcode);
-            } else if opcode == 5 {
-                // `0.4rx9b` clean CCK RX disarm before pausing `RXPCU` on `WMI_VDEV_STOP`.
-                pcss_baseband::on_ring0_cck_disarm();
+            {
+                if opcode == 4 {
+                    // `0.4rx9b` deferred 2.4 GHz CCK RX arming strictly after `WMI_VDEV_UP` unpauses `RXPCU`.
+                    let chan_num = if (word1 & 0xFF) != 0 {
+                        word1 & 0xFF
+                    } else {
+                        unsafe { (read_volatile(addr_of_mut!((*hdr).op_params_3_u)) >> 24) & 0xFF }
+                    };
+                    pcss_baseband::on_ring0_cck_arm(chan_num);
+                    handled_ext = true;
+                } else if opcode == 5 {
+                    // `0.4rx9b` clean CCK RX disarm before pausing `RXPCU` on `WMI_VDEV_STOP`.
+                    pcss_baseband::on_ring0_cck_disarm();
+                    handled_ext = true;
+                }
+            }
+            #[cfg(feature = "ota_tx_1chain")]
+            {
+                if opcode == 5 {
+                    // Mandatory PA re-mute and TX disarm on `opcode 5` (`WMI_VDEV_STOP`).
+                    pcss_baseband::on_ring0_ota_tx_disarm(is_coupled_secondary());
+                    handled_ext = true;
+                } else if opcode == 6 {
+                    // Opt-in Stage C (`0.5tx1`) 1-chain <=10 dBm TX arm strictly post-`WMI_VDEV_UP`/`PHY_ON_ACK`.
+                    let chan_num = if (word1 & 0xFF) != 0 {
+                        word1 & 0xFF
+                    } else {
+                        unsafe { (read_volatile(addr_of_mut!((*hdr).op_params_3_u)) >> 24) & 0xFF }
+                    };
+                    let raw_pwr = (word1 >> 8) & 0xFF;
+                    let tx_pwr_half_dbm = if raw_pwr == 0 { 20 } else { raw_pwr.min(20) };
+                    pcss_baseband::on_ring0_ota_tx_arm(
+                        chan_num,
+                        tx_pwr_half_dbm,
+                        is_coupled_secondary(),
+                    );
+                    handled_ext = true;
+                } else if opcode == 7 {
+                    // Explicit Stage C (`0.5tx1`) TX disarm + immediate PA re-mute.
+                    pcss_baseband::on_ring0_ota_tx_disarm(is_coupled_secondary());
+                    handled_ext = true;
+                }
+            }
+            if handled_ext {
                 push_ring1_response(dir, r1, r1_buf, r1_entries, opcode);
             }
         }

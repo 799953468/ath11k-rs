@@ -237,16 +237,27 @@ pub const NOC_ERR_BANK1_REG2: u32 = WCSS_PHY_NOC_BASE + 0x0598;
 
 /// `TXTD` (Transmit Time-Domain) baseband block (`0x0008_8000`).
 pub const TXTD_BASE: u32 = 0x0008_8000;
-/// `TXTD + 0x028`: TXTD IRQ status / acknowledge (`0x400`).
+/// `TXTD + 0x028`: TXTD IRQ status / acknowledge (`0x1` / `0x400`).
 pub const TXTD_IRQ_ACK: u32 = TXTD_BASE + 0x0028;
+/// `TXTD + 0x038`: TXTD IRQ 40 status readback (`m3_fw.elf 0x25868`).
+#[allow(dead_code)]
+pub const TXTD_IRQ40_STAT: u32 = TXTD_BASE + 0x0038;
 /// `TXTD + 0x540`: TXTD status dump base.
 #[allow(dead_code)]
 pub const TXTD_STATUS_BASE: u32 = TXTD_BASE + 0x0540;
+/// `TXTD + 0x828` / `+0x830`: TXTD underrun status & W1C clear (`m3_fw.elf 0x25868`).
+#[allow(dead_code)]
+pub const TXTD_UNDERRUN_STAT: u32 = TXTD_BASE + 0x0828;
+#[allow(dead_code)]
+pub const TXTD_UNDERRUN_CLR: u32 = TXTD_BASE + 0x0830;
 
 /// `TXFD_MAC` / PDG interface block (`0x000E_8000`).
 pub const TXFD_MAC_BASE: u32 = 0x000E_8000;
 /// `TXFD_MAC + 0x090`: Ring 0 command control (`bit 2` = op 1, `bit 3` = op 2).
 pub const TXFD_MAC_CMD_CTRL: u32 = TXFD_MAC_BASE + 0x0090;
+/// `TXFD_MAC + 0x1128` (`0x000E_9128`): TX_DONE completion strobe (`= 1`, `m3_fw.elf 0x37BF0`).
+#[allow(dead_code)]
+pub const TXFD_MAC_TX_DONE_ACK: u32 = TXFD_MAC_BASE + 0x1128;
 
 /// `TXFD` (Transmit Frequency-Domain: HE-SIG-B / OFDMA / TXBF / MAC-to-PHY TLV FIFO) block (`0x0011_8000`).
 pub const TXFD_BASE: u32 = 0x0011_8000;
@@ -256,6 +267,11 @@ pub const TXFD_IRQ_STATUS: u32 = TXFD_BASE + 0x0018;
 pub const TXFD_IRQ_MASK: u32 = TXFD_BASE + 0x0020;
 /// `TXFD + 0x030`: TXFD MAC-to-PHY TLV FIFO IRQ mask (`0xFFFF_0000` unmasks NVIC IRQ 152, `0x2301E`).
 pub const TXFD_MAC_TLV_IRQ_MASK: u32 = TXFD_BASE + 0x0030;
+/// `TXFD + 0x040` / `+0x1098`: TXFD status words sampled in `TXTD` IRQ 40 (`m3_fw.elf 0x25868`).
+#[allow(dead_code)]
+pub const TXFD_STATUS_40: u32 = TXFD_BASE + 0x0040;
+#[allow(dead_code)]
+pub const TXFD_STATUS_1098: u32 = TXFD_BASE + 0x1098;
 /// `TXFD + 0xDD0..+0xEAC`: Stock `BB_INIT_0` (`0x4b4f4228`) `TXFD`/AMPI MAC-IF control registers
 /// (strictly zero TX PA / zero TXTD; `0x0011_8E08` lo16 = `0x0190`, `0x0011_8E14` = `0x0100_0001`).
 #[allow(dead_code)]
@@ -493,19 +509,68 @@ pub const DEMFRONT_IRQ_CLEAR: u32 = DEMFRONT_BASE + 0x0020;
 
 /// `PHYRF` (RF Interface / Synth / Gain) block (`0x001A_0000`).
 pub const PHYRF_BASE: u32 = 0x001A_0000;
-/// `PHYRF + 0x018`: PHYRF IRQ status.
+/// `PHYRF + 0x018`: PHYRF IRQ status / TPC DMA target port (`m3_fw.elf 0x2B080`).
 #[allow(dead_code)]
 pub const PHYRF_IRQ_STATUS: u32 = PHYRF_BASE + 0x0018;
+/// `PHYRF + 0x020`: PHYRF IRQ mask (`0xFFFE_DFDE` unmasks TX/TPC interrupts, `m3_fw.elf 0x2B080`).
+#[allow(dead_code)]
+pub const PHYRF_IRQ_MASK: u32 = PHYRF_BASE + 0x0020;
 /// `PHYRF + 0x090`: `PHYRF_SW_PHY_ON_STAT` (`bit 2` set on `0x19B`, `bit 3` on `0x2D`, `bit 10` = live `PHY_ON`).
 pub const PHYRF_SW_PHY_ON_STAT: u32 = PHYRF_BASE + 0x0090;
 /// `PHYRF + 0x0C4`: `rxtd_sw::startRx` RX control (`bits[11:8] = 0`, `m3_fw.elf 0x4A356`).
 #[allow(dead_code)]
 pub const PHYRF_RX_CTRL_C4: u32 = PHYRF_BASE + 0x00C4;
+/// `PHYRF + 0x1B4C` (`0x001A_1B4C`): `PHYRF_PA_ABORT_CTRL` (`bit[14]` = PA mute hold).
+#[allow(dead_code)]
+pub const PHYRF_PA_ABORT_CTRL: u32 = PHYRF_BASE + 0x1B4C;
+/// `PHYRF + 0x1B60` (`0x001A_1B60`): `PHYRF_TX_MUTE_STAT` (`= 0` cleared on TX arm, `m3_fw.elf 0x2B080`).
+#[allow(dead_code)]
+pub const PHYRF_TX_MUTE_STAT: u32 = PHYRF_BASE + 0x1B60;
 /// `PHYRF + 0x5BD0`: PHYRF error-recovery control register.
 pub const PHYRF_ERR_CTRL: u32 = PHYRF_BASE + 0x5BD0;
 /// `PHYRF + 0x5C10`: PHYRF live 16-bit baseband sample timestamp (`rxtd_sw::reset_on_abort 0x496E0`).
 #[allow(dead_code)]
 pub const PHYRF_TS_5C10: u32 = PHYRF_BASE + 0x5C10;
+/// `PHYRF + 0x5C18` / `+0x5C1C`: Per-PPDU TPC/PA status registers (`+0x20_0000` on HK09 `PHYA1`).
+#[allow(dead_code)]
+pub const PHYRF_TPC_STAT_0: u32 = PHYRF_BASE + 0x5C18;
+#[allow(dead_code)]
+pub const PHYRF_TPC_STAT_1: u32 = PHYRF_BASE + 0x5C1C;
+
+/// `PHYRF_PA_ABORT_CTRL` (`0x001A_1B4C`) PA mute bit (`bit[14]` = `0x0000_4000`).
+#[allow(dead_code)]
+pub const PHYRF_PA_MUTE_BIT: u32 = 1 << 14;
+
+/// Opt-in Stage C (`ota_tx_1chain`) NVIC IRQ numbers (`docs/ipq8074-m3-tx-and-5g-cca-re.md` Sec 4.2).
+#[allow(dead_code)]
+pub const NVIC_IRQ_TXTD_0: u32 = 40;
+#[allow(dead_code)]
+pub const NVIC_IRQ_TXTD_DONE: u32 = 50;
+#[allow(dead_code)]
+pub const NVIC_IRQ_TXFD_END: u32 = 128;
+#[allow(dead_code)]
+pub const NVIC_IRQ_TXFD_START: u32 = 133;
+#[allow(dead_code)]
+pub const NVIC_IRQ_TXFD_DONE: u32 = 146;
+#[allow(dead_code)]
+pub const NVIC_IRQ_TXFD_ABORT: u32 = 151;
+#[allow(dead_code)]
+pub const NVIC_IRQ_DUALTIMER0: u32 = 214;
+
+/// Bounded 2 ms one-shot `DUALTIMER0` TX PA-mute watchdog reload (`40 MHz * 2 ms = 80_000` ticks).
+#[cfg(feature = "ota_tx_1chain")]
+const TX_WDOG_2MS_LOAD: u32 = 80_000;
+/// SP804 DualTimer0 control word: TimerEn (`bit 7`) | IntEnable (`bit 5`) | 32-bit (`bit 1`) | OneShot (`bit 0`).
+#[cfg(feature = "ota_tx_1chain")]
+const DUALTIMER0_CTRL_ONESHOT_EN: u32 = 0x0000_00A3;
+/// `TXFD_PHY_STATE_ACK` (`0x0011_90B8`) AMPI `PHYTX_PKT_END` normal & abort response words.
+#[cfg(feature = "ota_tx_1chain")]
+const PHYTX_PKT_END_OK_WORD: u32 = 0x0003_0040;
+#[cfg(feature = "ota_tx_1chain")]
+const PHYTX_PKT_END_ABORT_WORD: u32 = 0x0003_0042;
+/// Hard-clamped maximum Stage C 1-chain TX power (`20` half-dBm = `10.0 dBm`).
+#[cfg(feature = "ota_tx_1chain")]
+const MAX_SAFE_1CHAIN_TX_PWR_HALF_DBM: u32 = 20;
 
 /// `IRON2G` (2.4 GHz Radio / Baseband on PHYB) block (`0x001C_0000`).
 #[allow(dead_code)]
@@ -533,8 +598,8 @@ const CCK_IRQ32_STORM_STREAK_LIMIT: u32 = 2048;
 /// Bounded consecutive IRQ 25 / IRQ 35 storm-breaker limit (`0.4rx9n`) so CCK sync lines
 /// can never starve Ring 0 IPC.
 const CCK_SYNC_IRQ_STORM_LIMIT: u32 = 1024;
-#[cfg(feature = "cck_rx")]
-/// Bounded poll limit for `PCSS_DMAC1` busy checks (emulator-safe, never hangs).
+#[cfg(any(feature = "cck_rx", feature = "ota_tx_1chain"))]
+/// Bounded poll limit for `PCSS_DMAC0`/`DMAC1`/`DMAC2`/`DMAC3` busy checks (emulator-safe, never hangs).
 const DMAC1_POLL_LIMIT: u32 = 256;
 #[cfg(feature = "cck_rx")]
 /// Sanity bounds for 802.11b CCK PSDU length in bytes (`m3_fw.elf 0x1EF28` > 13, IEEE 802.11 max 2346).
@@ -543,7 +608,7 @@ const CCK_MIN_PSDU_BYTES: u32 = 14;
 const CCK_MAX_PSDU_BYTES: u32 = 2346;
 
 /// Exact 24-byte `PCSS_DMAC` channel descriptor (`m3_fw.elf 0x3575c..0x357ee`).
-#[cfg(feature = "cck_rx")]
+#[cfg(any(feature = "cck_rx", feature = "ota_tx_1chain"))]
 #[repr(C, align(8))]
 #[derive(Copy, Clone)]
 struct PcssDmacDesc {
@@ -555,7 +620,7 @@ struct PcssDmacDesc {
     dst_hi: u32,
 }
 
-#[cfg(feature = "cck_rx")]
+#[cfg(any(feature = "cck_rx", feature = "ota_tx_1chain"))]
 impl PcssDmacDesc {
     const fn zeroed() -> Self {
         Self {
@@ -909,8 +974,95 @@ unsafe impl Sync for OfdmRxCell {}
 #[cfg(feature = "cck_rx")]
 static OFDM_RX_ENGINE: OfdmRxCell = OfdmRxCell::new();
 
-/// Generic `PCSS_DMAC` channel loader (`dmac_load_ch_safe`, `m3_fw.elf 0x357b4`) for `DMAC1/2/3`.
-#[cfg(feature = "cck_rx")]
+/// 8-byte-aligned static PDMEM state & `PCSS_DMAC0` descriptors for clean-room opt-in Stage C
+/// (`ota_tx_1chain`) single-chain (`0x01`), `<= 10 dBm` (`20` half-dBm) TX with 2 ms `DUALTIMER0`
+/// PA-mute watchdog (`docs/ipq8074-m3-tx-and-5g-cca-re.md` Sec 4.2–4.4).
+#[cfg(feature = "ota_tx_1chain")]
+#[repr(C, align(8))]
+struct OtaTx1ChainEngine {
+    /// `PCSS_DMAC0 ch 0`: per-PPDU 1-chain `<= 10 dBm` TPC/PA ramp latch -> `PHYRF + 0x1A0018`
+    /// (routed via `+0x20_0000` `PHYA1` when `coupled != 0`).
+    desc_ch0: PcssDmacDesc,
+    /// `PCSS_DMAC0 ch 7`: `PHYTX_PKT_END` AMPI completion -> `TXFD + 0x10B8` (`0x0011_90B8`).
+    desc_ch7: PcssDmacDesc,
+    /// Single-chain (`0x01`), `<= 10 dBm` (`20` half-dBm) TPC/PA ramp command words.
+    tpc_ramp_words: [u32; 2],
+    /// `PHYTX_PKT_END` normal/abort AMPI words transferred by `PCSS_DMAC0 ch 7`.
+    phytx_pkt_end_words: [u32; 2],
+    /// Non-zero when armed strictly post-`WMI_VDEV_UP` / `PHY_ON_ACK` via Ring 0 `opcode 6`.
+    armed: u32,
+    /// Non-zero when HK09 5 GHz coupled secondary (`coupled_mode == 2`) routes TPC/PA to `PHYA1`.
+    coupled: u32,
+    /// Non-zero between `IRQ 133` (`TX_START`) and `IRQ 146`/`151`/`128`/`214` completion.
+    tx_in_flight: u32,
+    /// Non-zero when `PHYRF + 0x1A1B4C` PA mute is asserted (`1` at cold boot and after stop/wdog).
+    pa_muted: u32,
+    /// Clamped TX power ceiling in half-dBm (`2..=20`, strictly `<= 10.0 dBm`).
+    tx_pwr_half_dbm: u32,
+    /// Active IEEE channel number (`1..=14` 2.4G / `36..=177` 5G).
+    chan_num: u32,
+    /// Live telemetry counters published to `PDMEM + 0x09CC` / `+0x09D0`.
+    tx_start_cnt: u32,
+    tx_done_cnt: u32,
+    tx_abort_cnt: u32,
+    wdog_trips: u32,
+    /// Last sampled `PHYRF + 0x1A5C18` / `+0x1A5C1C` (or `+0x3A5C18` / `+0x3A5C1C` on HK09 5G).
+    last_tpc_stat0: u32,
+    last_tpc_stat1: u32,
+    /// Bounded consecutive TXFD ISR storm counter (reset on main loop & TX completion).
+    tx_storm_streak: u32,
+}
+
+#[cfg(feature = "ota_tx_1chain")]
+impl OtaTx1ChainEngine {
+    const fn zeroed() -> Self {
+        Self {
+            desc_ch0: PcssDmacDesc::zeroed(),
+            desc_ch7: PcssDmacDesc::zeroed(),
+            tpc_ramp_words: [0; 2],
+            phytx_pkt_end_words: [PHYTX_PKT_END_OK_WORD, 0],
+            armed: 0,
+            coupled: 0,
+            tx_in_flight: 0,
+            pa_muted: 1,
+            tx_pwr_half_dbm: MAX_SAFE_1CHAIN_TX_PWR_HALF_DBM,
+            chan_num: 0,
+            tx_start_cnt: 0,
+            tx_done_cnt: 0,
+            tx_abort_cnt: 0,
+            wdog_trips: 0,
+            last_tpc_stat0: 0,
+            last_tpc_stat1: 0,
+            tx_storm_streak: 0,
+        }
+    }
+}
+
+#[cfg(feature = "ota_tx_1chain")]
+#[repr(transparent)]
+struct OtaTx1ChainCell(UnsafeCell<OtaTx1ChainEngine>);
+
+#[cfg(feature = "ota_tx_1chain")]
+impl OtaTx1ChainCell {
+    const fn new() -> Self {
+        Self(UnsafeCell::new(OtaTx1ChainEngine::zeroed()))
+    }
+
+    #[inline(always)]
+    fn as_ptr(&self) -> *mut OtaTx1ChainEngine {
+        self.0.get()
+    }
+}
+
+// SAFETY: Single-core Cortex-M3 access through volatile raw pointer operations.
+#[cfg(feature = "ota_tx_1chain")]
+unsafe impl Sync for OtaTx1ChainCell {}
+
+#[cfg(feature = "ota_tx_1chain")]
+static OTA_TX_ENGINE: OtaTx1ChainCell = OtaTx1ChainCell::new();
+
+/// Generic `PCSS_DMAC` channel loader (`dmac_load_ch_safe`, `m3_fw.elf 0x357b4`) for `DMAC0/1/2/3`.
+#[cfg(any(feature = "cck_rx", feature = "ota_tx_1chain"))]
 unsafe fn dmac_load_channel(dmac_base: u32, ch: u32, desc: *const PcssDmacDesc) {
     let base = dmac_base
         .wrapping_add(0x0080)
@@ -944,7 +1096,7 @@ unsafe fn dmac_load_channel(dmac_base: u32, ch: u32, desc: *const PcssDmacDesc) 
 }
 
 /// Software-trigger a `PCSS_DMAC` channel (`strb #1, [dmac_base + ch * 8]`).
-#[cfg(feature = "cck_rx")]
+#[cfg(any(feature = "cck_rx", feature = "ota_tx_1chain"))]
 #[inline]
 unsafe fn dmac_trigger_channel(dmac_base: u32, ch: u32) {
     systick::dsb();
@@ -954,7 +1106,7 @@ unsafe fn dmac_trigger_channel(dmac_base: u32, ch: u32) {
 }
 
 /// Bounded wait until `dmac_base` channel `ch` is idle (`m3_fw.elf 0x35968`).
-#[cfg(feature = "cck_rx")]
+#[cfg(any(feature = "cck_rx", feature = "ota_tx_1chain"))]
 #[inline]
 unsafe fn dmac_wait_channel_idle(dmac_base: u32, ch: u32) {
     let mut polls: u32 = 0;
@@ -973,7 +1125,7 @@ unsafe fn dmac_wait_channel_idle(dmac_base: u32, ch: u32) {
 }
 
 /// Soft-reset and quiesce a `PCSS_DMAC` instance before loading channels (`m3_fw.elf 0x35794`).
-#[cfg(feature = "cck_rx")]
+#[cfg(any(feature = "cck_rx", feature = "ota_tx_1chain"))]
 unsafe fn dmac_quiesce_and_reset(dmac_base: u32) {
     write_mmio(dmac_base + 0x0058, 0);
     write_mmio(dmac_base + 0x005C, 0);
@@ -1621,7 +1773,10 @@ unsafe fn arm_ofdm_rx_dmac2_dmac3(chan_num: u32, is_5g: bool) {
         if is_5g { 0x0000_1E00 } else { 0x0000_0F00 },
     );
     let c3c0 = read_mmio(RXTD_OFDM_CTRL_3C0);
-    write_mmio(RXTD_OFDM_CTRL_3C0, (c3c0 & !0x00FF_0000u32) | 0x0003_0000u32);
+    write_mmio(
+        RXTD_OFDM_CTRL_3C0,
+        (c3c0 & !0x00FF_0000u32) | 0x0003_0000u32,
+    );
     write_mmio(RXTD_AGC_STATE_CLR2, 0);
     write_mmio(RXTD_FFT_COMMIT_38, 0);
     systick::dsb();
@@ -1858,10 +2013,7 @@ unsafe fn handle_ofdm_sig_decoded() {
     // Exact stock post-L-SIG ROBE4 payload length (`m3_fw.elf 0x4851c..0x48534`):
     // program `ROBE4 + 0x4078 = (psdu_len << 3) + 16` and clear `ROBE4 + 0x407C[15:0] = 0` so
     // ROBE4's Viterbi decoder knows how many payload bits to decode before raising `IRQ 110`!
-    write_mmio(
-        ROBE4_SYM_CTRL_4068 + 0x10,
-        (psdu_len << 3).wrapping_add(16),
-    );
+    write_mmio(ROBE4_SYM_CTRL_4068 + 0x10, (psdu_len << 3).wrapping_add(16));
     let r4_7c = read_mmio(ROBE4_SYM_CTRL_4068 + 0x14);
     write_mmio(ROBE4_SYM_CTRL_4068 + 0x14, r4_7c & 0xFFFF_0000u32);
     systick::dsb();
@@ -1950,10 +2102,7 @@ unsafe fn finish_ofdm_ppdu(is_abort: bool) {
         write_mmio(DEMFRONT_PKT_4B8, d4b8 & !0xFFu32);
         if coupled {
             let s388 = read_mmio(DEMFRONT_PKT_START_388 + COUPLED_PHY_STRIDE);
-            write_mmio(
-                DEMFRONT_PKT_START_388 + COUPLED_PHY_STRIDE,
-                s388 & !0xFFu32,
-            );
+            write_mmio(DEMFRONT_PKT_START_388 + COUPLED_PHY_STRIDE, s388 & !0xFFu32);
             let s4b8 = read_mmio(DEMFRONT_PKT_4B8 + COUPLED_PHY_STRIDE);
             write_mmio(DEMFRONT_PKT_4B8 + COUPLED_PHY_STRIDE, s4b8 & !0xFFu32);
         }
@@ -2376,27 +2525,38 @@ unsafe fn arm_cck_rx_dmac1(chan_num: u32) {
 fn publish_cck_xray(armed: bool) {
     let eng = CCK_RX_ENGINE.as_ptr();
     let ofdm = OFDM_RX_ENGINE.as_ptr();
-    let (op4, op5, reason, pkts, irq_cnt, ofdm_pkts, ofdm_irqs, seen_mask, max_sym, demf_cnt, robe_sig) =
-        unsafe {
-            let is_5g = read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0;
-            let ofdm_p = read_volatile(addr_of_mut!((*ofdm).ofdm_pkts_done));
-            let ofdm_i = read_volatile(addr_of_mut!((*ofdm).ofdm_irq_cnt));
-            let cck_p = read_volatile(addr_of_mut!((*eng).pkts_done));
-            let cck_i = read_volatile(addr_of_mut!((*eng).irq32_cnt));
-            (
-                read_volatile(addr_of_mut!((*eng).op4_seen)) != 0,
-                read_volatile(addr_of_mut!((*eng).op5_seen)) != 0,
-                read_volatile(addr_of_mut!((*eng).reason)),
-                if is_5g { ofdm_p } else { cck_p },
-                if is_5g { ofdm_i } else { cck_i },
-                ofdm_p,
-                ofdm_i,
-                read_volatile(addr_of_mut!((*ofdm).irq_seen_mask)),
-                read_volatile(addr_of_mut!((*ofdm).max_sym_seen)),
-                read_volatile(addr_of_mut!((*ofdm).demf_stage_irqs)),
-                read_volatile(addr_of_mut!((*ofdm).robe_sig_irqs)),
-            )
-        };
+    let (
+        op4,
+        op5,
+        reason,
+        pkts,
+        irq_cnt,
+        ofdm_pkts,
+        ofdm_irqs,
+        seen_mask,
+        max_sym,
+        demf_cnt,
+        robe_sig,
+    ) = unsafe {
+        let is_5g = read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0;
+        let ofdm_p = read_volatile(addr_of_mut!((*ofdm).ofdm_pkts_done));
+        let ofdm_i = read_volatile(addr_of_mut!((*ofdm).ofdm_irq_cnt));
+        let cck_p = read_volatile(addr_of_mut!((*eng).pkts_done));
+        let cck_i = read_volatile(addr_of_mut!((*eng).irq32_cnt));
+        (
+            read_volatile(addr_of_mut!((*eng).op4_seen)) != 0,
+            read_volatile(addr_of_mut!((*eng).op5_seen)) != 0,
+            read_volatile(addr_of_mut!((*eng).reason)),
+            if is_5g { ofdm_p } else { cck_p },
+            if is_5g { ofdm_i } else { cck_i },
+            ofdm_p,
+            ofdm_i,
+            read_volatile(addr_of_mut!((*ofdm).irq_seen_mask)),
+            read_volatile(addr_of_mut!((*ofdm).max_sym_seen)),
+            read_volatile(addr_of_mut!((*ofdm).demf_stage_irqs)),
+            read_volatile(addr_of_mut!((*ofdm).robe_sig_irqs)),
+        )
+    };
     crate::pcss_ipc::update_cck_rx_xray_pdmem(armed, op4, op5, reason, pkts, irq_cnt);
     crate::pcss_ipc::update_ofdm_xray_pdmem(ofdm_pkts, ofdm_irqs);
     crate::pcss_ipc::update_ofdm_stage_xray_pdmem(seen_mask, max_sym, demf_cnt, robe_sig);
@@ -3260,10 +3420,7 @@ fn handle_mactx_phy_on(coupled_secondary: bool) {
         if coupled_secondary {
             write_mmio(RXTD_CCA_WINDOW_CFG + COUPLED_PHY_STRIDE, cca_win);
             let s_irq_m = read_mmio(RXTD_IRQ_MASK + COUPLED_PHY_STRIDE);
-            write_mmio(
-                RXTD_IRQ_MASK + COUPLED_PHY_STRIDE,
-                s_irq_m | 0x0000_0010u32,
-            );
+            write_mmio(RXTD_IRQ_MASK + COUPLED_PHY_STRIDE, s_irq_m | 0x0000_0010u32);
             write_mmio(RXTD_AGC_STATE_CLR2 + COUPLED_PHY_STRIDE, 0);
             write_mmio(RXTD_AGC_STATE_CLR0 + COUPLED_PHY_STRIDE, 0);
             write_mmio(RXTD_AGC_STATE_CLR1 + COUPLED_PHY_STRIDE, 0);
@@ -3341,11 +3498,232 @@ fn handle_mactx_phy_on(coupled_secondary: bool) {
     trace_event(0x2C00_003A);
 }
 
+/// Publish live M3 opt-in `ota_tx_1chain` TX telemetry into `PDMEM + 0x09CC` & `+0x09D0`.
+#[cfg(feature = "ota_tx_1chain")]
+fn publish_ota_tx_xray() {
+    let tx = OTA_TX_ENGINE.as_ptr();
+    let (armed, pa_muted, wdog_trips, tx_abort, tx_done, tx_start) = unsafe {
+        (
+            read_volatile(addr_of_mut!((*tx).armed)) != 0,
+            read_volatile(addr_of_mut!((*tx).pa_muted)) != 0,
+            read_volatile(addr_of_mut!((*tx).wdog_trips)),
+            read_volatile(addr_of_mut!((*tx).tx_abort_cnt)),
+            read_volatile(addr_of_mut!((*tx).tx_done_cnt)),
+            read_volatile(addr_of_mut!((*tx).tx_start_cnt)),
+        )
+    };
+    crate::pcss_ipc::update_ota_tx_xray_pdmem(
+        armed, pa_muted, wdog_trips, tx_abort, tx_done, tx_start,
+    );
+}
+
+/// Arm one-shot 2 ms `DUALTIMER0` (`IRQ 214`) TX PA-mute watchdog so a stalled PPDU can never
+/// leave the RF PA keyed on.
+#[cfg(feature = "ota_tx_1chain")]
+#[inline]
+unsafe fn arm_tx_wdog_2ms() {
+    write_mmio(DUALTIMER0_CTRL, 0);
+    write_mmio(DUALTIMER0_INTCLR, 0xFFFF_FFFF);
+    write_mmio(DUALTIMER0_LOAD, TX_WDOG_2MS_LOAD);
+    systick::dsb();
+    write_mmio(DUALTIMER0_CTRL, DUALTIMER0_CTRL_ONESHOT_EN);
+}
+
+/// Disarm `DUALTIMER0` TX watchdog cleanly on TX completion, abort, or PHY off.
+#[cfg(feature = "ota_tx_1chain")]
+#[inline]
+unsafe fn disarm_tx_wdog() {
+    write_mmio(DUALTIMER0_CTRL, 0);
+    write_mmio(DUALTIMER0_INTCLR, 0xFFFF_FFFF);
+    systick::dsb();
+}
+
+/// Force `PHYRF + 0x1A1B4C` (`PHYRF_PA_ABORT_CTRL`) PA mute immediately on active PHY
+/// (routing through `+0x20_0000` `PHYA1` as well as local `0x001A_1B4C` when `coupled == true`).
+#[cfg(feature = "ota_tx_1chain")]
+#[inline]
+unsafe fn force_pa_mute_hw(coupled: bool) {
+    if coupled {
+        write_mmio(PHYRF_PA_ABORT_CTRL + COUPLED_PHY_STRIDE, PHYRF_PA_MUTE_BIT);
+    }
+    write_mmio(PHYRF_PA_ABORT_CTRL, PHYRF_PA_MUTE_BIT);
+    systick::dsb();
+}
+
+/// Arm clean-room Stage C (`ota_tx_1chain`) 1-chain (`0x01`) `<= 10 dBm` M3 TX state machine
+/// via Ring 0 `opcode 6`, strictly post-`WMI_VDEV_UP` / `PHY_ON_ACK`.
+#[cfg(feature = "ota_tx_1chain")]
+pub fn on_ring0_ota_tx_arm(chan_num: u32, tx_pwr_half_dbm: u32, coupled_secondary: bool) {
+    let st = BASEBAND_STATE.as_ptr();
+    let tx = OTA_TX_ENGINE.as_ptr();
+
+    // Refuse to arm TX before `apply_phy_on` / `MACTX_PHY_ON` has armed the PHY baseband.
+    let phy_ready = unsafe { read_volatile(addr_of_mut!((*st).tlv_fifo_armed)) != 0 };
+    if !phy_ready {
+        unsafe {
+            force_pa_mute_hw(coupled_secondary);
+            write_volatile(addr_of_mut!((*tx).armed), 0);
+            write_volatile(addr_of_mut!((*tx).pa_muted), 1);
+        }
+        publish_ota_tx_xray();
+        return;
+    }
+
+    let clamped_pwr = tx_pwr_half_dbm.clamp(2, MAX_SAFE_1CHAIN_TX_PWR_HALF_DBM);
+    let phyrf_stride = if coupled_secondary {
+        COUPLED_PHY_STRIDE
+    } else {
+        0
+    };
+
+    unsafe {
+        disarm_tx_wdog();
+
+        // 1. Clear `PHYRF + 0x1A1B60 = 0` and unmask `PHYRF + 0x1A0020 = 0xFFFE_DFDE`
+        //    (routed via `+0x20_0000` `PHYA1` in HK09 5 GHz coupled mode).
+        write_mmio(PHYRF_TX_MUTE_STAT + phyrf_stride, 0);
+        write_mmio(PHYRF_IRQ_MASK + phyrf_stride, 0xFFFE_DFDE);
+
+        // 2. Program `PCSS_DMAC0` (`0x0008_0400`) ch 0 (per-PPDU `<= 10 dBm` 1-chain TPC/PA ramp)
+        //    and ch 7 (`PHYTX_PKT_END` over AMPI -> `TXFD + 0x10B8`).
+        write_volatile(
+            addr_of_mut!((*tx).tpc_ramp_words[0]),
+            (0x0001_0000u32) | (clamped_pwr & 0xFF),
+        );
+        write_volatile(addr_of_mut!((*tx).tpc_ramp_words[1]), 0);
+        write_volatile(
+            addr_of_mut!((*tx).phytx_pkt_end_words[0]),
+            PHYTX_PKT_END_OK_WORD,
+        );
+        write_volatile(addr_of_mut!((*tx).phytx_pkt_end_words[1]), 0);
+
+        // Use silicon-proven self-looping 32-bit local-SRAM-to-fixed-MMIO descriptors
+        // (`0x0010_2E49` = 1 word, `src_inc=1`, `dst_fixed=1`, head stop `bit[11]=1`,
+        // `next_desc = self`) so repeated TX triggers never fetch `0x0000_0000` or clobber `+4`.
+        let desc_ch0 = addr_of_mut!((*tx).desc_ch0);
+        write_volatile(addr_of_mut!((*desc_ch0).ctrl), 0x0010_2E49);
+        write_volatile(
+            addr_of_mut!((*desc_ch0).src_lo),
+            addr_of_mut!((*tx).tpc_ramp_words[0]) as u32,
+        );
+        write_volatile(
+            addr_of_mut!((*desc_ch0).dst_lo),
+            PHYRF_IRQ_STATUS + phyrf_stride,
+        );
+        write_volatile(addr_of_mut!((*desc_ch0).next_desc), desc_ch0 as u32);
+        write_volatile(addr_of_mut!((*desc_ch0).src_hi), 0);
+        write_volatile(addr_of_mut!((*desc_ch0).dst_hi), 0);
+
+        let desc_ch7 = addr_of_mut!((*tx).desc_ch7);
+        write_volatile(addr_of_mut!((*desc_ch7).ctrl), 0x0010_2E49);
+        write_volatile(
+            addr_of_mut!((*desc_ch7).src_lo),
+            addr_of_mut!((*tx).phytx_pkt_end_words[0]) as u32,
+        );
+        write_volatile(addr_of_mut!((*desc_ch7).dst_lo), TXFD_PHY_STATE_ACK);
+        write_volatile(addr_of_mut!((*desc_ch7).next_desc), desc_ch7 as u32);
+        write_volatile(addr_of_mut!((*desc_ch7).src_hi), 0);
+        write_volatile(addr_of_mut!((*desc_ch7).dst_hi), 0);
+
+        dmac_quiesce_and_reset(PCSS_DMAC0_BASE);
+        dmac_load_channel(PCSS_DMAC0_BASE, 0, desc_ch0);
+        dmac_load_channel(PCSS_DMAC0_BASE, 7, desc_ch7);
+        write_mmio(DMAC0_ENABLE, 1);
+
+        // 3. Unmask TXFD IRQs 128 (`bit 8`), 133 (`bit 13`), 146 (`bit 26`), 151 (`bit 31`)
+        //    and clear stale TXFD/TXTD status bits before enabling NVIC lines.
+        let txfd_unmask = (1u32 << 8) | (1u32 << 13) | (1u32 << 26) | (1u32 << 31);
+        let cur_mask = read_mmio(TXFD_IRQ_MASK);
+        write_mmio(TXFD_IRQ_MASK, cur_mask & !txfd_unmask);
+        write_mmio(TXFD_IRQ_STATUS, txfd_unmask);
+        write_mmio(TXTD_IRQ_ACK, 0x0000_0401);
+
+        let pa_is_muted = read_mmio(PHYRF_PA_ABORT_CTRL + phyrf_stride) != 0;
+        write_volatile(
+            addr_of_mut!((*tx).coupled),
+            if coupled_secondary { 1 } else { 0 },
+        );
+        write_volatile(addr_of_mut!((*tx).chan_num), chan_num);
+        write_volatile(addr_of_mut!((*tx).tx_pwr_half_dbm), clamped_pwr);
+        write_volatile(addr_of_mut!((*tx).tx_in_flight), 0);
+        write_volatile(addr_of_mut!((*tx).tx_storm_streak), 0);
+        write_volatile(
+            addr_of_mut!((*tx).pa_muted),
+            if pa_is_muted { 1 } else { 0 },
+        );
+        write_volatile(addr_of_mut!((*tx).armed), 1);
+    }
+
+    systick::dsb();
+    let tx_irqs: [u32; 7] = [
+        NVIC_IRQ_TXTD_0,
+        NVIC_IRQ_TXTD_DONE,
+        NVIC_IRQ_TXFD_END,
+        NVIC_IRQ_TXFD_START,
+        NVIC_IRQ_TXFD_DONE,
+        NVIC_IRQ_TXFD_ABORT,
+        NVIC_IRQ_DUALTIMER0,
+    ];
+    let mut idx: usize = 0;
+    while idx < tx_irqs.len() {
+        Nvic::clear_pending_irq(tx_irqs[idx]);
+        Nvic::enable_irq(tx_irqs[idx]);
+        idx += 1;
+    }
+
+    publish_ota_tx_xray();
+    trace_event(0x5A00_0000 | ((clamped_pwr & 0xFF) << 8) | (chan_num & 0xFF));
+}
+
+/// Disarm Stage C (`ota_tx_1chain`) TX, stop `DUALTIMER0`, disable TXFD TX IRQs, and
+/// unconditionally re-assert `PHYRF + 0x1A1B4C` PA mute (mandatory on `PHY_OFF`, `opcode 5`,
+/// and `opcode 7`).
+#[cfg(feature = "ota_tx_1chain")]
+pub fn on_ring0_ota_tx_disarm(coupled_secondary: bool) {
+    let tx = OTA_TX_ENGINE.as_ptr();
+    let (was_armed, was_coupled) = unsafe {
+        (
+            read_volatile(addr_of_mut!((*tx).armed)) != 0,
+            read_volatile(addr_of_mut!((*tx).coupled)) != 0 || coupled_secondary,
+        )
+    };
+
+    let txfd_irqs: [u32; 4] = [
+        NVIC_IRQ_TXFD_END,
+        NVIC_IRQ_TXFD_START,
+        NVIC_IRQ_TXFD_DONE,
+        NVIC_IRQ_TXFD_ABORT,
+    ];
+    let mut idx: usize = 0;
+    while idx < txfd_irqs.len() {
+        Nvic::disable_irq(txfd_irqs[idx]);
+        Nvic::clear_pending_irq(txfd_irqs[idx]);
+        idx += 1;
+    }
+
+    unsafe {
+        disarm_tx_wdog();
+        force_pa_mute_hw(was_coupled);
+        if was_armed {
+            write_mmio(DMAC0_ENABLE, 0);
+        }
+        write_volatile(addr_of_mut!((*tx).armed), 0);
+        write_volatile(addr_of_mut!((*tx).tx_in_flight), 0);
+        write_volatile(addr_of_mut!((*tx).pa_muted), 1);
+        write_volatile(addr_of_mut!((*tx).tx_storm_streak), 0);
+    }
+
+    publish_ota_tx_xray();
+    trace_event(0x5B00_4000);
+}
+
 /// Execute stock `m3_fw.elf` `MACTX_PHY_OFF` (`0x2B`) cleanup (`0x22A32..0x22BE2`):
 /// clears `TXFD_IRQ_STATUS bit[8]`, `PCSS_GLOBAL_CONFIG_L bit[10]` (`CF_ACTIVE = 0`),
 /// and `RXTD_GLOBAL_CTRL[7:0] = 0` (plus coupled `PHYA1` when active), then writes `ack_word` to `TXFD + 0x10B8`.
 fn handle_mactx_phy_off(ack_word: u32, set_phyrf_rst_bit: bool, coupled_secondary: bool) {
     let st = BASEBAND_STATE.as_ptr();
+    #[cfg(feature = "ota_tx_1chain")]
+    on_ring0_ota_tx_disarm(coupled_secondary);
     // `0.4rx9j` (`#281`): suspend (NOT revoke) CCK RX so the next `MACTX_PHY_ON` re-arms it;
     // `0.4rx9i` called `disarm_cck_rx()` here, which cleared Q6's `opcode 4` authorization.
     #[cfg(feature = "cck_rx")]
@@ -3489,6 +3867,8 @@ pub fn handle_txfd_mac_tlv_irq(irq_num: u32, coupled_secondary: bool) -> MacTlvD
 pub fn apply_phy_off() {
     let st = BASEBAND_STATE.as_ptr();
     let armed = unsafe { read_volatile(addr_of_mut!((*st).tlv_fifo_armed)) };
+    #[cfg(feature = "ota_tx_1chain")]
+    on_ring0_ota_tx_disarm(crate::pcss_ipc::is_coupled_secondary());
     #[cfg(feature = "cck_rx")]
     suspend_cck_rx_on_phy_off();
 
@@ -3669,6 +4049,11 @@ pub fn note_main_loop_progress() {
                 write_volatile(addr_of_mut!((*ofdm).stale_ticks), 0);
             }
             systick::enable_irqs();
+        }
+        #[cfg(feature = "ota_tx_1chain")]
+        {
+            let tx = OTA_TX_ENGINE.as_ptr();
+            write_volatile(addr_of_mut!((*tx).tx_storm_streak), 0);
         }
     }
 }
@@ -4162,8 +4547,30 @@ pub fn handle_txtd_irq(irq_num: u32) {
         let cnt = read_volatile(addr_of_mut!((*st).txtd_irqs)).wrapping_add(1);
         write_volatile(addr_of_mut!((*st).txtd_irqs), cnt);
         write_volatile(addr_of_mut!((*st).state), PhyBasebandState::TxActive as u32);
-        // Acknowledge TXTD completion / underrun status (`0x0008_8028 = 0x400`, matching `0x30E98`).
-        write_mmio(TXTD_IRQ_ACK, 0x0000_0400);
+        #[cfg(feature = "ota_tx_1chain")]
+        {
+            if irq_num == NVIC_IRQ_TXTD_0 {
+                // Stock `m3_fw.elf 0x313B4 -> 0x25868`: sample TXTD/TXFD status and W1C `+0x0028 = 1`
+                // (plus `+0x0830 = 1` on TX underrun).
+                let _txtd_38 = read_mmio(TXTD_IRQ40_STAT);
+                let underrun = read_mmio(TXTD_UNDERRUN_STAT);
+                let _txfd_18 = read_mmio(TXFD_IRQ_STATUS);
+                let _txfd_40 = read_mmio(TXFD_STATUS_40);
+                let _txfd_1098 = read_mmio(TXFD_STATUS_1098);
+                write_mmio(TXTD_IRQ_ACK, 0x0000_0001);
+                if underrun != 0 {
+                    write_mmio(TXTD_UNDERRUN_CLR, 0x0000_0001);
+                }
+            } else {
+                // IRQ 50 (`m3_fw.elf 0x30E68`): W1C `TXTD + 0x0028 = 0x0000_0400`.
+                write_mmio(TXTD_IRQ_ACK, 0x0000_0400);
+            }
+        }
+        #[cfg(not(feature = "ota_tx_1chain"))]
+        {
+            // Acknowledge TXTD completion / underrun status (`0x0008_8028 = 0x400`, matching `0x30E98`).
+            write_mmio(TXTD_IRQ_ACK, 0x0000_0400);
+        }
     }
 
     trace_ipsr();
@@ -4191,7 +4598,10 @@ pub fn handle_demfront_irq(irq_num: u32) {
                 && crate::pcss_ipc::is_coupled_secondary();
             let mut err_code = read_mmio(DEMFRONT_ERR_CODE_28);
             let status = read_mmio(DEMFRONT_IRQ_STATUS);
-            write_mmio(DEMFRONT_IRQ_STATUS, (status & 0x0000_0001u32) | 0x0000_0001u32);
+            write_mmio(
+                DEMFRONT_IRQ_STATUS,
+                (status & 0x0000_0001u32) | 0x0000_0001u32,
+            );
             let sec_status = if coupled {
                 let ss = read_mmio(DEMFRONT_IRQ_STATUS + COUPLED_PHY_STRIDE);
                 if (err_code & 0xFF) == 0 {
@@ -4215,8 +4625,8 @@ pub fn handle_demfront_irq(irq_num: u32) {
             // NEVER call `finish_ofdm_ppdu(true)` from `IRQ 56` — clear only `ofdm_active`,
             // `DEMF_388/4B8[7:0]`, and `ROBE4_4020/4050/4054` so `mac0` `RX_CLEAR` stays unfrozen!
             let is_5g = read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0;
-            let cck_streaming =
-                !is_5g && read_volatile(addr_of_mut!((*CCK_RX_ENGINE.as_ptr()).cck_sync_armed)) == 8;
+            let cck_streaming = !is_5g
+                && read_volatile(addr_of_mut!((*CCK_RX_ENGINE.as_ptr()).cck_sync_armed)) == 8;
             if read_volatile(addr_of_mut!((*ofdm).ofdm_active)) != 0 && !cck_streaming {
                 if !coupled {
                     finish_ofdm_ppdu(true);
@@ -4228,10 +4638,7 @@ pub fn handle_demfront_irq(irq_num: u32) {
                     let d4b8 = read_mmio(DEMFRONT_PKT_4B8);
                     write_mmio(DEMFRONT_PKT_4B8, d4b8 & !0xFFu32);
                     let s388 = read_mmio(DEMFRONT_PKT_START_388 + COUPLED_PHY_STRIDE);
-                    write_mmio(
-                        DEMFRONT_PKT_START_388 + COUPLED_PHY_STRIDE,
-                        s388 & !0xFFu32,
-                    );
+                    write_mmio(DEMFRONT_PKT_START_388 + COUPLED_PHY_STRIDE, s388 & !0xFFu32);
                     let s4b8 = read_mmio(DEMFRONT_PKT_4B8 + COUPLED_PHY_STRIDE);
                     write_mmio(DEMFRONT_PKT_4B8 + COUPLED_PHY_STRIDE, s4b8 & !0xFFu32);
                     write_mmio(ROBE4_SIG_CTRL_4020, 0);
@@ -4309,8 +4716,7 @@ pub fn handle_demfront_irq(irq_num: u32) {
             let raw_robe2 = read_mmio(ROBE2_IRQ_STATUS);
             crate::pcss_ipc::update_ofdm_raw_status_xray_pdmem(status | sec_status, raw_robe2);
 
-            let cck_streaming =
-                !is_5g && read_volatile(addr_of_mut!((*eng).cck_sync_armed)) == 8;
+            let cck_streaming = !is_5g && read_volatile(addr_of_mut!((*eng).cck_sync_armed)) == 8;
             let ofdm_active = read_volatile(addr_of_mut!((*ofdm).ofdm_active)) != 0;
             if read_volatile(addr_of_mut!((*ofdm).armed)) != 0
                 && ofdm_active
@@ -4355,12 +4761,7 @@ pub fn handle_demfront_irq(irq_num: u32) {
                         // end of `IRQ 170`! Cortex-M3 auto-clears the active IRQ on entry; calling
                         // `clear_pending_irq(170)` here DELETED `IRQ 170 #2` (`sym == 2`) arriving
                         // 4 µs later while `IRQ 170 #1` was still running!
-                        write_demf_sym_cfg_mmio(
-                            ofdm,
-                            is_5g,
-                            coupled,
-                            if sym == 1 { 2 } else { 3 },
-                        );
+                        write_demf_sym_cfg_mmio(ofdm, is_5g, coupled, if sym == 1 { 2 } else { 3 });
                         write_mmio(ROBE4_CFG_4050, 1);
                         write_mmio(ROBE4_CFG_4054, 0);
                         systick::dsb();
@@ -4372,7 +4773,8 @@ pub fn handle_demfront_irq(irq_num: u32) {
                         }
                         if is_5g && sig_parsed == 0 {
                             let lsig_probe = if lsig_dma != 0 { lsig_dma } else { lsig_mmio };
-                            let demf_cap0 = read_volatile(addr_of_mut!((*ofdm).demf_sym_capture[0]));
+                            let demf_cap0 =
+                                read_volatile(addr_of_mut!((*ofdm).demf_sym_capture[0]));
                             let demf_cap = if demf_cap0 != 0 {
                                 demf_cap0
                             } else {
@@ -4431,6 +4833,225 @@ pub fn handle_demfront_irq(irq_num: u32) {
                     systick::dsb();
                 }
                 publish_cck_xray(true);
+            }
+            let cnt = read_volatile(addr_of_mut!((*st).demfront_irqs)).wrapping_add(1);
+            write_volatile(addr_of_mut!((*st).demfront_irqs), cnt);
+            write_volatile(addr_of_mut!((*st).last_demf_status), status);
+            write_volatile(addr_of_mut!((*st).state), PhyBasebandState::RxActive as u32);
+            (
+                read_volatile(addr_of_mut!((*st).rxtd_irqs)),
+                cnt,
+                read_volatile(addr_of_mut!((*st).robe_irqs)),
+            )
+        };
+        crate::pcss_ipc::update_rx_irq_xray_pdmem(rxtd_cnt, demf_cnt, robe_cnt);
+        trace_ipsr();
+        set_active_irq_dbg(0x0000_FFFF);
+        return;
+    }
+
+    #[cfg(feature = "cck_rx")]
+    if irq_num == NVIC_IRQ_DEMF_ERR {
+        // Exact stock `IRQ 56` (`DEMF_130018 bit[0]` = `DEMFRONT_ERROR_IRQ`, `m3_fw.elf 0x27BD0`):
+        // read `DEMFRONT + 0x0028` hardware error code (`1..64`), latch into `PDMEM + 0x09D4[7:0]`
+        // (WITHOUT clobbering `PDMEM + 0x09E0`!), W1C-clear `bit[0]` only, and guard against storm.
+        let (rxtd_cnt, demf_cnt, robe_cnt, trip_storm) = unsafe {
+            let ofdm = OFDM_RX_ENGINE.as_ptr();
+            let coupled = read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0
+                && crate::pcss_ipc::is_coupled_secondary();
+            let mut err_code = read_mmio(DEMFRONT_ERR_CODE_28);
+            let status = read_mmio(DEMFRONT_IRQ_STATUS);
+            write_mmio(
+                DEMFRONT_IRQ_STATUS,
+                (status & 0x0000_0001u32) | 0x0000_0001u32,
+            );
+            let sec_status = if coupled {
+                let ss = read_mmio(DEMFRONT_IRQ_STATUS + COUPLED_PHY_STRIDE);
+                if (err_code & 0xFF) == 0 {
+                    err_code = read_mmio(DEMFRONT_ERR_CODE_28 + COUPLED_PHY_STRIDE);
+                }
+                write_mmio(
+                    DEMFRONT_IRQ_STATUS + COUPLED_PHY_STRIDE,
+                    (ss & 0x0000_0001u32) | 0x0000_0001u32,
+                );
+                ss
+            } else {
+                0
+            };
+            systick::dsb();
+            Nvic::clear_pending_irq(NVIC_IRQ_DEMF_ERR);
+            crate::pcss_ipc::update_ofdm_raw_status_xray_pdmem(status | sec_status, 0);
+            crate::pcss_ipc::update_ofdm_abort_err_xray_pdmem(0, 0, err_code);
+            trace_event(0x7D00_0000 | (err_code & 0xFF));
+            let cnt = read_volatile(addr_of_mut!((*st).demfront_irqs)).wrapping_add(1);
+            write_volatile(addr_of_mut!((*st).demfront_irqs), cnt);
+            write_volatile(addr_of_mut!((*st).last_demf_status), status);
+            let streak = read_volatile(addr_of_mut!((*st).demf_storm_streak)).saturating_add(1);
+            write_volatile(addr_of_mut!((*st).demf_storm_streak), streak);
+            (
+                read_volatile(addr_of_mut!((*st).rxtd_irqs)),
+                cnt,
+                read_volatile(addr_of_mut!((*st).robe_irqs)),
+                streak >= IRQ_STORM_STREAK_LIMIT,
+            )
+        };
+        crate::pcss_ipc::update_rx_irq_xray_pdmem(rxtd_cnt, demf_cnt, robe_cnt);
+        if trip_storm {
+            Nvic::disable_irq(NVIC_IRQ_DEMF_ERR);
+            Nvic::clear_pending_irq(NVIC_IRQ_DEMF_ERR);
+        }
+        trace_ipsr();
+        set_active_irq_dbg(0x0000_FFFF);
+        return;
+    }
+
+    #[cfg(feature = "cck_rx")]
+    if irq_num == NVIC_IRQ_DEMF_SYM_BIT2
+        || irq_num == NVIC_IRQ_DEMF_SYM_BIT3
+        || irq_num == NVIC_IRQ_DEMF_FFT_SYM
+        || irq_num == NVIC_IRQ_DEMF_SYM4
+        || irq_num == NVIC_IRQ_DEMF_SYM5
+        || irq_num == NVIC_IRQ_DEMF_AUX
+        || irq_num == NVIC_IRQ_DEMF_SIG
+    {
+        let (rxtd_cnt, demf_cnt, robe_cnt) = unsafe {
+            let ofdm = OFDM_RX_ENGINE.as_ptr();
+            let eng = CCK_RX_ENGINE.as_ptr();
+            let is_5g = read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0;
+            let coupled = is_5g && crate::pcss_ipc::is_coupled_secondary();
+            let status = read_mmio(DEMFRONT_IRQ_STATUS);
+            let sec_status = if coupled {
+                read_mmio(DEMFRONT_IRQ_STATUS + COUPLED_PHY_STRIDE)
+            } else {
+                0
+            };
+            // `0.4rx20`: ALWAYS W1C-clear BOTH primary (`0x0013_0018`) AND coupled secondary
+            // (`0x0033_0018`) FIRST + `dsb()` + `Nvic::clear_pending_irq(irq_num)` so HW-triggered
+            // `PCSS_DMAC2 ch 1` (`IRQ 170`) NEVER storms on a sticky `bit[2]` (`0x0004`)!
+            write_mmio(DEMFRONT_IRQ_STATUS, status | 0x0000_003Cu32);
+            if coupled {
+                write_mmio(
+                    DEMFRONT_IRQ_STATUS + COUPLED_PHY_STRIDE,
+                    sec_status | 0x0000_003Cu32,
+                );
+            }
+            systick::dsb();
+            Nvic::clear_pending_irq(irq_num);
+            let post_pri = read_mmio(DEMFRONT_IRQ_STATUS);
+            let post_sec = if coupled {
+                read_mmio(DEMFRONT_IRQ_STATUS + COUPLED_PHY_STRIDE)
+            } else {
+                0
+            };
+            if ((post_pri | post_sec) & 0x0000_0004u32) != 0 {
+                write_mmio(DEMFRONT_IRQ_STATUS, 0xFFFF_FFFF);
+                if coupled {
+                    write_mmio(DEMFRONT_IRQ_STATUS + COUPLED_PHY_STRIDE, 0xFFFF_FFFF);
+                }
+                systick::dsb();
+                Nvic::clear_pending_irq(irq_num);
+            }
+            crate::pcss_ipc::update_ofdm_raw_status_xray_pdmem(status | sec_status, 0);
+
+            let cck_streaming = !is_5g && read_volatile(addr_of_mut!((*eng).cck_sync_armed)) == 8;
+            let ofdm_active = read_volatile(addr_of_mut!((*ofdm).ofdm_active)) != 0;
+            // `0.4rx23`: STRICTLY require `ofdm_active != 0` so a late `IRQ 170` arriving AFTER
+            // `IRQ 25` (`finish_ofdm_ppdu`) can NEVER re-write `RXTD_OFDM_CTRL_420 bit[16] = 1`
+            // into an idle `RXTD` (which froze `mac1` at 100.00% `RX_CLEAR` on packet #1!).
+            if read_volatile(addr_of_mut!((*ofdm).armed)) != 0
+                && ofdm_active
+                && !cck_streaming
+                && !bump_ofdm_irq_and_check_storm(ofdm)
+            {
+                let dc = read_volatile(addr_of_mut!((*ofdm).demf_stage_irqs)).wrapping_add(1);
+                write_volatile(addr_of_mut!((*ofdm).demf_stage_irqs), dc);
+                if irq_num == NVIC_IRQ_DEMF_SYM_BIT2
+                    || irq_num == NVIC_IRQ_DEMF_SYM_BIT3
+                    || irq_num == NVIC_IRQ_DEMF_FFT_SYM
+                    || irq_num == NVIC_IRQ_DEMF_SIG
+                {
+                    let seen = read_volatile(addr_of_mut!((*ofdm).irq_seen_mask)) | 0x02;
+                    write_volatile(addr_of_mut!((*ofdm).irq_seen_mask), seen);
+                    let sym = read_volatile(addr_of_mut!((*ofdm).sym_cnt)).wrapping_add(1);
+                    write_volatile(addr_of_mut!((*ofdm).sym_cnt), sym);
+                    let prev_ms = read_volatile(addr_of_mut!((*ofdm).max_sym_seen));
+                    let sym_capped = sym.min(0x7F);
+                    if sym_capped > (prev_ms & 0x7F) {
+                        write_volatile(
+                            addr_of_mut!((*ofdm).max_sym_seen),
+                            (prev_ms & 0x80) | sym_capped,
+                        );
+                    }
+                    let sig_parsed = read_volatile(addr_of_mut!((*ofdm).sig_parsed));
+                    if sym >= 16 && sig_parsed == 0 {
+                        // Bounded false-preamble recovery: restore idle `RXTD` registers (zero
+                        // `0x0012_8048` pulse!) so a noise trigger can never spin OFDM forever.
+                        finish_ofdm_ppdu(true);
+                    } else {
+                        // Advance `RXTD_OFDM_CTRL_420` (`0x0012_8420`) and `RXTD_OFDM_WIN_424`
+                        // (`0x0012_8424`) by `+0x0780` (`4.0 us` = 1 OFDM symbol @ 480 MHz,
+                        // `m3_fw.elf 0x4AC14..0x4AC40`) so `RXTD` FFTs the next symbol.
+                        let next_start = read_volatile(addr_of_mut!((*ofdm).fft_start_ts))
+                            .wrapping_add(0x0780)
+                            & 0xFFFF;
+                        let next_win = read_volatile(addr_of_mut!((*ofdm).fft_win_ts))
+                            .wrapping_add(0x0780)
+                            & 0xFFFF;
+                        write_volatile(addr_of_mut!((*ofdm).fft_start_ts), next_start);
+                        write_volatile(addr_of_mut!((*ofdm).fft_win_ts), next_win);
+                        write_mmio(RXTD_OFDM_CTRL_420, 0x0001_0000 | next_start);
+                        write_mmio(RXTD_OFDM_WIN_424, next_win);
+
+                        // One clean `DEMFRONT` symbol push per FFT completion (`sym == 1` queues
+                        // L-LTF2; `sym >= 2` queues L-SIG/data with `+0x220[0]=1` ROBE output
+                        // enable & exact `start_subcarrier` + arms `ROBE4` Viterbi decoder!).
+                        if sym == 1 {
+                            write_demf_sym_cfg_mmio(ofdm, is_5g, coupled, 1);
+                        } else {
+                            if sym == 2 || (sym == 3 && sig_parsed == 0) {
+                                let r2 = read_mmio(ROBE2_CFG_2298);
+                                write_mmio(ROBE2_CFG_2298, r2 | 0x0000_007Fu32);
+                                write_mmio(ROBE4_SIG_CTRL_4020, 1);
+                                write_robe4_sym_cfg_mmio(ofdm);
+                            }
+                            write_demf_sym_cfg_mmio(ofdm, is_5g, coupled, 2);
+                        }
+                        write_mmio(ROBE4_CFG_4050, 1);
+                        write_mmio(ROBE4_CFG_4054, 0);
+                        systick::dsb();
+                        Nvic::clear_pending_irq(irq_num);
+                    }
+                } else {
+                    let seen = read_volatile(addr_of_mut!((*ofdm).irq_seen_mask)) | 0x04;
+                    write_volatile(addr_of_mut!((*ofdm).irq_seen_mask), seen);
+                    let next_start = read_volatile(addr_of_mut!((*ofdm).fft_start_ts))
+                        .wrapping_add(0x0780)
+                        & 0xFFFF;
+                    let next_win = read_volatile(addr_of_mut!((*ofdm).fft_win_ts))
+                        .wrapping_add(0x0780)
+                        & 0xFFFF;
+                    write_volatile(addr_of_mut!((*ofdm).fft_start_ts), next_start);
+                    write_volatile(addr_of_mut!((*ofdm).fft_win_ts), next_win);
+                    write_mmio(RXTD_OFDM_CTRL_420, 0x0001_0000 | next_start);
+                    write_mmio(RXTD_OFDM_WIN_424, next_win);
+                    write_demf_sym_cfg_mmio(ofdm, is_5g, coupled, 2);
+                    write_mmio(ROBE4_CFG_4050, 1);
+                    write_mmio(ROBE4_CFG_4054, 0);
+                    write_robe4_sym_cfg_mmio(ofdm);
+                    systick::dsb();
+                    Nvic::clear_pending_irq(irq_num);
+                }
+                publish_cck_xray(true);
+            } else {
+                write_mmio(DEMFRONT_IRQ_STATUS, status | 0x0000_013Du32);
+                if coupled {
+                    write_mmio(
+                        DEMFRONT_IRQ_STATUS + COUPLED_PHY_STRIDE,
+                        sec_status | 0x0000_013Du32,
+                    );
+                }
+                systick::dsb();
+                Nvic::clear_pending_irq(irq_num);
             }
             let cnt = read_volatile(addr_of_mut!((*st).demfront_irqs)).wrapping_add(1);
             write_volatile(addr_of_mut!((*st).demfront_irqs), cnt);
@@ -4598,6 +5219,121 @@ pub fn handle_txfd_irq(irq_num: u32) {
         write_volatile(addr_of_mut!((*st).state), PhyBasebandState::TxActive as u32);
     }
 
+    #[cfg(feature = "ota_tx_1chain")]
+    {
+        let tx = OTA_TX_ENGINE.as_ptr();
+        let (is_armed, coupled) = unsafe {
+            (
+                read_volatile(addr_of_mut!((*tx).armed)) != 0,
+                read_volatile(addr_of_mut!((*tx).coupled)) != 0,
+            )
+        };
+        if is_armed {
+            let phyrf_stride = if coupled { COUPLED_PHY_STRIDE } else { 0 };
+            let mut trip_storm = false;
+            unsafe {
+                if irq_num == NVIC_IRQ_TXFD_START {
+                    // IRQ 133 (`TX_START`, `m3_fw.elf 0x21BE0 -> 0x3636C, 0x3A45C`):
+                    // Latch 1-chain <=10 dBm TPC via `PCSS_DMAC0 ch 0`, read `PHYRF + 0x1A5C18/1C`
+                    // (routed to `PHYA1 + 0x3A5C18/1C` on HK09 5G), and arm 2 ms `DUALTIMER0` watchdog.
+                    let c0 = read_mmio(TXFD_RUNTIME_CTRL_0C);
+                    write_mmio(TXFD_RUNTIME_CTRL_0C, (c0 & 0xFFFF_0000) | 0x0096u32);
+                    let df0 = read_mmio(TXFD_HE_SIGB_CFG);
+                    write_mmio(TXFD_HE_SIGB_CFG, df0 & !0x0000_FF00u32);
+                    write_mmio(TXFD_IRQ_STATUS, 1u32 << 13);
+
+                    let tpc0 = read_mmio(PHYRF_TPC_STAT_0 + phyrf_stride);
+                    let tpc1 = read_mmio(PHYRF_TPC_STAT_1 + phyrf_stride);
+                    write_volatile(addr_of_mut!((*tx).last_tpc_stat0), tpc0);
+                    write_volatile(addr_of_mut!((*tx).last_tpc_stat1), tpc1);
+
+                    let pa_is_muted = read_mmio(PHYRF_PA_ABORT_CTRL + phyrf_stride) != 0;
+                    write_volatile(
+                        addr_of_mut!((*tx).pa_muted),
+                        if pa_is_muted { 1 } else { 0 },
+                    );
+
+                    dmac_trigger_channel(PCSS_DMAC0_BASE, 0);
+                    arm_tx_wdog_2ms();
+
+                    let s_cnt = read_volatile(addr_of_mut!((*tx).tx_start_cnt)).wrapping_add(1);
+                    write_volatile(addr_of_mut!((*tx).tx_start_cnt), s_cnt);
+                    write_volatile(addr_of_mut!((*tx).tx_in_flight), 1);
+                } else if irq_num == NVIC_IRQ_TXFD_DONE {
+                    // IRQ 146 (`TX_DONE`, `m3_fw.elf 0x317D0 -> 0x37BF0 -> 0x3A580`):
+                    // W1C `0x0400_0000`, `TXFD_MAC + 0x1128 = 1`, `PCSS_DMAC0 ch 7` (`PHYTX_PKT_END`),
+                    // disarm 2 ms watchdog, return PHY to RX.
+                    write_mmio(TXFD_IRQ_STATUS, 0x0400_0000);
+                    write_mmio(TXFD_MAC_TX_DONE_ACK, 1);
+                    dmac_wait_channel_idle(PCSS_DMAC0_BASE, 7);
+                    write_volatile(
+                        addr_of_mut!((*tx).phytx_pkt_end_words[0]),
+                        PHYTX_PKT_END_OK_WORD,
+                    );
+                    dmac_trigger_channel(PCSS_DMAC0_BASE, 7);
+                    disarm_tx_wdog();
+
+                    let d_cnt = read_volatile(addr_of_mut!((*tx).tx_done_cnt)).wrapping_add(1);
+                    write_volatile(addr_of_mut!((*tx).tx_done_cnt), d_cnt);
+                    write_volatile(addr_of_mut!((*tx).tx_in_flight), 0);
+                    write_volatile(addr_of_mut!((*tx).tx_storm_streak), 0);
+                    write_volatile(addr_of_mut!((*st).state), PhyBasebandState::RxActive as u32);
+                } else if irq_num == NVIC_IRQ_TXFD_ABORT {
+                    // IRQ 151 (`TX_ABORT`, `m3_fw.elf 0x31898 -> 0x39304`):
+                    // Disarm watchdog, drain DMAC0 ch 0, emit abort `PHYTX_PKT_END`, return to RX.
+                    disarm_tx_wdog();
+                    write_mmio(TXFD_IRQ_STATUS, 0x8000_0000);
+                    dmac_wait_channel_idle(PCSS_DMAC0_BASE, 0);
+                    dmac_wait_channel_idle(PCSS_DMAC0_BASE, 7);
+                    write_mmio(TXFD_MAC_TX_DONE_ACK, 1);
+                    write_volatile(
+                        addr_of_mut!((*tx).phytx_pkt_end_words[0]),
+                        PHYTX_PKT_END_ABORT_WORD,
+                    );
+                    dmac_trigger_channel(PCSS_DMAC0_BASE, 7);
+
+                    let a_cnt = read_volatile(addr_of_mut!((*tx).tx_abort_cnt)).wrapping_add(1);
+                    write_volatile(addr_of_mut!((*tx).tx_abort_cnt), a_cnt);
+                    write_volatile(addr_of_mut!((*tx).tx_in_flight), 0);
+                    write_volatile(addr_of_mut!((*st).state), PhyBasebandState::RxActive as u32);
+                } else if irq_num == NVIC_IRQ_TXFD_END {
+                    // IRQ 128 (`TX_END`, `m3_fw.elf 0x21D58 -> 0x3209C`):
+                    // Cancel TX watchdog; if a TX PPDU is in flight, also emit `TXFD_MAC_TX_DONE_ACK`
+                    // + `PCSS_DMAC0 ch 7` (`PHYTX_PKT_END`) so `WMAC TXPCU`/`HWSCH` never stalls in
+                    // `R2_FES_STATUS = 0x804A` waiting for `PHYTX_PKT_END`, and restore RX state.
+                    disarm_tx_wdog();
+                    write_mmio(TXFD_IRQ_STATUS, 0x0000_0100);
+                    let was_in_flight = read_volatile(addr_of_mut!((*tx).tx_in_flight)) != 0;
+                    if was_in_flight {
+                        write_mmio(TXFD_MAC_TX_DONE_ACK, 1);
+                        dmac_wait_channel_idle(PCSS_DMAC0_BASE, 7);
+                        write_volatile(
+                            addr_of_mut!((*tx).phytx_pkt_end_words[0]),
+                            PHYTX_PKT_END_OK_WORD,
+                        );
+                        dmac_trigger_channel(PCSS_DMAC0_BASE, 7);
+                        let d_cnt = read_volatile(addr_of_mut!((*tx).tx_done_cnt)).wrapping_add(1);
+                        write_volatile(addr_of_mut!((*tx).tx_done_cnt), d_cnt);
+                        write_volatile(addr_of_mut!((*tx).tx_storm_streak), 0);
+                    }
+                    write_volatile(addr_of_mut!((*tx).tx_in_flight), 0);
+                    write_volatile(addr_of_mut!((*st).state), PhyBasebandState::RxActive as u32);
+                }
+
+                let streak = read_volatile(addr_of_mut!((*tx).tx_storm_streak)).saturating_add(1);
+                write_volatile(addr_of_mut!((*tx).tx_storm_streak), streak);
+                if streak >= IRQ_STORM_STREAK_LIMIT {
+                    trip_storm = true;
+                }
+            }
+            if trip_storm {
+                on_ring0_ota_tx_disarm(coupled);
+            } else {
+                publish_ota_tx_xray();
+            }
+        }
+    }
+
     trace_ipsr();
     set_active_irq_dbg(0x0000_FFFF);
 }
@@ -4617,6 +5353,10 @@ pub fn handle_phyrf_irq(irq_num: u32) {
 }
 
 /// Handle `PCSS_DUALTIMER` external IRQs (`214` = Timer0, `215` = Timer1).
+///
+/// Under `ota_tx_1chain`, Timer0 (`IRQ 214`) acts as the bounded 2 ms TX PA-mute watchdog:
+/// if a PPDU is still in-flight when Timer0 expires, M3 immediately forces `PHYRF + 0x1A1B4C`
+/// PA mute and aborts TX back to `WMAC TXPCU`/`HWSCH` via `PCSS_DMAC0 ch 7`.
 pub fn handle_dualtimer_irq(irq_num: u32) {
     let st = BASEBAND_STATE.as_ptr();
     set_active_irq_dbg(irq_num);
@@ -4624,8 +5364,35 @@ pub fn handle_dualtimer_irq(irq_num: u32) {
     unsafe {
         let cnt = read_volatile(addr_of_mut!((*st).dualtimer_irqs)).wrapping_add(1);
         write_volatile(addr_of_mut!((*st).dualtimer_irqs), cnt);
-        if irq_num == 214 {
+        if irq_num == NVIC_IRQ_DUALTIMER0 {
+            write_mmio(DUALTIMER0_CTRL, 0);
             write_mmio(DUALTIMER0_INTCLR, 0xFFFF_FFFF);
+            #[cfg(feature = "ota_tx_1chain")]
+            {
+                let tx = OTA_TX_ENGINE.as_ptr();
+                if read_volatile(addr_of_mut!((*tx).tx_in_flight)) != 0 {
+                    let coupled = read_volatile(addr_of_mut!((*tx).coupled)) != 0;
+                    // Mandatory emergency PA mute + TX_ABORT on 2 ms watchdog stall!
+                    force_pa_mute_hw(coupled);
+                    dmac_wait_channel_idle(PCSS_DMAC0_BASE, 7);
+                    write_mmio(TXFD_MAC_TX_DONE_ACK, 1);
+                    write_volatile(
+                        addr_of_mut!((*tx).phytx_pkt_end_words[0]),
+                        PHYTX_PKT_END_ABORT_WORD,
+                    );
+                    dmac_trigger_channel(PCSS_DMAC0_BASE, 7);
+
+                    let w_cnt = read_volatile(addr_of_mut!((*tx).wdog_trips)).wrapping_add(1);
+                    let a_cnt = read_volatile(addr_of_mut!((*tx).tx_abort_cnt)).wrapping_add(1);
+                    write_volatile(addr_of_mut!((*tx).wdog_trips), w_cnt);
+                    write_volatile(addr_of_mut!((*tx).tx_abort_cnt), a_cnt);
+                    write_volatile(addr_of_mut!((*tx).tx_in_flight), 0);
+                    write_volatile(addr_of_mut!((*tx).pa_muted), 1);
+                    write_volatile(addr_of_mut!((*st).state), PhyBasebandState::RxActive as u32);
+                    publish_ota_tx_xray();
+                    trace_event(0xDEAD_0214);
+                }
+            }
         } else {
             write_mmio(DUALTIMER1_INTCLR, 0xFFFF_FFFF);
         }

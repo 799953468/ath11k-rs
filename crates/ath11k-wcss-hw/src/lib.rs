@@ -27,6 +27,7 @@ pub mod phya_5g_160_ini;
 pub mod phyb_2g_rx_ini;
 pub mod rf_cal;
 pub mod srng_hw;
+pub mod txfd_tx_ini;
 pub mod umac_lmac_hw;
 
 use core::fmt;

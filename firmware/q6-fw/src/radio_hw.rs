@@ -25,6 +25,17 @@ pub struct OtaRxMgmtMeta {
     pub frame_len: usize,
 }
 
+/// Real hardware `HWSCH` Ring 9 Management TX completion emitted to `WMI_MGMT_TX_COMPLETION_EVENTID`.
+#[derive(Clone, Copy)]
+pub struct OtaMgmtTxCompletion {
+    pub desc_id: u32,
+    pub pdev_id: u32,
+    pub reply_eid: u8,
+    pub status: u32,
+    pub ppdu_id: u32,
+    pub ack_rssi: u32,
+}
+
 /// Fixed-capacity ASCII buffer for `TARGET_CAP_RESP` TLV `0x14` (`<= 120` bytes, no NUL).
 #[cfg(feature = "ipq8074")]
 pub struct BuildIdBuf {
@@ -104,20 +115,19 @@ mod ipq8074_impl {
 
     use ath11k_wcss_hw::bdf::{BdfImage, IPQ8074_BDF_SIZE};
     use ath11k_wcss_hw::lmac::WmacId;
-    use ath11k_wcss_hw::rf_cal::{
-        self, phy_regs, rfa_clk_regs, DirectPhysicalMmio, PhyId, RfMmio,
-    };
+    use ath11k_wcss_hw::rf_cal::{self, phy_regs, rfa_clk_regs, DirectPhysicalMmio, PhyId, RfMmio};
     use ath11k_wcss_hw::umac_lmac_hw::{
-        self, CryptoController, HttRxRingSelectionCfg, HttSringSetupParams, HwCipherType,
-        HwPeerEntry, HwschController, OleTranslationMode, PdgFesBuilder, PdgFesSetupDesc, PhysMmio,
-        RxOleController, RxPcuController, RxdmaController, TsfTimerId, TxOleController,
-        TxPcuController,
+        self, pdev_thermal, wmi_peer_param, CryptoController, HttRxRingSelectionCfg,
+        HttSringSetupParams, HttSringTarget, HwCipherType, HwPeerEntry, HwschController,
+        OleTranslationMode, PdgFesBuilder, PdgFesSetupDesc, PhysMmio, RxOleController,
+        RxPcuController, RxdmaController, TsfTimerId, TxOleController, TxPcuController,
+        UmacSringController,
     };
 
     use crate::m3_loader;
     use crate::smem;
 
-    use super::{BuildIdBuf, OtaRxMgmtMeta};
+    use super::{BuildIdBuf, OtaMgmtTxCompletion, OtaRxMgmtMeta};
 
     /// Verified uncached DDR scratch layout strictly inside `0x4b94_8000..0x4b97_ffff`
     /// (clear of `CeDmaPools` `0x4b90_0000..0x4b94_0c80` and within the stock 512 KiB pool).
@@ -241,10 +251,10 @@ mod ipq8074_impl {
     fn init_lmac_instance(io: &mut PhysMmio, mac: WmacId, default_mac: [u8; 6]) {
         let hwsch = HwschController::new(mac);
         hwsch.init_fes_scheduler(io, 0x030f);
-        let _ = hwsch.set_edca_backoff_timer(io, 0, 15);
-        let _ = hwsch.set_edca_backoff_timer(io, 1, 31);
-        let _ = hwsch.set_edca_backoff_timer(io, 2, 7);
-        let _ = hwsch.set_edca_backoff_timer(io, 3, 3);
+        let _ = hwsch.set_edca_backoff_timer(io, 0, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 1, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 2, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 3, 0);
 
         let rxpcu = RxPcuController::new(mac);
         rxpcu.set_mac_and_bssid(io, default_mac, default_mac);
@@ -294,11 +304,8 @@ mod ipq8074_impl {
         let bdf_parsed = BdfImage::parse(bdf_slice).ok();
 
         let mut reg_io = PhysMmio;
-        let _ = umac_lmac_hw::init_umac_datapath(
-            &mut reg_io,
-            u64::from(AST_DDR_BASE),
-            AST_ENTRY_COUNT,
-        );
+        let _ =
+            umac_lmac_hw::init_umac_datapath(&mut reg_io, u64::from(AST_DDR_BASE), AST_ENTRY_COUNT);
 
         let mut rf_bus = DirectPhysicalMmio::new(64);
         let _ = rf_cal::bring_up_phy_rf_minimal(
@@ -318,8 +325,16 @@ mod ipq8074_impl {
             bdf_parsed.as_ref(),
         );
 
-        init_lmac_instance(&mut reg_io, WmacId::Wmac0, [0x02, 0x80, 0x74, 0x52, 0x55, 0x54]);
-        init_lmac_instance(&mut reg_io, WmacId::Wmac1, [0x02, 0x80, 0x74, 0x52, 0x55, 0x55]);
+        init_lmac_instance(
+            &mut reg_io,
+            WmacId::Wmac0,
+            [0x02, 0x80, 0x74, 0x52, 0x55, 0x54],
+        );
+        init_lmac_instance(
+            &mut reg_io,
+            WmacId::Wmac1,
+            [0x02, 0x80, 0x74, 0x52, 0x55, 0x55],
+        );
 
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
@@ -434,7 +449,8 @@ mod ipq8074_impl {
         let ast_idx = (slot as u16) & 0x0fff;
         // SAFETY: `entry_paddr` is 128-byte aligned inside `0x4b95_8000..0x4b95_ffff`.
         let mut entry = if pairwise {
-            let existing = unsafe { ptr::read_volatile(entry_paddr as usize as *const HwPeerEntry) };
+            let existing =
+                unsafe { ptr::read_volatile(entry_paddr as usize as *const HwPeerEntry) };
             if (existing.flags & HwPeerEntry::FLAG_VALID) != 0
                 && existing.sw_peer_id == sw_peer_id
                 && existing.peer_mac == peer_mac
@@ -476,7 +492,7 @@ mod ipq8074_impl {
         let _ = crypto.flush_key_cache(&mut io, 16);
     }
 
-    pub fn on_peer_delete(sw_peer_id: u16) {
+    pub fn on_peer_delete(pdev_id: u32, sw_peer_id: u16, _was_associated: bool) {
         if sw_peer_id == 0 {
             return;
         }
@@ -491,11 +507,71 @@ mod ipq8074_impl {
             i += 1;
         }
         smem::mem_barrier();
+        let wmac = pdev_to_wmac(pdev_id);
+        let mut io = PhysMmio;
+        let crypto = CryptoController::new(wmac);
+        let _ = crypto.flush_key_cache(&mut io, 16);
     }
 
-    pub fn on_peer_create(_vdev_id: u8, _sw_peer_id: u16, _hw_peer_id: u16, _mac: [u8; 6]) {}
+    pub fn on_peer_create(
+        _pdev_id: u32,
+        _vdev_id: u8,
+        _sw_peer_id: u16,
+        _hw_peer_id: u16,
+        _mac: [u8; 6],
+    ) {
+    }
 
-    pub fn on_peer_assoc(_vdev_id: u8, _sw_peer_id: u16, _mac: [u8; 6]) {}
+    pub fn on_peer_assoc(
+        _pdev_id: u32,
+        _vdev_id: u8,
+        _sw_peer_id: u16,
+        _mac: [u8; 6],
+        _first_assoc: bool,
+    ) {
+    }
+
+    pub fn on_peer_set_param(
+        pdev_id: u32,
+        vdev_id: u32,
+        peer_mac: [u8; 6],
+        sw_peer_id: u16,
+        param_id: u32,
+        param_value: u32,
+    ) {
+        if sw_peer_id == 0 {
+            return;
+        }
+        if param_id != wmi_peer_param::AUTHORIZE && param_id != wmi_peer_param::USE_4ADDR {
+            return;
+        }
+        let slot = peer_key_slot(vdev_id, sw_peer_id, true);
+        let entry_paddr = PEER_TABLE_DDR_BASE + (slot as u32) * 128;
+        // SAFETY: `entry_paddr` is 128-byte aligned inside `0x4b95_8000..0x4b95_ffff`.
+        let mut entry = unsafe { ptr::read_volatile(entry_paddr as usize as *const HwPeerEntry) };
+        if (entry.flags & HwPeerEntry::FLAG_VALID) == 0 || entry.peer_mac != peer_mac {
+            let ast_idx = (slot as u16) & 0x0fff;
+            entry = HwPeerEntry::new_open(
+                peer_mac,
+                (vdev_id & 0xff) as u8,
+                sw_peer_id,
+                ast_idx,
+                ast_idx,
+            );
+        }
+        if param_id == wmi_peer_param::AUTHORIZE {
+            entry.set_authorized(param_value != 0);
+        } else if param_id == wmi_peer_param::USE_4ADDR {
+            entry.set_use_4addr(param_value != 0);
+        }
+        // SAFETY: `entry_paddr` is 128-byte aligned inside `0x4b95_8000..0x4b95_ffff`.
+        unsafe {
+            ptr::write_volatile(entry_paddr as usize as *mut HwPeerEntry, entry);
+        }
+        smem::mem_barrier();
+        let mut io = PhysMmio;
+        let _ = CryptoController::new(pdev_to_wmac(pdev_id)).flush_key_cache(&mut io, 16);
+    }
 
     pub fn on_peer_reorder_queue_setup(
         _vdev_id: u32,
@@ -507,17 +583,19 @@ mod ipq8074_impl {
     ) {
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_mgmt_tx(
         pdev_id: u32,
         vdev_id: u32,
         desc_id: u32,
+        _reply_eid: u8,
         _paddr_lo: u32,
         _paddr_hi: u32,
         _frame_len: usize,
         frame_bytes: &[u8],
-    ) {
+    ) -> bool {
         if frame_bytes.is_empty() {
-            return;
+            return false;
         }
         let copy_len = frame_bytes.len().min(2048);
         copy_to_ddr(MGMT_TX_FRAME_DDR_BASE, &frame_bytes[..copy_len]);
@@ -535,12 +613,9 @@ mod ipq8074_impl {
         let wmac = pdev_to_wmac(pdev_id);
         let mut io = PhysMmio;
         let hwsch = HwschController::new(wmac);
-        let _ = hwsch.configure_fes_ring(
-            &mut io,
-            HWSCH_RING_MGMT,
-            MGMT_TX_DESC_DDR_BASE,
-            0x0001_0001,
-        );
+        let _ =
+            hwsch.configure_fes_ring(&mut io, HWSCH_RING_MGMT, MGMT_TX_DESC_DDR_BASE, 0x0001_0001);
+        false
     }
 
     pub fn on_htt_sring_setup_raw(payload: &[u8]) {
@@ -550,10 +625,23 @@ mod ipq8074_impl {
                 return;
             }
         };
-        let wmac = pdev_to_wmac(u32::from(params.pdev_id));
-        let rxdma = RxdmaController::new(wmac);
         let mut io = PhysMmio;
-        let _ = rxdma.setup_ring_from_htt(&mut io, &params);
+        match params.resolve_target() {
+            Some(HttSringTarget::Umac(umac_target)) => {
+                let _ = UmacSringController.setup_ring_from_htt(&mut io, umac_target, &params);
+            }
+            Some(HttSringTarget::LmacRxdma(_)) => {
+                let wmac = pdev_to_wmac(u32::from(params.pdev_id));
+                let rxdma = RxdmaController::new(wmac);
+                let _ = rxdma.setup_ring_from_htt(&mut io, &params);
+                let _ = UmacSringController.sync_umac_ring_enables(&mut io);
+            }
+            None => {}
+        }
+    }
+
+    pub fn read_pdev_temperature_c(_pdev_id: u32) -> i32 {
+        pdev_thermal::DEFAULT_BASELINE_TEMP_C
     }
 
     pub fn on_htt_rx_ring_selection_cfg_raw(payload: &[u8]) {
@@ -570,6 +658,10 @@ mod ipq8074_impl {
     }
 
     pub fn poll_ota_tx_rx(_out_frame: &mut [u8]) -> Option<OtaRxMgmtMeta> {
+        None
+    }
+
+    pub fn poll_mgmt_tx_completion() -> Option<OtaMgmtTxCompletion> {
         None
     }
 
@@ -630,31 +722,29 @@ mod ipq8074_impl {
 
     use ath11k_wcss_hw::bdf::{BdfImage, IPQ8074_BDF_SIZE};
     use ath11k_wcss_hw::lmac::WmacId;
-    use ath11k_wcss_hw::rf_cal::{
-        self, phy_regs, rfa_clk_regs, PhyId, RfMmio,
-    };
-    #[cfg(feature = "experimental_ota_tx_1chain")]
-    use ath11k_wcss_hw::rf_cal::DirectPhysicalMmio;
+    use ath11k_wcss_hw::rf_cal::{self, phy_regs, rfa_clk_regs, PhyId, RfMmio};
     #[cfg(feature = "hk09_5g_phya1")]
     use ath11k_wcss_hw::umac_lmac_hw::diagnose_rxdma_local_pkt_reject;
     use ath11k_wcss_hw::umac_lmac_hw::{
-        self, parse_rxdma_local_pkt_buffer, CryptoController, HttRxRingSelectionCfg,
-        HttSringSetupParams, HwCipherType, HwPeerEntry, OleTranslationMode, PhysMmio, RegIo,
-        ReoController, ReoQdescLutEntry, RxFwDestDesc, RxLocalPktSrcDesc,
-        RxPcuController, RxdmaController, RxdmaRingConfig, RxdmaRingKind, SfmController,
-        TclAstEntry, TqmTxMpduQueueDesc, TqmTxMsduFlowDesc, TxOleController,
+        self, parse_rxdma_local_pkt_buffer, pdev_thermal, wmi_peer_param, CryptoController,
+        HttRxRingSelectionCfg, HttSringSetupParams, HttSringTarget, HwCipherType, HwPeerEntry,
+        MacAssocPeerRouter, OleTranslationMode, PhysMmio, RegIo, ReoController, ReoQdescLutEntry,
+        RxFwDestDesc, RxLocalPktSrcDesc, RxPcuController, RxdmaController, RxdmaRingConfig,
+        RxdmaRingKind, SfmController, TclAstEntry, TqmTxMpduQueueDesc, TqmTxMsduFlowDesc,
+        TxOleController, UmacSringController,
     };
     #[cfg(feature = "experimental_ota_tx_1chain")]
     use ath11k_wcss_hw::umac_lmac_hw::{
-        build_hwsch_cmd_type2_tx, drain_hwsch_status_ring, HwschController, HwschSchedulerCmd,
-        HwschTxFrameParams, TsfTimerId, TxPcuController, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+        build_hwsch_cmd_type2_tx, drain_hwsch_aux_status_srng, drain_hwsch_status_ring_events,
+        HwschAuxStatusEntry, HwschController, HwschSchedulerCmd, HwschTxFrameParams, TsfTimerId,
+        TxPcuController, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
     };
 
     use crate::boot_asm;
     use crate::m3_loader;
     use crate::smem;
 
-    use super::{BuildIdBuf, OtaRxMgmtMeta};
+    use super::{BuildIdBuf, OtaMgmtTxCompletion, OtaRxMgmtMeta};
 
     /// Direct 1:1 physical MMIO accessor for bare-metal Hexagon Q6 whose `delay_us` emits real
     /// Hexagon `nop` (`boot_asm::cpu_pause`) instructions that LLVM cannot elide into `jumpr r31`.
@@ -749,7 +839,16 @@ mod ipq8074_impl {
     #[cfg(feature = "experimental_ota_tx_1chain")]
     const HWSCH_STATUS_RING_DWORDS: u32 = 0x0400;
     #[cfg(feature = "experimental_ota_tx_1chain")]
-    const HWSCH_STATUS_SHADOW_DDR_BASE: u32 = 0x4b96_0000; // 256 B (`..=0x4b96_00ff`)
+    const HWSCH_STATUS_SHADOW_DDR_BASE: u32 = 0x4b96_0000; // 256 B (`..=0x4b96_00ff`: +0x00 status shadow, +0x40 aux SRNG TP shadow)
+    /// Second `HWSCH` hardware SRC SRNG (`WMAC + 0x2a3c4`, `whal_hwsch_init_rings 0x4b35fdc0..0x4b35fe80`,
+    /// `32` entries × `12` dwords = `1536` B = `0x600` B per MAC, 32-byte aligned) placed cleanly inside
+    /// the unused gap `0x4b96_1200..=0x4b96_1dff` (`< RXDMA_LOCAL_PKT_BUF_BASE 0x4b96_2000`).
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const HWSCH_AUX_SRNG_DDR_BASE: u32 = 0x4b96_1200; // 3 KiB (`..=0x4b96_1dff`, 2 * 1536 B)
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const HWSCH_AUX_SRNG_STRIDE: u32 = 0x0600;
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const HWSCH_AUX_SRNG_SHADOW_DDR_BASE: u32 = 0x4b96_0040; // 32 B (`..=0x4b96_005f`, 2 * 16 B)
 
     const RXDMA_SHADOW_DDR_BASE: u32 = 0x4b96_0100; // 256 B (`..=0x4b96_01ff`, 2 * 32 B)
     const RXDMA_LOCAL_LINK_RING_BASE: u32 = 0x4b96_0200; // 512 B (`..=0x4b96_03ff`, 2 * 256 B)
@@ -786,23 +885,51 @@ mod ipq8074_impl {
     const HWSCH_RING_MGMT: u8 = 9;
     #[cfg(feature = "experimental_ota_tx_1chain")]
     const BCN_TX_POLL_CADENCE: u32 = 20_000;
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const MGMT_TX_PENDING_SLOTS: usize = 8;
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const MGMT_TX_COMP_QUEUE_SLOTS: usize = 16;
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const MGMT_TX_TIMEOUT_TICKS: u32 = 40_000;
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    #[derive(Clone, Copy)]
+    struct PendingMgmtTxEntry {
+        active: bool,
+        desc_id: u32,
+        pdev_id: u32,
+        reply_eid: u8,
+        ppdu_id: u8,
+        age_ticks: u32,
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    impl PendingMgmtTxEntry {
+        const fn empty() -> Self {
+            Self {
+                active: false,
+                desc_id: 0,
+                pdev_id: 1,
+                reply_eid: 2,
+                ppdu_id: 0,
+                age_ticks: 0,
+            }
+        }
+    }
 
     const DEFAULT_BDF_DDR_BASE: u32 = 0x4b0c_0000;
 
     // Compile-time invariants proving ZERO access outside `0x4b94_8000..=0x4b97_ffff`.
     const _: () = assert!(AST_DDR_BASE >= STOCK_POOL_MIN);
-    const _: () = assert!(
-        AST_DDR_BASE + (AST_ENTRY_COUNT as u32) * 16 <= REO_QDESC_LUT_DDR_BASE
-    );
+    const _: () = assert!(AST_DDR_BASE + (AST_ENTRY_COUNT as u32) * 16 <= REO_QDESC_LUT_DDR_BASE);
     const _: () = assert!(
         REO_QDESC_LUT_DDR_BASE + (REO_QDESC_LUT_SLOTS as u32) * 8 <= TQM_PEER_QDESC_DDR_BASE
     );
     const _: () = assert!(
         TQM_PEER_QDESC_DDR_BASE + (TQM_PEER_QDESC_SLOTS as u32) * 128 <= PEER_TABLE_DDR_BASE
     );
-    const _: () = assert!(
-        RXDMA_LOCAL_LINK_BUF_BASE + 2 * RXDMA_LOCAL_LINK_POOL_STRIDE <= 0x4b95_b000
-    );
+    const _: () =
+        assert!(RXDMA_LOCAL_LINK_BUF_BASE + 2 * RXDMA_LOCAL_LINK_POOL_STRIDE <= 0x4b95_b000);
     const _: () = assert!(
         RXDMA_LOCAL_LINK_RING_BASE + 2 * RXDMA_LOCAL_LINK_RING_STRIDE <= RXDMA_LOCAL_PKT_RING_BASE
     );
@@ -810,6 +937,16 @@ mod ipq8074_impl {
         RXDMA_LOCAL_STATUS_RING_BASE + 2 * RXDMA_LOCAL_STATUS_RING_STRIDE
             <= RXDMA_LOCAL_PKT_BUF_BASE
     );
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const _: () = assert!(
+        RXDMA_LOCAL_STATUS_RING_BASE + 2 * RXDMA_LOCAL_STATUS_RING_STRIDE
+            <= HWSCH_AUX_SRNG_DDR_BASE
+    );
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const _: () =
+        assert!(HWSCH_AUX_SRNG_DDR_BASE + 2 * HWSCH_AUX_SRNG_STRIDE <= RXDMA_LOCAL_PKT_BUF_BASE);
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const _: () = assert!(HWSCH_AUX_SRNG_SHADOW_DDR_BASE + 32 <= RXDMA_SHADOW_DDR_BASE);
     const _: () = assert!(
         RXDMA_LOCAL_PKT_BUF_BASE + 2 * RXDMA_LOCAL_PKT_POOL_STRIDE <= MGMT_TX_MULTI_SLOT_DDR_BASE
     );
@@ -825,6 +962,7 @@ mod ipq8074_impl {
     struct MacSafeState {
         vdev_up: bool,
         rx_armed: bool,
+        assoc_router: MacAssocPeerRouter,
         #[cfg(feature = "hk09_5g_phya1")]
         cck_armed: bool,
         /// Last `opcode 4` IPC status (`0` = never attempted, `1..=6` = `m3_loader::IPC_ST_*`).
@@ -881,18 +1019,41 @@ mod ipq8074_impl {
         #[cfg(feature = "experimental_ota_tx_1chain")]
         hwsch_status_tp: u16,
         #[cfg(feature = "experimental_ota_tx_1chain")]
+        hwsch_aux_tp: u16,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        aux_entry0_seen: bool,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        aux_entry0: HwschAuxStatusEntry,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
         ppdu_seq: u8,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        tx_m3_arm_status: u8,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        bcn_tx_ok: u32,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        mgmt_tx_ok: u32,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        mgmt_tx_err: u32,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         tx_ok: u32,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         tx_err: u32,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        hwsch_fes_end: u32,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        hwsch_last_sched_id: u32,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        hwsch_last_cmd_status: u8,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        pending_mgmt: [PendingMgmtTxEntry; MGMT_TX_PENDING_SLOTS],
     }
 
     impl MacSafeState {
-        const fn new(default_freq: u16, default_mac: [u8; 6]) -> Self {
+        const fn new(wmac: WmacId, default_freq: u16, default_mac: [u8; 6]) -> Self {
             Self {
                 vdev_up: false,
                 rx_armed: false,
+                assoc_router: MacAssocPeerRouter::new(wmac),
                 #[cfg(feature = "hk09_5g_phya1")]
                 cck_armed: false,
                 #[cfg(feature = "hk09_5g_phya1")]
@@ -946,11 +1107,47 @@ mod ipq8074_impl {
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 hwsch_status_tp: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
+                hwsch_aux_tp: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                aux_entry0_seen: false,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                aux_entry0: HwschAuxStatusEntry {
+                    w0: 0,
+                    w1: 0,
+                    w2: 0,
+                    w3: 0,
+                    w4: 0,
+                    w5: 0,
+                    w11: 0,
+                    tlv_tag: 0,
+                    schedule_id: 0,
+                    ring_id: 0,
+                    exec_status: 0,
+                    was_paused: false,
+                    flush_reason: 0,
+                },
+                #[cfg(feature = "experimental_ota_tx_1chain")]
                 ppdu_seq: 1,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                tx_m3_arm_status: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                bcn_tx_ok: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                mgmt_tx_ok: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                mgmt_tx_err: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 tx_ok: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 tx_err: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                hwsch_fes_end: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                hwsch_last_sched_id: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                hwsch_last_cmd_status: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                pending_mgmt: [PendingMgmtTxEntry::empty(); MGMT_TX_PENDING_SLOTS],
             }
         }
     }
@@ -966,6 +1163,12 @@ mod ipq8074_impl {
         vdev_start_mask: u32,
         vdev_up_armed_mask: u32,
         macs: [MacSafeState; 2],
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        mgmt_comp_q: [OtaMgmtTxCompletion; MGMT_TX_COMP_QUEUE_SLOTS],
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        mgmt_comp_head: usize,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        mgmt_comp_tail: usize,
     }
 
     impl GlobalRadioState {
@@ -984,9 +1187,22 @@ mod ipq8074_impl {
                 vdev_start_mask: 0,
                 vdev_up_armed_mask: 0,
                 macs: [
-                    MacSafeState::new(5180, [0x02, 0x80, 0x74, 0x52, 0x55, 0x54]),
-                    MacSafeState::new(2412, [0x02, 0x80, 0x74, 0x52, 0x55, 0x55]),
+                    MacSafeState::new(WmacId::Wmac0, 5180, [0x02, 0x80, 0x74, 0x52, 0x55, 0x54]),
+                    MacSafeState::new(WmacId::Wmac2, 2412, [0x02, 0x80, 0x74, 0x52, 0x55, 0x55]),
                 ],
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                mgmt_comp_q: [OtaMgmtTxCompletion {
+                    desc_id: 0,
+                    pdev_id: 1,
+                    reply_eid: 2,
+                    status: 0,
+                    ppdu_id: 0,
+                    ack_rssi: 0,
+                }; MGMT_TX_COMP_QUEUE_SLOTS],
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                mgmt_comp_head: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                mgmt_comp_tail: 0,
             }
         }
     }
@@ -1000,8 +1216,7 @@ mod ipq8074_impl {
     unsafe impl Sync for GlobalStateCell {}
 
     static CACHED_BUILD_ID: BuildIdCell = BuildIdCell(UnsafeCell::new(BuildIdBuf::new()));
-    static RADIO_STATE: GlobalStateCell =
-        GlobalStateCell(UnsafeCell::new(GlobalRadioState::new()));
+    static RADIO_STATE: GlobalStateCell = GlobalStateCell(UnsafeCell::new(GlobalRadioState::new()));
 
     #[inline]
     fn pdev_to_mac_idx(pdev_id: u32) -> usize {
@@ -1133,6 +1348,18 @@ mod ipq8074_impl {
         HWSCH_STATUS_SHADOW_DDR_BASE + (mac_idx as u32) * 16
     }
 
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    #[inline]
+    fn aux_srng_paddr(mac_idx: usize) -> u32 {
+        HWSCH_AUX_SRNG_DDR_BASE + (mac_idx as u32) * HWSCH_AUX_SRNG_STRIDE
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    #[inline]
+    fn aux_srng_shadow_paddr(mac_idx: usize) -> u32 {
+        HWSCH_AUX_SRNG_SHADOW_DDR_BASE + (mac_idx as u32) * 16
+    }
+
     fn copy_to_ddr(dst_paddr: u32, src: &[u8]) {
         if src.is_empty() {
             return;
@@ -1229,7 +1456,8 @@ mod ipq8074_impl {
                 }
             };
             let buf_paddr = pool_base + u32::from(pool_idx) * RXDMA_LOCAL_PKT_BUF_SIZE;
-            let desc = RxLocalPktSrcDesc::new_stock_fw(u64::from(buf_paddr), u32::from(pool_idx), 1);
+            let desc =
+                RxLocalPktSrcDesc::new_stock_fw(u64::from(buf_paddr), u32::from(pool_idx), 1);
             let desc_paddr = ring_paddr + u32::from(slot) * 8;
             // SAFETY: `desc_paddr` is 8-byte aligned inside `0x4b96_0400..=0x4b96_07ff`.
             unsafe {
@@ -1585,6 +1813,35 @@ mod ipq8074_impl {
     }
 
     #[cfg(feature = "experimental_ota_tx_1chain")]
+    fn push_mgmt_tx_completion(comp: OtaMgmtTxCompletion) {
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            let g = &mut *RADIO_STATE.0.get();
+            let next_tail = (g.mgmt_comp_tail + 1) % MGMT_TX_COMP_QUEUE_SLOTS;
+            if next_tail != g.mgmt_comp_head {
+                g.mgmt_comp_q[g.mgmt_comp_tail] = comp;
+                g.mgmt_comp_tail = next_tail;
+            }
+        }
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    fn mac_idx_to_master_and_rf_phy(mac_idx: usize) -> (PhyId, PhyId) {
+        if mac_idx == 1 {
+            (PhyId::PhyB_2g, PhyId::PhyB_2g)
+        } else {
+            #[cfg(feature = "hk09_5g_phya1")]
+            {
+                (PhyId::PhyA0_5gHi, PhyId::PhyA1_5gLo)
+            }
+            #[cfg(not(feature = "hk09_5g_phya1"))]
+            {
+                (PhyId::PhyA0_5gHi, PhyId::PhyA0_5gHi)
+            }
+        }
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
     #[allow(clippy::too_many_arguments)]
     fn submit_1chain_cmd_type2_frame(
         io: &mut PhysMmio,
@@ -1600,16 +1857,17 @@ mod ipq8074_impl {
         seq_num: u16,
         ra_mac: [u8; 6],
         ta_mac: [u8; 6],
-    ) {
+    ) -> Option<u8> {
         let is_5ghz = mac_idx == 0;
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         let (ppdu_id, tx_pwr_half_dbm) = unsafe {
             let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
             if !st.vdev_up || !st.tx_armed {
-                return;
+                return None;
             }
-            let pid = st.ppdu_seq;
-            st.ppdu_seq = st.ppdu_seq.wrapping_add(1);
+            let pid = if st.ppdu_seq == 0 { 1 } else { st.ppdu_seq };
+            let next_pid = pid.wrapping_add(1);
+            st.ppdu_seq = if next_pid == 0 { 1 } else { next_pid };
             (pid, st.tx_power_half_dbm.min(20))
         };
 
@@ -1636,7 +1894,7 @@ mod ipq8074_impl {
         let cmd = match build_hwsch_cmd_type2_tx(&mut local_tlv, &params) {
             Ok(c) => c,
             Err(_) => {
-                return;
+                return None;
             }
         };
         copy_to_ddr(tlv_paddr, &local_tlv);
@@ -1664,63 +1922,110 @@ mod ipq8074_impl {
                 );
             }
         }
+        Some(ppdu_id)
     }
 
     #[cfg(feature = "experimental_ota_tx_1chain")]
-    fn arm_single_chain_tx(io: &mut PhysMmio, mac_idx: usize, phy: PhyId) {
+    fn arm_single_chain_tx(io: &mut PhysMmio, mac_idx: usize, _phy: PhyId) {
         let is_5ghz = mac_idx == 0;
+        let (master_phy, rf_phy) = mac_idx_to_master_and_rf_phy(mac_idx);
+        let mac = mac_idx_to_wmac(mac_idx);
+
+        // Always use `HexagonPhysicalMmio` (NEVER `DirectPhysicalMmio`!).
+        let mut rf_bus = HexagonPhysicalMmio::new();
+
+        // Strictly require PLL lock (`+0x1d6024 bit[14] == 1`) AND `PHY_ON_ACK`
+        // (`WMAC + 0x0fd1c bit[3] == 1` or `master_phy + 0x1a0090 bit[10] == 1`) BEFORE
+        // loading TX tables and unmuting `PHYRF + 0x1A1B4C`!
+        let pll_stat = rf_bus.read32(rf_phy.reg(phy_regs::IRON2G_SYNTH0_PLL_STAT));
+        let pll_locked = (pll_stat & phy_regs::IRON2G_SYNTH0_PLL_LOCK_BIT) != 0;
+        let rx_ready = io.read32(mac.phys_base() + RxPcuController::WMAC_RX_READY_STATUS_OFF);
+        let phy_on_stat = rf_bus.read32(master_phy.reg(phy_regs::PHYRF_SW_PHY_ON_STAT));
+        let phy_on_acked = (rx_ready & (1 << 3)) != 0 || (phy_on_stat & (1 << 10)) != 0;
+        if !pll_locked || !phy_on_acked {
+            rf_cal::mute_tx_pa_coupled(&mut rf_bus, master_phy, rf_phy);
+            return;
+        }
+
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-        let cached_params = unsafe { (*RADIO_STATE.0.get()).bdf_params[mac_idx] };
-        let mut rf_bus = DirectPhysicalMmio::new(64);
-        let arm_rep = match rf_cal::enable_single_chain_calibrated_tx_with_params(
-            &mut rf_bus,
-            phy,
-            cached_params,
-            rf_cal::MAX_SAFE_1CHAIN_TX_POWER_QDBM,
-        ) {
-            Ok(r) => r,
-            Err(_) => {
-                return;
+        let (cached_params, chan_freq) = unsafe {
+            let g = &*RADIO_STATE.0.get();
+            (g.bdf_params[mac_idx], g.macs[mac_idx].chan_freq_mhz)
+        };
+
+        let arm_rep = if is_5ghz && master_phy != rf_phy {
+            match rf_cal::enable_hk09_5g_1chain_calibrated_tx_with_params(
+                &mut rf_bus,
+                cached_params,
+                rf_cal::MAX_SAFE_1CHAIN_TX_POWER_QDBM,
+            ) {
+                Ok(r) => r,
+                Err(_) => {
+                    rf_cal::mute_tx_pa_coupled(&mut rf_bus, master_phy, rf_phy);
+                    return;
+                }
+            }
+        } else {
+            match rf_cal::enable_single_chain_calibrated_tx_with_params(
+                &mut rf_bus,
+                rf_phy,
+                cached_params,
+                rf_cal::MAX_SAFE_1CHAIN_TX_POWER_QDBM,
+            ) {
+                Ok(r) => r,
+                Err(_) => {
+                    rf_cal::mute_tx_pa_coupled(&mut rf_bus, master_phy, rf_phy);
+                    return;
+                }
             }
         };
 
-        let mac = mac_idx_to_wmac(mac_idx);
+        let clamped_half_dbm = (arm_rep.target_power_qdbm / 2).clamp(2, 20);
+        let chan_num = freq_mhz_to_ieee_channel(chan_freq);
+        let m3_tx_st =
+            m3_loader::arm_ota_tx_1chain(master_phy.phys_base(), chan_num, clamped_half_dbm);
+
         let hwsch = HwschController::new(mac);
-        hwsch.init_fes_scheduler(io, 0x030f);
+        hwsch.init_fes_scheduler(io, 0xffff);
 
         let bcn_ring = bcn_cmd_ring_paddr(mac_idx);
         let mgmt_ring = mgmt_cmd_ring_paddr(mac_idx);
         let st_ring = status_ring_paddr(mac_idx);
         let st_shadow = status_shadow_paddr(mac_idx);
+        let aux_ring = aux_srng_paddr(mac_idx);
+        let aux_shadow = aux_srng_shadow_paddr(mac_idx);
         zero_ddr(bcn_ring, (HWSCH_CMD_RING_ENTRIES as usize) * 40);
         zero_ddr(mgmt_ring, (HWSCH_CMD_RING_ENTRIES as usize) * 40);
         zero_ddr(st_ring, (HWSCH_STATUS_RING_DWORDS as usize) * 4);
         zero_ddr(st_shadow, 16);
+        zero_ddr(aux_ring, HwschController::AUX_SRNG_SIZE_BYTES);
+        zero_ddr(aux_shadow, 16);
 
         let _ = hwsch.setup_cmd_ring(
             io,
             HWSCH_RING_BEACON,
             u64::from(bcn_ring),
             HWSCH_CMD_RING_ENTRIES,
-            1,
+            0,
         );
         let _ = hwsch.setup_cmd_ring(
             io,
             HWSCH_RING_MGMT,
             u64::from(mgmt_ring),
             HWSCH_CMD_RING_ENTRIES,
-            1,
+            0,
         );
+        hwsch.setup_aux_status_srng(io, u64::from(aux_ring), u64::from(aux_shadow));
         hwsch.setup_status_ring(
             io,
             u64::from(st_ring),
             HWSCH_STATUS_RING_DWORDS,
             u64::from(st_shadow),
         );
-        let _ = hwsch.set_edca_backoff_timer(io, 0, 15);
-        let _ = hwsch.set_edca_backoff_timer(io, 1, 31);
-        let _ = hwsch.set_edca_backoff_timer(io, 2, 7);
-        let _ = hwsch.set_edca_backoff_timer(io, 3, 3);
+        let _ = hwsch.set_edca_backoff_timer(io, 0, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 1, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 2, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 3, 0);
 
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         let bcn_intval = unsafe { (*RADIO_STATE.0.get()).macs[mac_idx].bcn_intval_tu };
@@ -1740,14 +2045,63 @@ mod ipq8074_impl {
         let txpcu = TxPcuController::new(mac);
         txpcu.configure_ota_tx_single_chain(io, is_5ghz);
 
+        // Final stock `whal_hwsch_resume` (`0x4b1a6a38..0x4b1a6ac8`) + W1C clear of `+0x0234`
+        // strictly AFTER Ring 8/9, Status Ring, TSF/TBTT, and `PDG/TXDMA/TXPCU/AMPI` are armed!
+        let _ = hwsch.resume_all_rings(io, HwschController::DEFAULT_RESUME_POLLS);
+
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
             let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
             st.tx_armed = true;
-            st.tx_power_half_dbm = (arm_rep.target_power_qdbm / 2).clamp(2, 20);
+            st.tx_power_half_dbm = clamped_half_dbm;
+            st.tx_m3_arm_status = (m3_tx_st & 0x7) as u8;
             st.hwsch_bcn_hp = 0;
             st.hwsch_mgmt_hp = 0;
             st.hwsch_status_tp = 0;
+            st.hwsch_aux_tp = 0;
+            st.aux_entry0_seen = false;
+        }
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    fn disarm_single_chain_tx_and_mute_pa(io: &mut PhysMmio, mac_idx: usize) {
+        let (master_phy, rf_phy) = mac_idx_to_master_and_rf_phy(mac_idx);
+        let mac = mac_idx_to_wmac(mac_idx);
+
+        // 1. Disarm M3 TX (`opcode 7` -> stops DUALTIMER0 & mutes PA on M3 side).
+        let _ = m3_loader::disarm_ota_tx_1chain(master_phy.phys_base());
+
+        // 2. Unconditionally re-mute `PHYRF + 0x1A1B4C` & disable `TXTD` on active PHYs FIRST!
+        let mut rf_bus = HexagonPhysicalMmio::new();
+        rf_cal::mute_tx_pa_coupled(&mut rf_bus, master_phy, rf_phy);
+
+        // 3. Disable `TXPCU` TX path cleanly before stopping RXPCU/PHYs.
+        let txpcu = TxPcuController::new(mac);
+        txpcu.disable_ota_tx(io);
+
+        // 4. Flush any in-flight pending Mgmt TX entries as DISCARD (`status = 1`) so host never leaks.
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+            st.tx_armed = false;
+            st.bcn_active = false;
+            let mut idx = 0usize;
+            while idx < st.pending_mgmt.len() {
+                if st.pending_mgmt[idx].active {
+                    let p = st.pending_mgmt[idx];
+                    st.pending_mgmt[idx].active = false;
+                    st.mgmt_tx_err = st.mgmt_tx_err.saturating_add(1);
+                    push_mgmt_tx_completion(OtaMgmtTxCompletion {
+                        desc_id: p.desc_id,
+                        pdev_id: p.pdev_id,
+                        reply_eid: p.reply_eid,
+                        status: 1,
+                        ppdu_id: u32::from(p.ppdu_id),
+                        ack_rssi: 0,
+                    });
+                }
+                idx += 1;
+            }
         }
     }
 
@@ -1803,7 +2157,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.3tx1 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx26 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx53 m3=a0:");
         #[cfg(all(
@@ -1896,17 +2250,18 @@ mod ipq8074_impl {
         };
 
         let mut reg_io = PhysMmio;
-        let _ = umac_lmac_hw::init_umac_datapath(
-            &mut reg_io,
-            u64::from(AST_DDR_BASE),
-            AST_ENTRY_COUNT,
-        );
+        let _ =
+            umac_lmac_hw::init_umac_datapath(&mut reg_io, u64::from(AST_DDR_BASE), AST_ENTRY_COUNT);
         // Zero and bind Q6-owned `REO` QDESC LUT (`0x4b94_c000`) & `TQM` peer QDESC pool (`0x4b94_e000`),
         // strictly NEVER touching host-owned `REO` hash/aging registers (`0x0ca3_8004..10`/`0x0ca3_8564..70`).
         zero_ddr(AST_DDR_BASE, (AST_ENTRY_COUNT as usize) * 16);
         zero_ddr(REO_QDESC_LUT_DDR_BASE, REO_QDESC_LUT_SLOTS * 8);
         zero_ddr(TQM_PEER_QDESC_DDR_BASE, TQM_PEER_QDESC_SLOTS * 128);
-        ReoController.configure_qdesc_lut(&mut reg_io, u64::from(REO_QDESC_LUT_DDR_BASE), 0x0000_0001);
+        ReoController.configure_qdesc_lut(
+            &mut reg_io,
+            u64::from(REO_QDESC_LUT_DDR_BASE),
+            0x0000_0001,
+        );
 
         #[cfg(feature = "hk09_5g_phya1")]
         let raw_a0 = {
@@ -1926,7 +2281,7 @@ mod ipq8074_impl {
             let mac = mac_idx_to_wmac(mac_idx);
             let crypto = CryptoController::new(mac);
             crypto.set_peer_table_base(&mut reg_io, u64::from(PEER_TABLE_DDR_BASE));
-            crypto.configure_global(&mut reg_io, false, 0x0001_0000);
+            crypto.configure_global(&mut reg_io, true, 0);
             let _ = crypto.flush_key_cache(&mut reg_io, 16);
 
             // NOTE (`0.4rx6`): Do NOT call `RxOleController` at `WMAC + 0x15000` here — in Hawkeye
@@ -1987,7 +2342,15 @@ mod ipq8074_impl {
         bcn_intval_tu: u32,
         mac_addr: [u8; 6],
     ) {
-        on_vdev_start_traced(pdev_id, vdev_id, freq_mhz, bw_mhz, bcn_intval_tu, mac_addr, |_| {});
+        on_vdev_start_traced(
+            pdev_id,
+            vdev_id,
+            freq_mhz,
+            bw_mhz,
+            bcn_intval_tu,
+            mac_addr,
+            |_| {},
+        );
     }
 
     /// Traced variant of [`on_vdev_start`] invoking `trace(step)` around each `PHYB` bring-up
@@ -2113,7 +2476,8 @@ mod ipq8074_impl {
                 #[cfg(not(feature = "hk09_5g_phya1"))]
                 {
                     let _ = m3_loader::trigger_phy_on_or_reboot(phy.phys_base());
-                    let _ = rf_cal::AgcAniController::trigger_and_latch_nf_cal(&mut rf_bus, phy, 200);
+                    let _ =
+                        rf_cal::AgcAniController::trigger_and_latch_nf_cal(&mut rf_bus, phy, 200);
                 }
 
                 // SAFETY: Single-threaded bare-metal Q6 T0 execution.
@@ -2244,6 +2608,14 @@ mod ipq8074_impl {
         //    `RXDMA0` wedged or clears `+0x063c8` after `arm_fw_local_rxdma`!
         rxpcu.set_mac_and_bssid(&mut io, mac_addr, bssid);
         rxpcu.enable_nss_safe_fw_mgmt_rx(&mut io, 0x0f);
+        // Preserve dynamic RXOLE FP Data routing state (0 peers -> Mgmt-only DROP-all;
+        // >= 1 associated STA -> FP my-BSS Data -> Ring 0 REO/SW).
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            (*RADIO_STATE.0.get()).macs[mac_idx]
+                .assoc_router
+                .sync_hw_after_vdev_up(&mut io);
+        }
 
         if need_rx_arm {
             // 4. Pause `RXPCU` (`+0x15000 bit[15]=1`), quiesce `RXDMA0` (`+0x063e8 &= !1`,
@@ -2305,6 +2677,16 @@ mod ipq8074_impl {
 
     pub fn on_vdev_stop(pdev_id: u32, _vdev_id: u32) {
         let mac_idx = pdev_to_mac_idx(pdev_id);
+        let wmac = pdev_to_wmac(pdev_id);
+        let mut io = PhysMmio;
+
+        // Mandatory Stage C RF safety: disarm M3 TX and re-mute `PHYRF + 0x1A1B4C` BEFORE
+        // disarming RX, pausing `RXPCU`, or stopping PHYs!
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        {
+            disarm_single_chain_tx_and_mute_pa(&mut io, mac_idx);
+        }
+
         #[cfg(feature = "hk09_5g_phya1")]
         if pdev_id == 1 || pdev_id == 2 {
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
@@ -2322,8 +2704,6 @@ mod ipq8074_impl {
                 }
             }
         }
-        let wmac = pdev_to_wmac(pdev_id);
-        let mut io = PhysMmio;
         let rxpcu = RxPcuController::new(wmac);
         io.rmw_keep(
             rxpcu.wmac_reg(RxPcuController::RXPCU_PAUSE_WMAC_OFF),
@@ -2335,6 +2715,7 @@ mod ipq8074_impl {
         unsafe {
             let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
             st.vdev_up = false;
+            st.assoc_router.reset_to_mgmt_only(&mut io);
             #[cfg(feature = "experimental_ota_tx_1chain")]
             {
                 st.bcn_active = false;
@@ -2401,7 +2782,8 @@ mod ipq8074_impl {
         let ast_idx = (slot as u16) & 0x0fff;
         // SAFETY: `entry_paddr` is 128-byte aligned inside `0x4b95_0000..=0x4b95_7fff`.
         let mut entry = if pairwise {
-            let existing = unsafe { ptr::read_volatile(entry_paddr as usize as *const HwPeerEntry) };
+            let existing =
+                unsafe { ptr::read_volatile(entry_paddr as usize as *const HwPeerEntry) };
             if (existing.flags & HwPeerEntry::FLAG_VALID) != 0
                 && existing.sw_peer_id == sw_peer_id
                 && existing.peer_mac == peer_mac
@@ -2443,7 +2825,16 @@ mod ipq8074_impl {
         let _ = crypto.flush_key_cache(&mut io, 16);
     }
 
-    pub fn on_peer_create(vdev_id: u8, sw_peer_id: u16, hw_peer_id: u16, mac: [u8; 6]) {
+    pub fn on_peer_create(
+        _pdev_id: u32,
+        vdev_id: u8,
+        sw_peer_id: u16,
+        hw_peer_id: u16,
+        mac: [u8; 6],
+    ) {
+        if sw_peer_id == 0 {
+            return;
+        }
         let ast_slot = usize::from(hw_peer_id) % usize::from(AST_ENTRY_COUNT);
         let ast_paddr = AST_DDR_BASE + (ast_slot as u32) * 16;
         let flow_slot = usize::from(sw_peer_id) % TQM_PEER_QDESC_SLOTS;
@@ -2452,24 +2843,154 @@ mod ipq8074_impl {
         unsafe {
             ptr::write_volatile(ast_paddr as usize as *mut TclAstEntry, entry);
         }
+
+        // Seed an open `HwPeerEntry` so subsequent `PEER_ASSOC` / `PEER_SET_PARAM` / `INSTALL_KEY`
+        // operate cleanly on a valid peer-table slot.
+        let key_slot = peer_key_slot(u32::from(vdev_id), sw_peer_id, true);
+        let peer_paddr = PEER_TABLE_DDR_BASE + (key_slot as u32) * 128;
+        let open_peer = HwPeerEntry::new_open(
+            mac,
+            vdev_id,
+            sw_peer_id,
+            (ast_slot as u16) & 0x0fff,
+            (ast_slot as u16) & 0x0fff,
+        );
+        // SAFETY: `peer_paddr` is 128-byte aligned inside `0x4b95_0000..=0x4b95_7fff`.
+        unsafe {
+            ptr::write_volatile(peer_paddr as usize as *mut HwPeerEntry, open_peer);
+        }
         smem::mem_barrier();
     }
 
-    pub fn on_peer_assoc(_vdev_id: u8, sw_peer_id: u16, _mac: [u8; 6]) {
+    pub fn on_peer_assoc(
+        pdev_id: u32,
+        vdev_id: u8,
+        sw_peer_id: u16,
+        mac: [u8; 6],
+        first_assoc: bool,
+    ) {
         if sw_peer_id == 0 {
             return;
         }
-        let slot = usize::from(sw_peer_id) % TQM_PEER_QDESC_SLOTS;
-        let flow_paddr = TQM_PEER_QDESC_DDR_BASE + (slot as u32) * 128;
+        let mac_idx = pdev_to_mac_idx(pdev_id);
+        let wmac = pdev_to_wmac(pdev_id);
+
+        // 1. Ensure `TCL` AST entry is populated and valid for this peer.
+        let ast_slot = usize::from(sw_peer_id) % usize::from(AST_ENTRY_COUNT);
+        let ast_paddr = AST_DDR_BASE + (ast_slot as u32) * 16;
+        let flow_slot = usize::from(sw_peer_id) % TQM_PEER_QDESC_SLOTS;
+        let ast_entry = TclAstEntry::new(
+            mac,
+            vdev_id,
+            sw_peer_id,
+            sw_peer_id & 0x0fff,
+            flow_slot as u32,
+        );
+        // SAFETY: `ast_paddr` is 16-byte aligned strictly inside `0x4b94_8000..=0x4b94_bfff`.
+        unsafe {
+            ptr::write_volatile(ast_paddr as usize as *mut TclAstEntry, ast_entry);
+        }
+
+        // 2. Program per-peer `TQM` `TX_MSDU_FLOW` + `TX_MPDU_QUEUE` descriptors covering TID 0..15.
+        let flow_paddr = TQM_PEER_QDESC_DDR_BASE + (flow_slot as u32) * 128;
         let mpdu_paddr = flow_paddr + 64;
-        let flow_desc = TqmTxMsduFlowDesc::new(sw_peer_id, 0, u64::from(mpdu_paddr));
-        let mpdu_desc = TqmTxMpduQueueDesc::new(sw_peer_id, 0, 64);
+        let mut flow_desc = TqmTxMsduFlowDesc::new(sw_peer_id, 0, u64::from(mpdu_paddr));
+        flow_desc.set_tid_bitmap(TqmTxMsduFlowDesc::ALL_TIDS_MASK);
+        let mut mpdu_desc = TqmTxMpduQueueDesc::new(sw_peer_id, 0, 64);
+        mpdu_desc.set_tid_bitmap(TqmTxMsduFlowDesc::ALL_TIDS_MASK);
         // SAFETY: `flow_paddr` and `mpdu_paddr` are 64-byte aligned inside `0x4b94_e000..=0x4b94_ffff`.
         unsafe {
             ptr::write_volatile(flow_paddr as usize as *mut TqmTxMsduFlowDesc, flow_desc);
             ptr::write_volatile(mpdu_paddr as usize as *mut TqmTxMpduQueueDesc, mpdu_desc);
         }
+
+        // 3. Ensure `HwPeerEntry` in `PEER_TABLE_DDR_BASE` is valid and linked to `flow_paddr`
+        //    without clobbering any already-installed pairwise PTK key (so EAPOL/WPA2/WPA3
+        //    re-assoc preserves HW crypto state).
+        let key_slot = peer_key_slot(u32::from(vdev_id), sw_peer_id, true);
+        let peer_paddr = PEER_TABLE_DDR_BASE + (key_slot as u32) * 128;
+        // SAFETY: `peer_paddr` is 128-byte aligned inside `0x4b95_0000..=0x4b95_7fff`.
+        let mut peer_entry =
+            unsafe { ptr::read_volatile(peer_paddr as usize as *const HwPeerEntry) };
+        if (peer_entry.flags & HwPeerEntry::FLAG_VALID) == 0
+            || peer_entry.sw_peer_id != sw_peer_id
+            || peer_entry.peer_mac != mac
+        {
+            peer_entry = HwPeerEntry::new_open(
+                mac,
+                vdev_id,
+                sw_peer_id,
+                (ast_slot as u16) & 0x0fff,
+                (ast_slot as u16) & 0x0fff,
+            );
+        }
+        peer_entry.flags |= HwPeerEntry::FLAG_AMSDU_EN | HwPeerEntry::FLAG_DECAP_ETH;
+        peer_entry.metadata[2] = flow_paddr;
+        peer_entry.metadata[3] = mpdu_paddr;
+        // SAFETY: `peer_paddr` is 128-byte aligned inside `0x4b95_0000..=0x4b95_7fff`.
+        unsafe {
+            ptr::write_volatile(peer_paddr as usize as *mut HwPeerEntry, peer_entry);
+        }
         smem::mem_barrier();
+
+        let mut io = PhysMmio;
+        let _ = CryptoController::new(wmac).flush_key_cache(&mut io, 16);
+
+        // 4. Peer-counted dynamic `RXOLE` `FP` Data routing (`assoc_peer_count: 0 -> 1` enables
+        //    my-BSS `FP` Data `0x0000_30c3` -> Ring 0 `REO`/`SW` while dropping neighbor CTRL/Data).
+        if first_assoc {
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                let _ = (*RADIO_STATE.0.get()).macs[mac_idx]
+                    .assoc_router
+                    .on_peer_assoc(&mut io);
+            }
+        }
+    }
+
+    pub fn on_peer_set_param(
+        pdev_id: u32,
+        vdev_id: u32,
+        peer_mac: [u8; 6],
+        sw_peer_id: u16,
+        param_id: u32,
+        param_value: u32,
+    ) {
+        if sw_peer_id == 0 {
+            return;
+        }
+        if param_id != wmi_peer_param::AUTHORIZE && param_id != wmi_peer_param::USE_4ADDR {
+            return;
+        }
+        let key_slot = peer_key_slot(vdev_id, sw_peer_id, true);
+        let peer_paddr = PEER_TABLE_DDR_BASE + (key_slot as u32) * 128;
+        // SAFETY: `peer_paddr` is 128-byte aligned inside `0x4b95_0000..=0x4b95_7fff`.
+        let mut entry = unsafe { ptr::read_volatile(peer_paddr as usize as *const HwPeerEntry) };
+        if (entry.flags & HwPeerEntry::FLAG_VALID) == 0
+            || entry.sw_peer_id != sw_peer_id
+            || entry.peer_mac != peer_mac
+        {
+            let ast_idx = (key_slot as u16) & 0x0fff;
+            entry = HwPeerEntry::new_open(
+                peer_mac,
+                (vdev_id & 0xff) as u8,
+                sw_peer_id,
+                ast_idx,
+                ast_idx,
+            );
+        }
+        if param_id == wmi_peer_param::AUTHORIZE {
+            entry.set_authorized(param_value != 0);
+        } else if param_id == wmi_peer_param::USE_4ADDR {
+            entry.set_use_4addr(param_value != 0);
+        }
+        // SAFETY: `peer_paddr` is 128-byte aligned inside `0x4b95_0000..=0x4b95_7fff`.
+        unsafe {
+            ptr::write_volatile(peer_paddr as usize as *mut HwPeerEntry, entry);
+        }
+        smem::mem_barrier();
+        let mut io = PhysMmio;
+        let _ = CryptoController::new(pdev_to_wmac(pdev_id)).flush_key_cache(&mut io, 16);
     }
 
     pub fn on_peer_reorder_queue_setup(
@@ -2483,7 +3004,7 @@ mod ipq8074_impl {
         if sw_peer_id == 0 || queue_paddr == 0 {
             return;
         }
-        let lut_idx = (usize::from(sw_peer_id) * 17 + usize::from(tid & 0x1f)) % REO_QDESC_LUT_SLOTS;
+        let lut_idx = ReoQdescLutEntry::lut_slot(sw_peer_id, tid, REO_QDESC_LUT_SLOTS);
         let lut_paddr = REO_QDESC_LUT_DDR_BASE + (lut_idx as u32) * 8;
         let lut_entry = ReoQdescLutEntry::new(queue_paddr, ba_win);
         // SAFETY: `lut_paddr` is 8-byte aligned strictly inside `0x4b94_c000..=0x4b94_dfff`.
@@ -2499,17 +3020,24 @@ mod ipq8074_impl {
             let mut entry = ptr::read_volatile(peer_paddr as usize as *const HwPeerEntry);
             if (entry.flags & HwPeerEntry::FLAG_VALID) != 0 && entry.peer_mac == peer_mac {
                 entry.metadata[0] = queue_paddr as u32;
-                entry.metadata[1] = (((queue_paddr >> 32) as u32) & 0xff) | (u32::from(ba_win) << 16);
+                entry.metadata[1] =
+                    (((queue_paddr >> 32) as u32) & 0xff) | (u32::from(ba_win) << 16);
                 ptr::write_volatile(peer_paddr as usize as *mut HwPeerEntry, entry);
             }
         }
         smem::mem_barrier();
     }
 
-    pub fn on_peer_delete(sw_peer_id: u16) {
+    pub fn on_peer_delete(pdev_id: u32, sw_peer_id: u16, was_associated: bool) {
         if sw_peer_id == 0 {
             return;
         }
+        let mac_idx = pdev_to_mac_idx(pdev_id);
+        let wmac = pdev_to_wmac(pdev_id);
+
+        // 1. Zero peer key-cache entry (`PEER_TABLE_DDR_BASE`), `TCL` AST entry (`AST_DDR_BASE`),
+        //    `TQM` TX QDESC block (`TQM_PEER_QDESC_DDR_BASE`), AND all 17 `REO` `QDESC_LUT` TID
+        //    slots (`TID 0..=16`) so ZERO slots leak across connect/disconnect cycles!
         let slot = ((usize::from(sw_peer_id) - 1) % (GROUP_KEY_SLOT_BASE - 1)) + 1;
         let entry_paddr = PEER_TABLE_DDR_BASE + (slot as u32) * 128;
         zero_ddr(entry_paddr, 128);
@@ -2517,6 +3045,27 @@ mod ipq8074_impl {
         zero_ddr(AST_DDR_BASE + (ast_slot as u32) * 16, 16);
         let flow_slot = usize::from(sw_peer_id) % TQM_PEER_QDESC_SLOTS;
         zero_ddr(TQM_PEER_QDESC_DDR_BASE + (flow_slot as u32) * 128, 128);
+        let mut tid = 0u8;
+        while (tid as usize) < ReoQdescLutEntry::TIDS_PER_PEER {
+            let lut_idx = ReoQdescLutEntry::lut_slot(sw_peer_id, tid, REO_QDESC_LUT_SLOTS);
+            zero_ddr(REO_QDESC_LUT_DDR_BASE + (lut_idx as u32) * 8, 8);
+            tid += 1;
+        }
+
+        // 2. Flush `CRYPTO` key cache so deleted peer keys never linger in hardware.
+        let mut io = PhysMmio;
+        let _ = CryptoController::new(wmac).flush_key_cache(&mut io, 16);
+
+        // 3. Peer-counted dynamic `RXOLE` teardown (`assoc_peer_count: 1 -> 0` restores Mgmt-only
+        //    `RXOLE` DROP-all `0xffff_ffff` so neighbor CTRL/Data frames cannot block RXDMA0).
+        if was_associated {
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                let _ = (*RADIO_STATE.0.get()).macs[mac_idx]
+                    .assoc_router
+                    .on_peer_delete(&mut io);
+            }
+        }
     }
 
     /// Stage full `frame_len` bytes of an 802.11 Mgmt TX frame into Q6's multi-slot DDR pool
@@ -2575,23 +3124,24 @@ mod ipq8074_impl {
         (dst_paddr, copy_len, hdr24)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_mgmt_tx(
         pdev_id: u32,
         vdev_id: u32,
         desc_id: u32,
+        reply_eid: u8,
         paddr_lo: u32,
         paddr_hi: u32,
         frame_len: usize,
         inline_bytes: &[u8],
-    ) {
-        let _ = desc_id;
+    ) -> bool {
         let mac_idx = pdev_to_mac_idx(pdev_id);
         let (frame_paddr, copy_len, hdr24) =
             stage_mgmt_tx_frame(mac_idx, paddr_lo, paddr_hi, frame_len, inline_bytes);
         #[cfg(feature = "experimental_ota_tx_1chain")]
         {
             if copy_len < 24 {
-                return;
+                return false;
             }
             let frame_ctl = u16::from_le_bytes([hdr24[0], hdr24[1]]);
             let mut ra_mac = [0u8; 6];
@@ -2603,7 +3153,7 @@ mod ipq8074_impl {
             let no_ack = (ra_mac[0] & 0x01) != 0;
 
             let mut io = PhysMmio;
-            submit_1chain_cmd_type2_frame(
+            if let Some(ppdu_id) = submit_1chain_cmd_type2_frame(
                 &mut io,
                 mac_idx,
                 HWSCH_RING_MGMT,
@@ -2617,11 +3167,39 @@ mod ipq8074_impl {
                 seq_num,
                 ra_mac,
                 ta_mac,
-            );
+            ) {
+                // Record pending Ring 9 Mgmt TX so real `HWSCH` status completion emits
+                // `WMI_MGMT_TX_COMPLETION_EVENTID` with real TX status & `ppdu_id`.
+                // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                let recorded = unsafe {
+                    let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+                    let mut idx = 0usize;
+                    let mut placed = false;
+                    while idx < st.pending_mgmt.len() {
+                        if !st.pending_mgmt[idx].active {
+                            st.pending_mgmt[idx] = PendingMgmtTxEntry {
+                                active: true,
+                                desc_id,
+                                pdev_id,
+                                reply_eid,
+                                ppdu_id,
+                                age_ticks: 0,
+                            };
+                            placed = true;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    placed
+                };
+                return recorded;
+            }
+            false
         }
         #[cfg(not(feature = "experimental_ota_tx_1chain"))]
         {
-            let _ = (vdev_id, frame_paddr, copy_len, hdr24);
+            let _ = (vdev_id, desc_id, reply_eid, frame_paddr, copy_len, hdr24);
+            false
         }
     }
 
@@ -2632,10 +3210,44 @@ mod ipq8074_impl {
                 return;
             }
         };
-        let wmac = pdev_to_wmac(u32::from(params.pdev_id));
-        let rxdma = RxdmaController::new(wmac);
         let mut io = PhysMmio;
-        let _ = rxdma.setup_ring_from_htt(&mut io, &params);
+        match params.resolve_target() {
+            Some(HttSringTarget::Umac(umac_target)) => {
+                let _ = UmacSringController.setup_ring_from_htt(&mut io, umac_target, &params);
+            }
+            Some(HttSringTarget::LmacRxdma(_)) => {
+                let wmac = pdev_to_wmac(u32::from(params.pdev_id));
+                let rxdma = RxdmaController::new(wmac);
+                let _ = rxdma.setup_ring_from_htt(&mut io, &params);
+                // Re-sync REO/WBM hardware ring enable masks after Host/NSS DP ring setup
+                // (strictly preserving host-owned REO hash/aging registers).
+                let _ = UmacSringController.sync_umac_ring_enables(&mut io);
+            }
+            None => {}
+        }
+    }
+
+    /// Safe thermal readback in degrees Celsius for `WMI_PDEV_TEMPERATURE_EVENTID (0x4008)`
+    /// (strictly avoids any unclocked MMIO access while reflecting active TX power headroom).
+    pub fn read_pdev_temperature_c(pdev_id: u32) -> i32 {
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        {
+            let mac_idx = pdev_to_mac_idx(pdev_id);
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            let (tx_armed, tx_pwr_half_dbm) = unsafe {
+                let st = &(*RADIO_STATE.0.get()).macs[mac_idx];
+                (st.tx_armed, st.tx_power_half_dbm)
+            };
+            if tx_armed {
+                let delta = i32::from(tx_pwr_half_dbm / 4);
+                return (pdev_thermal::DEFAULT_BASELINE_TEMP_C + delta).clamp(25, 110);
+            }
+        }
+        #[cfg(not(feature = "experimental_ota_tx_1chain"))]
+        {
+            let _ = pdev_id;
+        }
+        pdev_thermal::DEFAULT_BASELINE_TEMP_C
     }
 
     pub fn on_htt_rx_ring_selection_cfg_raw(payload: &[u8]) {
@@ -2666,39 +3278,166 @@ mod ipq8074_impl {
             let mut mac_idx = 0usize;
             while mac_idx < 2 {
                 // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-                let (armed, cur_tp, need_bcn, bcn_vdev, bcn_paddr, bcn_len, bcn_seq, bcn_ta) =
-                    unsafe {
-                        let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
-                        let mut do_bcn = false;
-                        let mut seq = st.bcn_seq;
-                        if st.vdev_up
-                            && st.tx_armed
-                            && st.bcn_active
-                            && st.bcn_len >= 24
-                            && st.bcn_paddr != 0
-                        {
-                            st.bcn_ticks = st.bcn_ticks.saturating_add(1);
-                            if st.bcn_ticks >= BCN_TX_POLL_CADENCE {
-                                st.bcn_ticks = 0;
-                                do_bcn = true;
-                                seq = st.bcn_seq;
-                                st.bcn_seq = st.bcn_seq.wrapping_add(1) & 0x0fff;
-                            }
+                let (
+                    armed,
+                    cur_tp,
+                    cur_aux_tp,
+                    need_bcn,
+                    bcn_vdev,
+                    bcn_paddr,
+                    bcn_len,
+                    bcn_seq,
+                    bcn_ta,
+                ) = unsafe {
+                    let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+                    let mut do_bcn = false;
+                    let mut seq = st.bcn_seq;
+                    if st.vdev_up
+                        && st.tx_armed
+                        && st.bcn_active
+                        && st.bcn_len >= 24
+                        && st.bcn_paddr != 0
+                    {
+                        st.bcn_ticks = st.bcn_ticks.saturating_add(1);
+                        if st.bcn_ticks >= BCN_TX_POLL_CADENCE {
+                            st.bcn_ticks = 0;
+                            do_bcn = true;
+                            seq = st.bcn_seq;
+                            st.bcn_seq = st.bcn_seq.wrapping_add(1) & 0x0fff;
                         }
-                        (
-                            st.tx_armed,
-                            st.hwsch_status_tp,
-                            do_bcn,
-                            st.bcn_vdev_id,
-                            st.bcn_paddr,
-                            st.bcn_len,
-                            seq,
-                            st.mac_addr,
-                        )
-                    };
+                    }
+                    (
+                        st.tx_armed,
+                        st.hwsch_status_tp,
+                        st.hwsch_aux_tp,
+                        do_bcn,
+                        st.bcn_vdev_id,
+                        st.bcn_paddr,
+                        st.bcn_len,
+                        seq,
+                        st.mac_addr,
+                    )
+                };
 
                 if armed {
                     let hwsch = HwschController::new(mac_idx_to_wmac(mac_idx));
+
+                    // Reap primary 12-dword `HWSCH` Aux SRC SRNG (`WMAC + 0x2a3c4`, `HP=+0x2f088`,
+                    // `TP=+0x2f08c`) completion entries (`WIFISCH_CMD_STATUS_E`, tag `0x0f9`).
+                    let (aux_hp_dw, _) = hwsch.read_aux_srng_hp_tp(&io);
+                    if aux_hp_dw != cur_aux_tp
+                        && u32::from(aux_hp_dw) < HwschController::AUX_SRNG_SIZE_DWORDS
+                    {
+                        smem::mem_barrier();
+                        // SAFETY: Aux SRNG lives in uncached DDR `0x4b96_1200..=0x4b96_1dff`.
+                        let aux_slice = unsafe {
+                            slice::from_raw_parts(
+                                aux_srng_paddr(mac_idx) as usize as *const u32,
+                                HwschController::AUX_SRNG_SIZE_DWORDS as usize,
+                            )
+                        };
+                        let mut aux_entries = [HwschAuxStatusEntry {
+                            w0: 0,
+                            w1: 0,
+                            w2: 0,
+                            w3: 0,
+                            w4: 0,
+                            w5: 0,
+                            w11: 0,
+                            tlv_tag: 0,
+                            schedule_id: 0,
+                            ring_id: 0,
+                            exec_status: 0,
+                            was_paused: false,
+                            flush_reason: 0,
+                        }; 8];
+                        let (new_aux_tp, aux_cnt) = drain_hwsch_aux_status_srng(
+                            aux_slice,
+                            cur_aux_tp,
+                            aux_hp_dw,
+                            &mut aux_entries,
+                        );
+                        if new_aux_tp != cur_aux_tp {
+                            hwsch.write_aux_srng_tp(&mut io, new_aux_tp);
+                            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                            unsafe {
+                                let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+                                st.hwsch_aux_tp = new_aux_tp;
+                                let mut ai = 0usize;
+                                while ai < aux_cnt {
+                                    let entry = aux_entries[ai];
+                                    if !st.aux_entry0_seen
+                                        || (entry.is_cmd_status()
+                                            && entry.exec_status != 0
+                                            && st.aux_entry0.exec_status == 0)
+                                    {
+                                        st.aux_entry0 = entry;
+                                        st.aux_entry0_seen = true;
+                                    }
+                                    if entry.is_cmd_status() {
+                                        st.hwsch_last_sched_id = entry.schedule_id;
+                                        st.hwsch_last_cmd_status = entry.exec_status;
+                                        if entry.exec_status == 0 {
+                                            st.tx_ok = st.tx_ok.saturating_add(1);
+                                        } else {
+                                            st.tx_err = st.tx_err.saturating_add(1);
+                                        }
+                                        let ppdu_id = (entry.schedule_id & 0xff) as u8;
+                                        if entry.ring_id == HWSCH_RING_BEACON {
+                                            if entry.exec_status == 0 {
+                                                st.bcn_tx_ok = st.bcn_tx_ok.saturating_add(1);
+                                            }
+                                        } else if entry.ring_id == HWSCH_RING_MGMT {
+                                            if entry.exec_status == 0 {
+                                                st.mgmt_tx_ok = st.mgmt_tx_ok.saturating_add(1);
+                                            } else {
+                                                st.mgmt_tx_err = st.mgmt_tx_err.saturating_add(1);
+                                            }
+                                            let mut match_idx: Option<usize> = None;
+                                            let mut pi = 0usize;
+                                            while pi < st.pending_mgmt.len() {
+                                                if st.pending_mgmt[pi].active
+                                                    && st.pending_mgmt[pi].ppdu_id == ppdu_id
+                                                {
+                                                    match_idx = Some(pi);
+                                                    break;
+                                                }
+                                                pi += 1;
+                                            }
+                                            if match_idx.is_none() {
+                                                let mut pi2 = 0usize;
+                                                while pi2 < st.pending_mgmt.len() {
+                                                    if st.pending_mgmt[pi2].active {
+                                                        match_idx = Some(pi2);
+                                                        break;
+                                                    }
+                                                    pi2 += 1;
+                                                }
+                                            }
+                                            if let Some(mi) = match_idx {
+                                                let pend = st.pending_mgmt[mi];
+                                                st.pending_mgmt[mi].active = false;
+                                                push_mgmt_tx_completion(OtaMgmtTxCompletion {
+                                                    desc_id: pend.desc_id,
+                                                    pdev_id: pend.pdev_id,
+                                                    reply_eid: pend.reply_eid,
+                                                    status: if entry.exec_status == 0 {
+                                                        0
+                                                    } else {
+                                                        1
+                                                    },
+                                                    ppdu_id: u32::from(ppdu_id),
+                                                    ack_rssi: 0,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    ai += 1;
+                                }
+                            }
+                        }
+                    }
+
                     let hp_dw = hwsch.read_status_ring_hp(&io);
                     if hp_dw != cur_tp && usize::from(hp_dw) < (HWSCH_STATUS_RING_DWORDS as usize) {
                         smem::mem_barrier();
@@ -2709,7 +3448,9 @@ mod ipq8074_impl {
                                 HWSCH_STATUS_RING_DWORDS as usize,
                             )
                         };
-                        let (new_tp, summary) = drain_hwsch_status_ring(ring_slice, cur_tp, hp_dw);
+                        let mut events = [(0u32, 0u8); 16];
+                        let (new_tp, summary, ev_cnt) =
+                            drain_hwsch_status_ring_events(ring_slice, cur_tp, hp_dw, &mut events);
                         if new_tp != cur_tp {
                             hwsch.write_status_ring_tp(&mut io, new_tp);
                             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
@@ -2718,26 +3459,124 @@ mod ipq8074_impl {
                                 st.hwsch_status_tp = new_tp;
                                 st.tx_ok = st.tx_ok.saturating_add(summary.cmd_ok_count);
                                 st.tx_err = st.tx_err.saturating_add(summary.cmd_err_count);
+                                st.hwsch_fes_end =
+                                    st.hwsch_fes_end.saturating_add(summary.fes_end_count);
+                                if summary.cmd_ok_count > 0 || summary.cmd_err_count > 0 {
+                                    st.hwsch_last_sched_id = summary.last_schedule_id;
+                                    st.hwsch_last_cmd_status = summary.last_cmd_status;
+                                }
+
+                                let mut ei = 0usize;
+                                while ei < ev_cnt {
+                                    let (sched_id, cmd_status) = events[ei];
+                                    let ring_id = ((sched_id >> 8) & 0x1f) as u8;
+                                    let ppdu_id = (sched_id & 0xff) as u8;
+                                    if ring_id == HWSCH_RING_BEACON {
+                                        if cmd_status == 0 {
+                                            st.bcn_tx_ok = st.bcn_tx_ok.saturating_add(1);
+                                        }
+                                    } else if ring_id == HWSCH_RING_MGMT {
+                                        if cmd_status == 0 {
+                                            st.mgmt_tx_ok = st.mgmt_tx_ok.saturating_add(1);
+                                        } else {
+                                            st.mgmt_tx_err = st.mgmt_tx_err.saturating_add(1);
+                                        }
+                                        // Match exact `ppdu_id` (or oldest active pending entry).
+                                        let mut match_idx: Option<usize> = None;
+                                        let mut pi = 0usize;
+                                        while pi < st.pending_mgmt.len() {
+                                            if st.pending_mgmt[pi].active
+                                                && st.pending_mgmt[pi].ppdu_id == ppdu_id
+                                            {
+                                                match_idx = Some(pi);
+                                                break;
+                                            }
+                                            pi += 1;
+                                        }
+                                        if match_idx.is_none() {
+                                            let mut pi2 = 0usize;
+                                            while pi2 < st.pending_mgmt.len() {
+                                                if st.pending_mgmt[pi2].active {
+                                                    match_idx = Some(pi2);
+                                                    break;
+                                                }
+                                                pi2 += 1;
+                                            }
+                                        }
+                                        if let Some(mi) = match_idx {
+                                            let entry = st.pending_mgmt[mi];
+                                            st.pending_mgmt[mi].active = false;
+                                            push_mgmt_tx_completion(OtaMgmtTxCompletion {
+                                                desc_id: entry.desc_id,
+                                                pdev_id: entry.pdev_id,
+                                                reply_eid: entry.reply_eid,
+                                                status: if cmd_status == 0 { 0 } else { 1 },
+                                                ppdu_id: u32::from(ppdu_id),
+                                                ack_rssi: 0,
+                                            });
+                                        }
+                                    }
+                                    ei += 1;
+                                }
                             }
                         }
                     }
 
+                    // Bounded watchdog timeout on pending Ring 9 Mgmt TX descriptors so host
+                    // `ath11k` never leaks a mgmt tx desc if the air/PHY stalls.
+                    // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                    unsafe {
+                        let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+                        let mut pi = 0usize;
+                        while pi < st.pending_mgmt.len() {
+                            if st.pending_mgmt[pi].active {
+                                st.pending_mgmt[pi].age_ticks =
+                                    st.pending_mgmt[pi].age_ticks.saturating_add(1);
+                                if st.pending_mgmt[pi].age_ticks >= MGMT_TX_TIMEOUT_TICKS {
+                                    let entry = st.pending_mgmt[pi];
+                                    st.pending_mgmt[pi].active = false;
+                                    st.mgmt_tx_err = st.mgmt_tx_err.saturating_add(1);
+                                    push_mgmt_tx_completion(OtaMgmtTxCompletion {
+                                        desc_id: entry.desc_id,
+                                        pdev_id: entry.pdev_id,
+                                        reply_eid: entry.reply_eid,
+                                        status: 1,
+                                        ppdu_id: u32::from(entry.ppdu_id),
+                                        ack_rssi: 0,
+                                    });
+                                }
+                            }
+                            pi += 1;
+                        }
+                    }
+
                     if need_bcn {
-                        submit_1chain_cmd_type2_frame(
-                            &mut io,
-                            mac_idx,
-                            HWSCH_RING_BEACON,
-                            bcn_tlv_paddr(mac_idx),
-                            bcn_paddr,
-                            bcn_len,
-                            bcn_vdev,
-                            true,
-                            true,
-                            0x0080,
-                            bcn_seq,
-                            [0xff; 6],
-                            bcn_ta,
-                        );
+                        // Never overwrite the shared `bcn_tlv_paddr(mac_idx)` buffer while an
+                        // earlier Ring 8 Beacon entry is still pending in `HWSCH` (`hw_tp != sw_hp`).
+                        let bcn_hw_tp = hwsch.read_cmd_ring_tp(&io, HWSCH_RING_BEACON).unwrap_or(0)
+                            % HWSCH_CMD_RING_ENTRIES;
+                        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                        let bcn_sw_hp = unsafe {
+                            (*RADIO_STATE.0.get()).macs[mac_idx].hwsch_bcn_hp
+                                % HWSCH_CMD_RING_ENTRIES
+                        };
+                        if bcn_hw_tp == bcn_sw_hp {
+                            let _ = submit_1chain_cmd_type2_frame(
+                                &mut io,
+                                mac_idx,
+                                HWSCH_RING_BEACON,
+                                bcn_tlv_paddr(mac_idx),
+                                bcn_paddr,
+                                bcn_len,
+                                bcn_vdev,
+                                true,
+                                true,
+                                0x0080,
+                                bcn_seq,
+                                [0xff; 6],
+                                bcn_ta,
+                            );
+                        }
                     }
                 }
 
@@ -2796,8 +3635,7 @@ mod ipq8074_impl {
                         let retry_exceeded = unsafe {
                             let st = &mut (*RADIO_STATE.0.get()).macs[rx_mac];
                             if st.rx_zero_desc_retries < 256 {
-                                st.rx_zero_desc_retries =
-                                    st.rx_zero_desc_retries.saturating_add(1);
+                                st.rx_zero_desc_retries = st.rx_zero_desc_retries.saturating_add(1);
                                 false
                             } else {
                                 st.rx_zero_desc_retries = 0;
@@ -2845,8 +3683,7 @@ mod ipq8074_impl {
                     let mut links_to_repost_cnt = 0usize;
 
                     if buf_paddr64 >= u64::from(link_start)
-                        && buf_paddr64 + u64::from(RXDMA_LOCAL_LINK_BUF_SIZE)
-                            <= u64::from(link_end)
+                        && buf_paddr64 + u64::from(RXDMA_LOCAL_LINK_BUF_SIZE) <= u64::from(link_end)
                     {
                         let mut cur_link_paddr = buf_paddr64 as u32;
                         let mut cur_link_cookie = (desc.buf_paddr_hi_and_cookie >> 11) & 0x07ff;
@@ -2855,8 +3692,10 @@ mod ipq8074_impl {
                             // Read optional chained `next_msdu_link_desc_addr_info` (`+0x04..+0x0b`).
                             // SAFETY: `cur_link_paddr` is verified inside `0x4b95_a000..=0x4b95_afff`.
                             let (next_lo, next_hi) = unsafe {
-                                let lo = ptr::read_volatile((cur_link_paddr + 4) as usize as *const u32);
-                                let hi = ptr::read_volatile((cur_link_paddr + 8) as usize as *const u32);
+                                let lo =
+                                    ptr::read_volatile((cur_link_paddr + 4) as usize as *const u32);
+                                let hi =
+                                    ptr::read_volatile((cur_link_paddr + 8) as usize as *const u32);
                                 (lo, hi)
                             };
                             // Scan all 6 `hal_rx_msdu_details` slots (`+0x20 + i*16`, 16 B each).
@@ -3032,8 +3871,8 @@ mod ipq8074_impl {
                 // `FW_DEST`), deterministically refill `LOCAL_LINK_DESC` slots up to `hw_tp - 1`.
                 let fw_hp_after = rxdma.read_ring_hp(&io, RxdmaRingKind::FwDest);
                 if fw_hp_after == cur_tp_dw {
-                    let link_hw_tp =
-                        (rxdma.read_ring_tp(&io, RxdmaRingKind::ReoDest) / 2) % RXDMA_LOCAL_LINK_ENTRIES;
+                    let link_hw_tp = (rxdma.read_ring_tp(&io, RxdmaRingKind::ReoDest) / 2)
+                        % RXDMA_LOCAL_LINK_ENTRIES;
                     // SAFETY: Single-threaded bare-metal Q6 T0 execution.
                     let need_link_reclaim = unsafe {
                         let st = &(*RADIO_STATE.0.get()).macs[rx_mac];
@@ -3076,6 +3915,26 @@ mod ipq8074_impl {
         }
 
         None
+    }
+
+    pub fn poll_mgmt_tx_completion() -> Option<OtaMgmtTxCompletion> {
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        {
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                let g = &mut *RADIO_STATE.0.get();
+                if g.mgmt_comp_head == g.mgmt_comp_tail {
+                    return None;
+                }
+                let comp = g.mgmt_comp_q[g.mgmt_comp_head];
+                g.mgmt_comp_head = (g.mgmt_comp_head + 1) % MGMT_TX_COMP_QUEUE_SLOTS;
+                Some(comp)
+            }
+        }
+        #[cfg(not(feature = "experimental_ota_tx_1chain"))]
+        {
+            None
+        }
     }
 
     pub fn rx_telemetry_counters() -> (u32, u32) {
@@ -3279,13 +4138,14 @@ mod ipq8074_impl {
         write_u32_le_slice(pdev_stats_buf, 0x78, slot_78); // phy_underrun: PHY+0x1a0138 (5G) / WMAC2+0x0d138 (2.4G)
         write_u32_le_slice(pdev_stats_buf, 0x7c, lmac_xray.rx_ready_status); // txop_ovf: WMAC +0x0fd1c (bit[3]=RX_READY!)
         write_u32_le_slice(pdev_stats_buf, 0x80, phy_xray.synth0_pll_stat); // seq_posted: PHY +0x1d6024 (bit[14]=PLL lock)
-        // seq_failed_queueing: PHY +0x09E0 M3-mirrored CCK word. Under `hk09_5g_phya1`, bits[30:28]
-        // carry Q6's last `opcode 4` IPC status (`0` = never sent, `1` = ACK OK, `2` = Ring 1
-        // timeout, `3` = bad ACK, `4` = Ring 0 full, `5` = ring invalid, `6` = M3 not alive).
+                                                                            // seq_failed_queueing: PHY +0x09E0 M3-mirrored CCK word. Under `hk09_5g_phya1`, bits[30:28]
+                                                                            // carry Q6's last `opcode 4` IPC status (`0` = never sent, `1` = ACK OK, `2` = Ring 1
+                                                                            // timeout, `3` = bad ACK, `4` = Ring 0 full, `5` = ring invalid, `6` = M3 not alive).
         #[cfg(feature = "hk09_5g_phya1")]
         let cck_word = {
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-            let q6_status = unsafe { u32::from((*RADIO_STATE.0.get()).macs[mac_idx].cck_arm_status) };
+            let q6_status =
+                unsafe { u32::from((*RADIO_STATE.0.get()).macs[mac_idx].cck_arm_status) };
             (phy_xray.demf_robe_irq_stat & 0x8FFF_FFFF) | ((q6_status & 0x7) << 28)
         };
         #[cfg(not(feature = "hk09_5g_phya1"))]
@@ -3317,7 +4177,8 @@ mod ipq8074_impl {
         write_u32_le_slice(pdev_stats_buf, 0xa4, lmac_xray.mcmn_phy_on_status); // mpdus_expired: WMAC +0x09288
 
         // --- `wmi_pdev_stats_rx` (+0xa8..+0xe0): RXDMA0 ring HP/TP, PHY RX status & captured mgmt counts ---
-        let local_hptp = (u32::from(lmac_xray.local_pkt_hp) << 16) | u32::from(lmac_xray.local_pkt_tp);
+        let local_hptp =
+            (u32::from(lmac_xray.local_pkt_hp) << 16) | u32::from(lmac_xray.local_pkt_tp);
         let fw_hptp = (u32::from(lmac_xray.fw_dest_hp) << 16) | u32::from(lmac_xray.fw_dest_tp);
         write_u32_le_slice(pdev_stats_buf, 0xa8, local_hptp); // mid_ppdu_route_change: LOCAL_PKT HP/TP
         write_u32_le_slice(pdev_stats_buf, 0xac, fw_hptp); // status_rcvd: FW_DEST HP/TP
@@ -3378,6 +4239,214 @@ mod ipq8074_impl {
             0xe0,
             ((t2h_drops & 0xffff) << 16) | (live_allocs & 0xffff),
         ); // rx_last_mpdu: (t2h_drops<<16) | live_allocs
+
+        // Stage C (`experimental_ota_tx_1chain`) live TX & HWSCH X-rays in `wmi_pdev_stats_tx`:
+        // - `+0x04`: `tx_frame_count` (`WMAC +0x2c528`, already populated above)
+        // - `+0x18`: `chan_tx_pwr` (`<= 20` half-dBm, already populated above)
+        // - `+0x1c`: `((PDG+0x1014 & 0xFFFF) << 16) | (TXDMA+0x4040 & 0xFFFF)` (1-shot PDG/TXDMA FSM X-ray)
+        // - `+0x20`: M3 TX `PDMEM + 0x09CC` status (`tx_armed|pa_muted|wdog|abort|done|start`)
+        // - `+0x2c`: `((bcn_tx_ok & 0xFFFF) << 16) | (mgmt_tx_ok & 0xFFFF)`
+        // - `+0x30`: `((mgmt_tx_err & 0xFFFF) << 16) | (m3_tx_xray_counts & 0xFFFF)`
+        // - `+0x34`: `PHYRF + 0x1A1B4C` PA mute status (already populated above)
+        // - `+0x38`: SW HWSCH ptrs `((hwsch_bcn_hp & 0xFF) << 24) | ((hwsch_mgmt_hp & 0xFF) << 16) | (hwsch_status_tp & 0xFFFF)`
+        // - `+0x3c`: Live HW HWSCH ptrs `((bcn_hw_tp & 0xFF) << 24) | ((mgmt_hw_tp & 0xFF) << 16) | (status_hw_hp & 0xFFFF)`
+        // - `+0x58`: Live HWSCH FSM X-ray `((HWSCH+0x0268[15:0]) << 16) | (HWSCH+0x40b8[15:0])`
+        // - `+0x5c`: Live HWSCH status/error `((last_cmd_status & 0x0F) << 28) | ((hwsch_fes_end & 0x0FFF) << 16) | (last_sched_id & 0xFFFF)`
+        // - `+0x60`: Live HWSCH HW regs `((SCHED_CMD_RING_EN[31:16]) << 16) | (RING_PAUSED_STATUS[15:0])`
+        // - `+0x6c`: `HWSCH` internal debug mux + Ring 8 FSM `(MUX[0x2800]<<24 | MUX[0x2802]<<16 | MUX[0x1b00]<<8 | +0x2e054[7:0])`
+        // - `+0x88`: `((TXPCU+0x11014 & 0xFFFF) << 16) | (TXOLE+0x1f01c & 0xFFFF)` (1-shot TXPCU/TXOLE FSM X-ray)
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        {
+            let mut io_mut = PhysMmio;
+            let hwsch = HwschController::new(wmac);
+            let txpcu = TxPcuController::new(wmac);
+            let (pdg_txdma_xray, txpcu_txole_xray, crypto_txpcu2_xray) =
+                txpcu.read_tx_pipeline_xray(&io);
+            let hwsch_dbg_mux_xray = hwsch.read_debug_mux_xray(&mut io_mut);
+            let bcn_hw_tp = hwsch.read_cmd_ring_tp(&io, HWSCH_RING_BEACON).unwrap_or(0);
+            let mgmt_hw_tp = hwsch.read_cmd_ring_tp(&io, HWSCH_RING_MGMT).unwrap_or(0);
+            let status_hw_hp = hwsch.read_status_ring_hp(&io);
+            let active_mask = hwsch.read_active_ring_mask(&io);
+            let ring_en_hi = (hwsch.read_cmd_ring_en_reg(&io) >> 16) & 0xffff;
+            let sch_fsm_xray = hwsch.read_sch_fsm_xray(&io);
+            // Zero-blind-spot Stage C TX pipeline X-rays:
+            // `+0x50`: `(R0_SCH_ERR_STATUS[15:0] << 16) | R2_RING8_FSM_STATUS[15:0]` (`+0x2a26c` | `+0x2e098`)
+            // `+0x54`: Live `HWSCH_R2_ACTIVE_STATUS` (`WMAC + 0x2e030`: `bits[12:9]` active ring, `bits[4:0]` FSM)
+            let txdma_sch_xray = ((io.read32(wmac.phys_base() + 0x2a26c) & 0xffff) << 16)
+                | (io.read32(wmac.phys_base() + 0x2e098) & 0xffff);
+            let hwsch_active_xray = io.read32(wmac.phys_base() + 0x2e030);
+            // `0.5tx23` stock `whal_dump_mac_regs` (`0x4b1a0278`, `0x4b1a0310..1c`, `0x4b35b568..8c`,
+            // `0x4b1d3460`) TXDMA / MXI / TXOLE live debug X-rays in `+0x8c/+0x94/+0x98/+0xb4/+0xbc`:
+            // - `+0x8c`: `WMAC + 0x0a034` (MCMN/TXDMA/MXI hang status)
+            // - `+0x94`: `WMAC + 0x30040` (MAC_MXI_REG debug status after `WMAC+0x31000 = 0x10`)
+            // - `+0x98`: `WMAC + 0x04070` (TXDMA debug word 0 after `WMAC+0x04010 = 0`)
+            // - `+0xb4`: `WMAC + 0x1f014` (TXOLE debug status 0)
+            // - `+0xbc`: `((WMAC+0x03054 & 0xFFFF) << 16) | (WMAC+0x04074 & 0xFFFF)` (TXDMA err | dbg1)
+            // SAFETY: `status_ring_paddr(mac_idx)` is 4-byte aligned in uncached DDR `0x4b95_e000..=0x4b95_ffff`.
+            let status_ring_base = status_ring_paddr(mac_idx);
+            let status_ring_w0 =
+                unsafe { ptr::read_volatile(status_ring_base as usize as *const u32) };
+            let mcmn_a034 = io.read32(wmac.phys_base() + 0x0a034);
+            io_mut.write32_barrier(wmac.phys_base() + 0x31000, 0x0000_0010);
+            let mxi_30040 = io.read32(wmac.phys_base() + 0x30040);
+            io_mut.write32_barrier(wmac.phys_base() + 0x04010, 0x0000_0000);
+            let txdma_4070 = io.read32(wmac.phys_base() + 0x04070);
+            let txdma_4074 = io.read32(wmac.phys_base() + 0x04074) & 0xffff;
+            let txdma_3054 = io.read32(wmac.phys_base() + 0x03054) & 0xffff;
+            let txole_1f014 = io.read32(wmac.phys_base() + 0x1f014);
+            let txdma_err_dbg1 = (txdma_3054 << 16) | txdma_4074;
+
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            let (
+                bcn_ok,
+                mgmt_ok,
+                mgmt_err,
+                bcn_hp,
+                mgmt_hp,
+                st_tp,
+                fes_end,
+                last_sched_id,
+                last_cmd_status,
+                aux_entry0_seen,
+                aux_entry0,
+            ) = unsafe {
+                let st = &(*RADIO_STATE.0.get()).macs[mac_idx];
+                (
+                    st.bcn_tx_ok,
+                    st.mgmt_tx_ok,
+                    st.mgmt_tx_err,
+                    st.hwsch_bcn_hp,
+                    st.hwsch_mgmt_hp,
+                    st.hwsch_status_tp,
+                    st.hwsch_fes_end,
+                    st.hwsch_last_sched_id,
+                    st.hwsch_last_cmd_status,
+                    st.aux_entry0_seen,
+                    st.aux_entry0,
+                )
+            };
+            // `0.5tx17`: When `bcn_tx_ok == 0` and Ring A Entry 0 has been captured, export its
+            // raw hardware `WIFISCH_CMD_STATUS_E` words (`w0..w5, w11`) directly into telemetry:
+            // `+0x5c=w0 (TLV hdr)`, `+0x1c=w1 (schedule_id)`, `+0x88=w2 (paused|exec_status|ring)`,
+            // `+0x6c=w3 (flush_reason)`, `+0x44=w4`, `+0x50=w5`, `+0x54=w11 (Ring B start/end)`.
+            let show_aux_entry0 = bcn_ok == 0 && aux_entry0_seen;
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x1c,
+                if show_aux_entry0 {
+                    aux_entry0.w1
+                } else {
+                    pdg_txdma_xray
+                },
+            );
+            write_u32_le_slice(pdev_stats_buf, 0x20, phy_xray.m3_tx_xray_status);
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x2c,
+                ((bcn_ok & 0xffff) << 16) | (mgmt_ok & 0xffff),
+            );
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x30,
+                ((mgmt_err & 0xffff) << 16) | (phy_xray.m3_tx_xray_counts & 0xffff),
+            );
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x38,
+                ((u32::from(bcn_hp) & 0xff) << 24)
+                    | ((u32::from(mgmt_hp) & 0xff) << 16)
+                    | (u32::from(st_tp) & 0xffff),
+            );
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x3c,
+                ((u32::from(bcn_hw_tp) & 0xff) << 24)
+                    | ((u32::from(mgmt_hw_tp) & 0xff) << 16)
+                    | (u32::from(status_hw_hp) & 0xffff),
+            );
+            // `0.5tx16`/`0.5tx17` 1-shot X-rays:
+            // - `+0x40`: live `TSF1_LO` (`WMAC + 0x2a360`, proves TSF1 ticks at 1 MHz!)
+            // - `+0x44`: `aux_entry0.w4` when `show_aux_entry0`, else `HWSCH_R0_WDOG_STATUS` (`+0x2a270`)
+            // - `+0x90`: `((RingA_HP & 0xFF) << 24) | ((RingA_TP & 0xFF) << 16) | ((+0x2a358 & 0xFF) << 8) | ((+0x2c508 >> 4) & 0xFF)`
+            let tsf1_lo = hwsch.read_tsf1_lo(&io);
+            let hwsch_wdog = hwsch.read_wdog_status(&io);
+            let (aux_hp, aux_tp) = hwsch.read_aux_srng_hp_tp(&io);
+            let nav_cca_0358 = io.read32(wmac.phys_base() + 0x2a358) & 0xff;
+            let coex_2508 = (io.read32(wmac.phys_base() + 0x2c508) >> 4) & 0xff;
+            let aux_nav_coex = ((u32::from(aux_hp) & 0xff) << 24)
+                | ((u32::from(aux_tp) & 0xff) << 16)
+                | (nav_cca_0358 << 8)
+                | coex_2508;
+            write_u32_le_slice(pdev_stats_buf, 0x40, tsf1_lo);
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x44,
+                if show_aux_entry0 {
+                    aux_entry0.w4
+                } else {
+                    hwsch_wdog
+                },
+            );
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x50,
+                if show_aux_entry0 {
+                    aux_entry0.w5
+                } else {
+                    txdma_sch_xray
+                },
+            );
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x54,
+                if show_aux_entry0 {
+                    aux_entry0.w11
+                } else {
+                    hwsch_active_xray
+                },
+            );
+            write_u32_le_slice(pdev_stats_buf, 0x58, sch_fsm_xray);
+            let slot_5c = if show_aux_entry0 {
+                aux_entry0.w0
+            } else if last_cmd_status != 0 || fes_end != 0 || last_sched_id != 0 {
+                ((u32::from(last_cmd_status) & 0x0f) << 28)
+                    | ((fes_end & 0x0fff) << 16)
+                    | (last_sched_id & 0xffff)
+            } else {
+                status_ring_w0
+            };
+            write_u32_le_slice(pdev_stats_buf, 0x5c, slot_5c);
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x60,
+                (ring_en_hi << 16) | u32::from(active_mask),
+            );
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x6c,
+                if show_aux_entry0 {
+                    aux_entry0.w3
+                } else {
+                    hwsch_dbg_mux_xray
+                },
+            );
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x88,
+                if show_aux_entry0 {
+                    aux_entry0.w2
+                } else {
+                    txpcu_txole_xray
+                },
+            );
+            write_u32_le_slice(pdev_stats_buf, 0x8c, mcmn_a034);
+            write_u32_le_slice(pdev_stats_buf, 0x90, aux_nav_coex);
+            write_u32_le_slice(pdev_stats_buf, 0x94, mxi_30040);
+            write_u32_le_slice(pdev_stats_buf, 0x98, txdma_4070);
+            write_u32_le_slice(pdev_stats_buf, 0xb4, txole_1f014);
+            write_u32_le_slice(pdev_stats_buf, 0xb8, crypto_txpcu2_xray);
+            write_u32_le_slice(pdev_stats_buf, 0xbc, txdma_err_dbg1);
+        }
     }
 
     #[cfg(feature = "hk09_5g_phya1")]
@@ -3390,9 +4459,10 @@ mod ipq8074_impl {
         }
     }
 
-    /// Cleanly quiesce active WMACs (`StopPcuReceive` -> `MACTX_PHY_OFF`) and halt booted Cortex-M3
-    /// cores (`PCSS_M3_CTRL = 0x41`) on `QMI_WLANFW_WLAN_MODE(OFF)` warm-unbind (`#242`/`#244`).
-    #[cfg(feature = "hk09_5g_phya1")]
+    /// Cleanly re-mute TX PA (under `experimental_ota_tx_1chain`), quiesce active WMACs
+    /// (`StopPcuReceive` -> `MACTX_PHY_OFF`), and halt booted Cortex-M3 cores (`PCSS_M3_CTRL = 0x41`)
+    /// on `QMI_WLANFW_WLAN_MODE(OFF)` warm-unbind (`#242`/`#244`).
+    #[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     pub fn shutdown_on_wlan_mode_off() {
         // Guard against Boot-1 CALIBRATION `WLAN_MODE_OFF` before Mission Mode hardware is up.
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
@@ -3405,6 +4475,20 @@ mod ipq8074_impl {
         }
 
         let mut io = PhysMmio;
+
+        // Mandatory Stage C RF safety: re-mute `PHYRF + 0x1A1B4C` & disarm M3 TX across ALL
+        // active PHYs strictly BEFORE calling `stop_pcu_receive()` or `halt_all_phys()`!
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        {
+            let mut tx_mac = 0usize;
+            while tx_mac < 2 {
+                if (active_mask & (1u32 << tx_mac)) != 0 {
+                    disarm_single_chain_tx_and_mute_pa(&mut io, tx_mac);
+                }
+                tx_mac += 1;
+            }
+        }
+
         let mut mac_idx = 0usize;
         while mac_idx < 2 {
             if (active_mask & (1u32 << mac_idx)) != 0 {
@@ -3428,7 +4512,16 @@ mod ipq8074_impl {
             while i < 2 {
                 g.macs[i].vdev_up = false;
                 g.macs[i].rx_armed = false;
-                g.macs[i].cck_armed = false;
+                #[cfg(feature = "hk09_5g_phya1")]
+                {
+                    g.macs[i].cck_armed = false;
+                }
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                {
+                    g.macs[i].tx_armed = false;
+                    g.macs[i].bcn_active = false;
+                }
+                g.macs[i].assoc_router.reset_to_mgmt_only(&mut io);
                 i += 1;
             }
         }
@@ -3444,22 +4537,20 @@ mod ipq8074_impl {
 
     use ath11k_wcss_hw::bdf::{BdfImage, IPQ8074_BDF_SIZE};
     use ath11k_wcss_hw::lmac::WmacId;
-    use ath11k_wcss_hw::rf_cal::{
-        self, phy_regs, rfa_clk_regs, DirectPhysicalMmio, PhyId, RfMmio,
-    };
+    use ath11k_wcss_hw::rf_cal::{self, phy_regs, rfa_clk_regs, DirectPhysicalMmio, PhyId, RfMmio};
     use ath11k_wcss_hw::umac_lmac_hw::{
         self, build_hwsch_cmd_type2_tx, drain_hwsch_status_ring, parse_rxdma_local_pkt_buffer,
-        CryptoController, HttRxRingSelectionCfg, HttSringSetupParams, HwCipherType, HwPeerEntry,
-        HwschController, HwschSchedulerCmd, HwschTxFrameParams, OleTranslationMode, PhysMmio,
-        RxFwDestDesc, RxLocalPktSrcDesc, RxOleController, RxPcuController, RxdmaController,
-        RxdmaRingConfig, RxdmaRingKind, TsfTimerId, TxOleController, TxPcuController,
-        HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+        pdev_thermal, CryptoController, HttRxRingSelectionCfg, HttSringSetupParams, HttSringTarget,
+        HwCipherType, HwPeerEntry, HwschController, HwschSchedulerCmd, HwschTxFrameParams,
+        OleTranslationMode, PhysMmio, RxFwDestDesc, RxLocalPktSrcDesc, RxOleController,
+        RxPcuController, RxdmaController, RxdmaRingConfig, RxdmaRingKind, TsfTimerId,
+        TxOleController, TxPcuController, UmacSringController, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
     };
 
     use crate::m3_loader;
     use crate::smem;
 
-    use super::{BuildIdBuf, OtaRxMgmtMeta};
+    use super::{BuildIdBuf, OtaMgmtTxCompletion, OtaRxMgmtMeta};
 
     const AST_DDR_BASE: u32 = 0x4b94_8000;
     const AST_ENTRY_COUNT: u16 = 1024;
@@ -3871,8 +4962,14 @@ mod ipq8074_impl {
         let mac = mac_idx_to_wmac(mac_idx);
         let is_5ghz = mac_idx == 0;
 
-        zero_ddr(bcn_cmd_ring_paddr(mac_idx), HWSCH_CMD_RING_STRIDE as usize * 2);
-        zero_ddr(status_ring_paddr(mac_idx), HWSCH_STATUS_RING_STRIDE as usize);
+        zero_ddr(
+            bcn_cmd_ring_paddr(mac_idx),
+            HWSCH_CMD_RING_STRIDE as usize * 2,
+        );
+        zero_ddr(
+            status_ring_paddr(mac_idx),
+            HWSCH_STATUS_RING_STRIDE as usize,
+        );
         zero_ddr(status_shadow_paddr(mac_idx), 16);
 
         let hwsch = HwschController::new(mac);
@@ -3897,10 +4994,10 @@ mod ipq8074_impl {
             HWSCH_STATUS_RING_DWORDS,
             u64::from(status_shadow_paddr(mac_idx)),
         );
-        let _ = hwsch.set_edca_backoff_timer(io, 0, 15);
-        let _ = hwsch.set_edca_backoff_timer(io, 1, 31);
-        let _ = hwsch.set_edca_backoff_timer(io, 2, 7);
-        let _ = hwsch.set_edca_backoff_timer(io, 3, 3);
+        let _ = hwsch.set_edca_backoff_timer(io, 0, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 1, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 2, 0);
+        let _ = hwsch.set_edca_backoff_timer(io, 3, 0);
 
         let txpcu = TxPcuController::new(mac);
         txpcu.configure_ota_tx(io, is_5ghz);
@@ -4000,11 +5097,8 @@ mod ipq8074_impl {
         let bdf_parsed = BdfImage::parse(bdf_slice).ok();
 
         let mut reg_io = PhysMmio;
-        let _ = umac_lmac_hw::init_umac_datapath(
-            &mut reg_io,
-            u64::from(AST_DDR_BASE),
-            AST_ENTRY_COUNT,
-        );
+        let _ =
+            umac_lmac_hw::init_umac_datapath(&mut reg_io, u64::from(AST_DDR_BASE), AST_ENTRY_COUNT);
 
         let mut rf_bus = DirectPhysicalMmio::new(64);
         let _ = rf_cal::bring_up_phy_rf_minimal(
@@ -4193,7 +5287,8 @@ mod ipq8074_impl {
         let ast_idx = (slot as u16) & 0x0fff;
         // SAFETY: `entry_paddr` is 128-byte aligned inside `0x4b95_8000..0x4b95_ffff`.
         let mut entry = if pairwise {
-            let existing = unsafe { ptr::read_volatile(entry_paddr as usize as *const HwPeerEntry) };
+            let existing =
+                unsafe { ptr::read_volatile(entry_paddr as usize as *const HwPeerEntry) };
             if (existing.flags & HwPeerEntry::FLAG_VALID) != 0
                 && existing.sw_peer_id == sw_peer_id
                 && existing.peer_mac == peer_mac
@@ -4235,9 +5330,33 @@ mod ipq8074_impl {
         let _ = crypto.flush_key_cache(&mut io, 16);
     }
 
-    pub fn on_peer_create(_vdev_id: u8, _sw_peer_id: u16, _hw_peer_id: u16, _mac: [u8; 6]) {}
+    pub fn on_peer_create(
+        _pdev_id: u32,
+        _vdev_id: u8,
+        _sw_peer_id: u16,
+        _hw_peer_id: u16,
+        _mac: [u8; 6],
+    ) {
+    }
 
-    pub fn on_peer_assoc(_vdev_id: u8, _sw_peer_id: u16, _mac: [u8; 6]) {}
+    pub fn on_peer_assoc(
+        _pdev_id: u32,
+        _vdev_id: u8,
+        _sw_peer_id: u16,
+        _mac: [u8; 6],
+        _first_assoc: bool,
+    ) {
+    }
+
+    pub fn on_peer_set_param(
+        _pdev_id: u32,
+        _vdev_id: u32,
+        _peer_mac: [u8; 6],
+        _sw_peer_id: u16,
+        _param_id: u32,
+        _param_value: u32,
+    ) {
+    }
 
     pub fn on_peer_reorder_queue_setup(
         _vdev_id: u32,
@@ -4249,26 +5368,30 @@ mod ipq8074_impl {
     ) {
     }
 
-    pub fn on_peer_delete(sw_peer_id: u16) {
+    pub fn on_peer_delete(pdev_id: u32, sw_peer_id: u16, _was_associated: bool) {
         if sw_peer_id == 0 {
             return;
         }
         let slot = ((usize::from(sw_peer_id) - 1) % (GROUP_KEY_SLOT_BASE - 1)) + 1;
         let entry_paddr = PEER_TABLE_DDR_BASE + (slot as u32) * 128;
         zero_ddr(entry_paddr, 128);
+        let mut io = PhysMmio;
+        let _ = CryptoController::new(pdev_to_wmac(pdev_id)).flush_key_cache(&mut io, 16);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_mgmt_tx(
         pdev_id: u32,
         vdev_id: u32,
         desc_id: u32,
+        _reply_eid: u8,
         _paddr_lo: u32,
         _paddr_hi: u32,
         _frame_len: usize,
         frame_bytes: &[u8],
-    ) {
+    ) -> bool {
         if frame_bytes.len() < 24 {
-            return;
+            return false;
         }
         let mac_idx = pdev_to_mac_idx(pdev_id);
         let frame_paddr = MGMT_TX_FRAME_DDR_BASE + (mac_idx as u32) * MGMT_TX_FRAME_STRIDE;
@@ -4301,6 +5424,7 @@ mod ipq8074_impl {
             ra_mac,
             ta_mac,
         );
+        false
     }
 
     pub fn on_htt_sring_setup_raw(payload: &[u8]) {
@@ -4310,16 +5434,29 @@ mod ipq8074_impl {
                 return;
             }
         };
-        let wmac = pdev_to_wmac(u32::from(params.pdev_id));
-        let rxdma = RxdmaController::new(wmac);
         let mut io = PhysMmio;
-        if let Some(kind) = rxdma.setup_ring_from_htt(&mut io, &params) {
-            if kind == RxdmaRingKind::RemotePktBuf {
-                rxdma.enable_rxdma0_reo_routing(&mut io, 0x0000_0001, 0x0000_0001);
-            } else if kind == RxdmaRingKind::MonitorDest {
-                rxdma.enable_rxdma1_monitor(&mut io);
+        match params.resolve_target() {
+            Some(HttSringTarget::Umac(umac_target)) => {
+                let _ = UmacSringController.setup_ring_from_htt(&mut io, umac_target, &params);
             }
+            Some(HttSringTarget::LmacRxdma(_)) => {
+                let wmac = pdev_to_wmac(u32::from(params.pdev_id));
+                let rxdma = RxdmaController::new(wmac);
+                if let Some(kind) = rxdma.setup_ring_from_htt(&mut io, &params) {
+                    if kind == RxdmaRingKind::RemotePktBuf {
+                        rxdma.enable_rxdma0_reo_routing(&mut io, 0x0000_0001, 0x0000_0001);
+                    } else if kind == RxdmaRingKind::MonitorDest {
+                        rxdma.enable_rxdma1_monitor(&mut io);
+                    }
+                }
+                let _ = UmacSringController.sync_umac_ring_enables(&mut io);
+            }
+            None => {}
         }
+    }
+
+    pub fn read_pdev_temperature_c(_pdev_id: u32) -> i32 {
+        pdev_thermal::DEFAULT_BASELINE_TEMP_C
     }
 
     pub fn on_htt_rx_ring_selection_cfg_raw(payload: &[u8]) {
@@ -4365,7 +5502,15 @@ mod ipq8074_impl {
                         st.bcn_seq = st.bcn_seq.wrapping_add(1) & 0x0fff;
                     }
                 }
-                (tp, do_bcn, st.bcn_vdev_id, st.bcn_paddr, st.bcn_len, seq, st.bcn_ta)
+                (
+                    tp,
+                    do_bcn,
+                    st.bcn_vdev_id,
+                    st.bcn_paddr,
+                    st.bcn_len,
+                    seq,
+                    st.bcn_ta,
+                )
             };
 
             if hp_dw != cur_tp && usize::from(hp_dw) < (HWSCH_STATUS_RING_DWORDS as usize) {
@@ -4427,7 +5572,8 @@ mod ipq8074_impl {
                 let desc_idx = tp_dw / 8;
                 let desc_paddr = rxdma_fw_dest_ring_paddr(rx_mac) + u32::from(desc_idx) * 32;
                 // SAFETY: `desc_paddr` is 32-byte aligned inside `0x4b98_0800..0x4b98_1fff`.
-                let desc = unsafe { ptr::read_volatile(desc_paddr as usize as *const RxFwDestDesc) };
+                let desc =
+                    unsafe { ptr::read_volatile(desc_paddr as usize as *const RxFwDestDesc) };
                 let buf_paddr64 = desc.buf_paddr();
 
                 if buf_paddr64 == 0 {
@@ -4525,6 +5671,10 @@ mod ipq8074_impl {
         None
     }
 
+    pub fn poll_mgmt_tx_completion() -> Option<OtaMgmtTxCompletion> {
+        None
+    }
+
     pub fn rx_telemetry_counters() -> (u32, u32) {
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
@@ -4535,13 +5685,13 @@ mod ipq8074_impl {
 
     pub fn fill_pdev_stats_xray(_pdev_id: u32, _pdev_stats_buf: &mut [u8], _t2h_drops: u32) {}
 
-    #[cfg(feature = "hk09_5g_phya1")]
+    #[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     pub fn shutdown_on_wlan_mode_off() {}
 }
 
 #[cfg(feature = "ipq6018")]
 mod ipq6018_impl {
-    use super::{version, OtaRxMgmtMeta};
+    use super::{version, OtaMgmtTxCompletion, OtaRxMgmtMeta};
 
     pub fn early_hardware_probe(_m3_ddr_addr: u32, _m3_size: u32) -> &'static [u8] {
         version::SHORT_FW_VERSION.as_bytes()
@@ -4590,9 +5740,33 @@ mod ipq6018_impl {
     ) {
     }
 
-    pub fn on_peer_create(_vdev_id: u8, _sw_peer_id: u16, _hw_peer_id: u16, _mac: [u8; 6]) {}
+    pub fn on_peer_create(
+        _pdev_id: u32,
+        _vdev_id: u8,
+        _sw_peer_id: u16,
+        _hw_peer_id: u16,
+        _mac: [u8; 6],
+    ) {
+    }
 
-    pub fn on_peer_assoc(_vdev_id: u8, _sw_peer_id: u16, _mac: [u8; 6]) {}
+    pub fn on_peer_assoc(
+        _pdev_id: u32,
+        _vdev_id: u8,
+        _sw_peer_id: u16,
+        _mac: [u8; 6],
+        _first_assoc: bool,
+    ) {
+    }
+
+    pub fn on_peer_set_param(
+        _pdev_id: u32,
+        _vdev_id: u32,
+        _peer_mac: [u8; 6],
+        _sw_peer_id: u16,
+        _param_id: u32,
+        _param_value: u32,
+    ) {
+    }
 
     pub fn on_peer_reorder_queue_setup(
         _vdev_id: u32,
@@ -4604,17 +5778,24 @@ mod ipq6018_impl {
     ) {
     }
 
-    pub fn on_peer_delete(_sw_peer_id: u16) {}
+    pub fn on_peer_delete(_pdev_id: u32, _sw_peer_id: u16, _was_associated: bool) {}
 
+    pub fn read_pdev_temperature_c(_pdev_id: u32) -> i32 {
+        45
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn on_mgmt_tx(
         _pdev_id: u32,
         _vdev_id: u32,
         _desc_id: u32,
+        _reply_eid: u8,
         _paddr_lo: u32,
         _paddr_hi: u32,
         _frame_len: usize,
         _inline_bytes: &[u8],
-    ) {
+    ) -> bool {
+        false
     }
 
     pub fn on_htt_sring_setup_raw(_payload: &[u8]) {}
@@ -4625,13 +5806,17 @@ mod ipq6018_impl {
         None
     }
 
+    pub fn poll_mgmt_tx_completion() -> Option<OtaMgmtTxCompletion> {
+        None
+    }
+
     pub fn rx_telemetry_counters() -> (u32, u32) {
         (0, 0)
     }
 
     pub fn fill_pdev_stats_xray(_pdev_id: u32, _pdev_stats_buf: &mut [u8], _t2h_drops: u32) {}
 
-    #[cfg(feature = "hk09_5g_phya1")]
+    #[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     pub fn shutdown_on_wlan_mode_off() {}
 }
 
@@ -4777,25 +5962,57 @@ pub fn on_install_key(
     }
 }
 
-pub fn on_peer_create(vdev_id: u8, sw_peer_id: u16, hw_peer_id: u16, mac: [u8; 6]) {
+pub fn on_peer_create(pdev_id: u32, vdev_id: u8, sw_peer_id: u16, hw_peer_id: u16, mac: [u8; 6]) {
     #[cfg(feature = "ipq8074")]
     {
-        ipq8074_impl::on_peer_create(vdev_id, sw_peer_id, hw_peer_id, mac);
+        ipq8074_impl::on_peer_create(pdev_id, vdev_id, sw_peer_id, hw_peer_id, mac);
     }
     #[cfg(feature = "ipq6018")]
     {
-        ipq6018_impl::on_peer_create(vdev_id, sw_peer_id, hw_peer_id, mac);
+        ipq6018_impl::on_peer_create(pdev_id, vdev_id, sw_peer_id, hw_peer_id, mac);
     }
 }
 
-pub fn on_peer_assoc(vdev_id: u8, sw_peer_id: u16, mac: [u8; 6]) {
+pub fn on_peer_assoc(pdev_id: u32, vdev_id: u8, sw_peer_id: u16, mac: [u8; 6], first_assoc: bool) {
     #[cfg(feature = "ipq8074")]
     {
-        ipq8074_impl::on_peer_assoc(vdev_id, sw_peer_id, mac);
+        ipq8074_impl::on_peer_assoc(pdev_id, vdev_id, sw_peer_id, mac, first_assoc);
     }
     #[cfg(feature = "ipq6018")]
     {
-        ipq6018_impl::on_peer_assoc(vdev_id, sw_peer_id, mac);
+        ipq6018_impl::on_peer_assoc(pdev_id, vdev_id, sw_peer_id, mac, first_assoc);
+    }
+}
+
+pub fn on_peer_set_param(
+    pdev_id: u32,
+    vdev_id: u32,
+    peer_mac: [u8; 6],
+    sw_peer_id: u16,
+    param_id: u32,
+    param_value: u32,
+) {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::on_peer_set_param(
+            pdev_id,
+            vdev_id,
+            peer_mac,
+            sw_peer_id,
+            param_id,
+            param_value,
+        );
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        ipq6018_impl::on_peer_set_param(
+            pdev_id,
+            vdev_id,
+            peer_mac,
+            sw_peer_id,
+            param_id,
+            param_value,
+        );
     }
 }
 
@@ -4831,14 +6048,26 @@ pub fn on_peer_reorder_queue_setup(
     }
 }
 
-pub fn on_peer_delete(sw_peer_id: u16) {
+pub fn on_peer_delete(pdev_id: u32, sw_peer_id: u16, was_associated: bool) {
     #[cfg(feature = "ipq8074")]
     {
-        ipq8074_impl::on_peer_delete(sw_peer_id);
+        ipq8074_impl::on_peer_delete(pdev_id, sw_peer_id, was_associated);
     }
     #[cfg(feature = "ipq6018")]
     {
-        ipq6018_impl::on_peer_delete(sw_peer_id);
+        ipq6018_impl::on_peer_delete(pdev_id, sw_peer_id, was_associated);
+    }
+}
+
+/// Safe thermal readback in degrees Celsius for `WMI_PDEV_TEMPERATURE_EVENTID (0x4008)`.
+pub fn read_pdev_temperature_c(pdev_id: u32) -> i32 {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::read_pdev_temperature_c(pdev_id)
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        ipq6018_impl::read_pdev_temperature_c(pdev_id)
     }
 }
 
@@ -4847,22 +6076,24 @@ pub fn on_mgmt_tx(
     pdev_id: u32,
     vdev_id: u32,
     desc_id: u32,
+    reply_eid: u8,
     paddr_lo: u32,
     paddr_hi: u32,
     frame_len: usize,
     inline_bytes: &[u8],
-) {
+) -> bool {
     #[cfg(feature = "ipq8074")]
     {
         ipq8074_impl::on_mgmt_tx(
             pdev_id,
             vdev_id,
             desc_id,
+            reply_eid,
             paddr_lo,
             paddr_hi,
             frame_len,
             inline_bytes,
-        );
+        )
     }
     #[cfg(feature = "ipq6018")]
     {
@@ -4870,11 +6101,12 @@ pub fn on_mgmt_tx(
             pdev_id,
             vdev_id,
             desc_id,
+            reply_eid,
             paddr_lo,
             paddr_hi,
             frame_len,
             inline_bytes,
-        );
+        )
     }
 }
 
@@ -4908,6 +6140,18 @@ pub fn poll_ota_tx_rx(out_frame: &mut [u8]) -> Option<OtaRxMgmtMeta> {
     #[cfg(feature = "ipq6018")]
     {
         ipq6018_impl::poll_ota_tx_rx(out_frame)
+    }
+}
+
+/// Drain the next real hardware `HWSCH` Ring 9 Management TX completion (if any).
+pub fn poll_mgmt_tx_completion() -> Option<OtaMgmtTxCompletion> {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::poll_mgmt_tx_completion()
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        ipq6018_impl::poll_mgmt_tx_completion()
     }
 }
 
@@ -4949,8 +6193,8 @@ pub fn set_ce2_rx_diag(diag: u16) {
     }
 }
 
-/// Cleanly quiesce active WMACs (`StopPcuReceive`) and halt booted Cortex-M3 cores on `WLAN_MODE_OFF`.
-#[cfg(feature = "hk09_5g_phya1")]
+/// Cleanly re-mute TX PA, quiesce active WMACs (`StopPcuReceive`), and halt booted Cortex-M3 cores on `WLAN_MODE_OFF`.
+#[cfg(any(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
 pub fn shutdown_on_wlan_mode_off() {
     #[cfg(feature = "ipq8074")]
     {

@@ -12,6 +12,7 @@ default = ["ipq8074"]
 ipq8074 = []
 ipq6018 = []
 cck_rx = []
+ota_tx_1chain = []
 
 [dependencies]
 

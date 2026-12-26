@@ -8,14 +8,15 @@ use std::vec::Vec;
 
 use ath11k_wcss_hw::lmac::WmacId;
 use ath11k_wcss_hw::umac_lmac_hw::{
-    build_hwsch_cmd_type2_tx, diagnose_rxdma_local_pkt_reject, drain_hwsch_status_ring,
-    hw_tlv_header, init_umac_datapath, pack_mac_addr_lo_hi, parse_rxdma_local_pkt_buffer, reo_reg,
-    rx_local_pkt_off, tcl_reg, tqm_reg, unpack_mac_addr_lo_hi, wbm_umcmn_reg, CryptoController,
-    FesResponseType, HwCipherType, HwPeerEntry, HwschController, HwschSchedulerCmd,
-    HwschTxFrameParams, OleTranslationMode, PdgFesBuilder, PdgFesSetupDesc, PpduBw, PpduPktType,
-    RegIo, ReoController, RxFwDestDesc, RxLocalPktSrcDesc, RxOleController, RxPcuController,
-    RxdmaController, RxdmaRingConfig, RxdmaRingKind, TclController, TqmController, TsfTimerId,
-    TxOleController, TxPcuController, WbmController, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+    build_hwsch_cmd_type2_tx, diagnose_rxdma_local_pkt_reject, drain_hwsch_aux_status_srng,
+    drain_hwsch_status_ring, hw_tlv_header, init_umac_datapath, pack_mac_addr_lo_hi,
+    parse_rxdma_local_pkt_buffer, reo_reg, rx_local_pkt_off, tcl_reg, tqm_reg,
+    unpack_mac_addr_lo_hi, wbm_umcmn_reg, CryptoController, FesResponseType, HwCipherType,
+    HwPeerEntry, HwschAuxStatusEntry, HwschController, HwschSchedulerCmd, HwschTxFrameParams,
+    OleTranslationMode, PdgFesBuilder, PdgFesSetupDesc, PpduBw, PpduPktType, RegIo, ReoController,
+    RxFwDestDesc, RxLocalPktSrcDesc, RxOleController, RxPcuController, RxdmaController,
+    RxdmaRingConfig, RxdmaRingKind, TclController, TqmController, TsfTimerId, TxOleController,
+    TxPcuController, WbmController, HWSCH_CMD_TYPE2_MSDU_LINK_OFF, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
 };
 use ath11k_wcss_hw::HwError;
 
@@ -101,6 +102,45 @@ impl RegIo for PollingMockIo {
             self.poll_reads.set(count);
             if count >= self.clear_on_read_count {
                 return val & !1u32;
+            }
+        }
+        val
+    }
+
+    fn write32(&mut self, phys_addr: u32, value: u32) {
+        self.regs.insert(phys_addr, value);
+    }
+
+    fn barrier(&self) {}
+}
+
+/// Stateful mock for testing bounded polling registers that set bit 0 after `set_on_read_count` reads.
+struct SetBitPollingMockIo {
+    regs: BTreeMap<u32, u32>,
+    poll_reads: core::cell::Cell<u32>,
+    set_on_read_count: u32,
+    poll_addr: u32,
+}
+
+impl SetBitPollingMockIo {
+    fn new(poll_addr: u32, set_on_read_count: u32) -> Self {
+        Self {
+            regs: BTreeMap::new(),
+            poll_reads: core::cell::Cell::new(0),
+            set_on_read_count,
+            poll_addr,
+        }
+    }
+}
+
+impl RegIo for SetBitPollingMockIo {
+    fn read32(&self, phys_addr: u32) -> u32 {
+        let val = *self.regs.get(&phys_addr).unwrap_or(&0);
+        if phys_addr == self.poll_addr {
+            let count = self.poll_reads.get().saturating_add(1);
+            self.poll_reads.set(count);
+            if count >= self.set_on_read_count {
+                return val | 1u32;
             }
         }
         val
@@ -458,10 +498,64 @@ fn mac_bssid_packing_and_rxpcu_txpcu_ole_config() {
 fn hwsch_fes_tsf_tbtt_edca_and_crypto_flush() {
     let mut io = MockRegIo::new();
     let hwsch = HwschController::new(WmacId::Wmac0);
+    // Simulate stale boot pause bits (`+0x0264 bit[13]`, `+0x0234 = 0xffff`) + pause-done ack.
+    io.preload(0x0caa_a264, 0xffff_2000);
+    io.preload(0x0caa_a234, 0x0000_ffff);
+    io.preload(0x0caa_a240, 0x0000_0001);
     hwsch.init_fes_scheduler(&mut io, 0x000f);
-    assert_eq!(io.last_write(0x0caa_c5e4), Some(0x0100_0001));
-    assert_eq!(io.last_write(0x0caa_a264), Some(0x000f_0000));
-    assert_eq!(io.last_write(0x0caa_a108), Some(1));
+    // Normal non-OBSS-PD `whal_hwsch_init` (`0x4b1b3184..c8`) & OBSS-PD-off (`0x4b199c90..f0`) regs:
+    assert_eq!(io.last_write(0x0caa_c5e4), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_c5e8), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_c510), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_c514), Some(0x4444_4444));
+    assert_eq!(io.last_write(0x0caa_c5ec), Some(0xf000_8888));
+    assert_eq!(io.last_write(0x0caa_c5f0), Some(0xf000_0000));
+    // Active-HIGH `+0x0138` = `0x06d2_0000 | 0x000f`; active-LOW `+0x0264[31:16]` = `!0x000f`
+    // (`0xfff0`), `[15:13] = 0` (stale pause bit[13] cleared!), `[12:0] = 0x0603`.
+    assert_eq!(io.last_write(0x0caa_a138), Some(0x06d2_000f));
+    assert_eq!(io.last_write(0x0caa_a264), Some(0xfff0_0603));
+    assert_eq!(io.last_write(0x0caa_a11c), Some(0x000f_0210));
+    assert_eq!(io.last_write(0x0caa_a118), Some(1u32 << 21));
+    assert_eq!(io.last_write(0x0caa_b220), Some(1u32 << 3));
+    assert_eq!(io.last_write(0x0caa_a130), Some(0x0894_5032));
+    assert_eq!(io.last_write(0x0caa_a134), Some(0x1144_0111));
+    assert_eq!(io.last_write(0x0caa_c590), Some(0x0808_0809));
+    assert_eq!(io.last_write(0x0caa_a158), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_a26c), Some(0x0000_000f));
+    assert_eq!(io.last_write(0x0caa_c500), Some(0x0100_0000));
+    assert_eq!(io.last_write(0x0caa_c504), Some(0x0006_0000));
+    assert_eq!(io.last_write(0x0caa_c50c), Some(0x0000_0003));
+    assert_eq!(io.last_write(0x0caa_c544), Some(0xffff_ff1d));
+    assert_eq!(io.last_write(0x0caa_c51c), Some(0x0000_00c1));
+    assert_eq!(io.last_write(0x0caa_c550), Some(0x0000_01fd));
+    assert_eq!(io.last_write(0x0caa_c55c), Some(0x0094_1032));
+    assert_eq!(io.last_write(0x0caa_c580), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_c57c), Some(0x0000_0001));
+    assert_eq!(io.last_write(0x0caa_c58c), Some(0x0000_0004));
+    assert_eq!(io.last_write(0x0caa_c5d0), Some(1u32 << 17));
+    assert_eq!(io.last_write(0x0caa_a120), Some(0x4444_4444));
+    assert_eq!(io.last_write(0x0caa_a124), Some(0x4444_4444));
+    // All 16 rings get normal non-OBSS-PD stock defaults `{0x0100_0000, 0x0006_0000}`.
+    assert_eq!(io.last_write(0x0caa_c468), Some(0x0100_0000));
+    assert_eq!(io.last_write(0x0caa_c46c), Some(0x0006_0000));
+    assert_eq!(io.last_write(0x0caa_c488), Some(0x0100_0000));
+    assert_eq!(io.last_write(0x0caa_c48c), Some(0x0006_0000));
+    // `+0x023c` (`SCH_PAUSE_CMD_RING`) MUST commit `0x8000_0000` (UNPAUSE ALL), NEVER `0x0000_ffff`!
+    assert_eq!(io.last_write(0x0caa_a23c), Some(0x8000_0000));
+    // `+0x0234` (`RING_PAUSED_STATUS`) W1C-cleared stale `0x0000_ffff`.
+    assert_eq!(io.last_write(0x0caa_a234), Some(0x0000_ffff));
+    assert_eq!(io.last_write(0x0caa_c598), Some(0x0000_fffe));
+    assert_eq!(io.last_write(0x0caa_c5a0), Some(0x0000_fffe));
+    assert_eq!(io.last_write(0x0caa_e194), Some(0xd035_007e));
+    assert_eq!(io.last_write(0x0caa_e12c), Some(0x8000_0000));
+    assert_eq!(io.last_write(0x0caa_a108), Some(0x0007_0f01));
+
+    // Verify bounded polling `resume_all_rings` acks when `+0x0240 bit[0]` rises, and times out safely otherwise.
+    let mut resume_poll = SetBitPollingMockIo::new(hwsch.reg(HwschController::SCH_PAUSE_DONE), 3);
+    assert!(hwsch.resume_all_rings(&mut resume_poll, 10));
+    let mut resume_timeout =
+        SetBitPollingMockIo::new(hwsch.reg(HwschController::SCH_PAUSE_DONE), 99);
+    assert!(!hwsch.resume_all_rings(&mut resume_timeout, 5));
 
     assert!(hwsch
         .configure_fes_ring(&mut io, 2, 0x4b92_0000, 0x0040_0001)
@@ -597,6 +691,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
 
     // Real HWSCH CMD & Status ring MMIO setup on WMAC0.
     let mut io = MockRegIo::new();
+    io.preload(0x0caa_a028, (1u32 << 7) | (1u32 << 6));
     let hwsch = HwschController::new(WmacId::Wmac0);
     hwsch.init_fes_scheduler(&mut io, 0x030f);
     assert_eq!(io.last_write(0x0caa_a3b8), Some(0x28));
@@ -604,17 +699,121 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(io.last_write(0x0caa_c46c), Some(0x0006_0000));
 
     assert!(hwsch.setup_cmd_ring(&mut io, 8, 0x4b96_c000, 16, 0).is_ok());
+    assert_eq!(io.last_write(0x0caa_c468 + 8 * 8), Some(0x0100_0000));
+    assert_eq!(io.last_write(0x0caa_c46c + 8 * 8), Some(0x0006_0000));
     assert_eq!(io.last_write(0x0caa_a160 + 8 * 4), Some(0x4b96_c000));
     assert_eq!(io.last_write(0x0caa_a1a0 + 8 * 4), Some(16));
+    assert_eq!(io.last_write(0x0caa_a1e0 + 8 * 4), Some(0));
+    // Verify per-ring QCU lane byte (`+0x025c` lane 0 = `0x08`: bit[3]=1 enabled, bit[2]=0 UNPAUSED!),
+    // `+0x25ac` lane 0 cleared, Beacon Ring 8 AIFS = `0x0010` (16 µs 5G), CW = `0x0000_0000`,
+    // sched type (`+0x012c` nib 0 = `0x0` immediate Beacon QCU), active-HIGH `+0x0138` bit[8] = 1,
+    // and active-LOW `+0x0264` bit[24] = 0! Also verify Mgmt Ring 9 gets `0x0b`, AIFS `0x0022`, CW `0x000f_0003`, sched nib `0x4`.
+    assert_eq!(io.last_write(0x0caa_a000 + 4 * 4), Some(0x0000_0010));
+    assert_eq!(io.last_write(0x0caa_a0b8 + 8 * 4), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_a25c), Some(0x0000_0008));
+    assert_eq!(io.last_write(0x0caa_c5ac), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_a12c), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_a020), Some(0x0000_1909));
+    assert_eq!(io.last_write(0x0caa_a024), Some(0x0000_005c));
+    assert_eq!(io.last_write(0x0caa_a028), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_a104), Some(0x000f_0005));
+    assert_eq!(io.last_write(0x0caa_a11c), Some(0x000f_0210));
+    assert!(hwsch.setup_cmd_ring(&mut io, 9, 0x4b96_d000, 16, 0).is_ok());
+    assert_eq!(io.last_write(0x0caa_a000 + 4 * 4), Some(0x0022_0010));
+    assert_eq!(io.last_write(0x0caa_a0b8 + 9 * 4), Some(0x000f_0003));
+    assert_eq!(io.last_write(0x0caa_a12c), Some(0x0000_0040));
+    assert_eq!(io.last_write(0x0caa_a25c), Some(0x0000_0b08));
+    assert_eq!(io.last_write(0x0caa_a268), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_a0f8), Some(0x0303_0300));
+    assert_eq!(io.last_write(0x0caa_a108), Some(0x0007_0f01));
+    assert_eq!(io.last_write(0x0caa_a130), Some(0x0894_5032));
+    assert_eq!(io.last_write(0x0caa_a138), Some(0x06d2_030f));
+    assert_eq!(io.last_write(0x0caa_a13c), Some(0xaaaa_aaaa));
+    assert_eq!(io.last_write(0x0caa_a14c), Some(0x0000_1400));
+    assert_eq!(io.last_write(0x0caa_a230), Some(0x0000_01f4));
+    assert_eq!(io.last_write(0x0caa_a358), Some(0x0000_0001));
+    assert_eq!(io.last_write(0x0caa_a35c), Some(0x0000_013f));
+    assert_eq!(io.last_write(0x0caa_a3c0), Some(0x0000_61a8));
+    assert_eq!(io.last_write(0x0caa_c4ec), Some(0x0001_0000));
+    assert_eq!(io.last_write(0x0caa_c4f4), Some(0x0002_0000));
+    assert_eq!(io.last_write(0x0caa_c508), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_c5b8), Some(0x000e_0fa0));
+    assert_eq!(io.last_write(0x0caa_e020), Some(0x0000_0100));
+    assert_eq!(io.last_write(0x0caa_a264), Some(0xfcf0_0603));
     assert_eq!(io.last_write(0x0caa_f000 + 8 * 4), Some(0));
     assert!(hwsch.write_cmd_ring_hp(&mut io, 8, 1).is_ok());
     assert_eq!(io.last_write(0x0caa_f000 + 8 * 4), Some(1));
+
+    hwsch.setup_aux_status_srng(&mut io, 0x4b96_1200, 0x4b96_0040);
+    assert_eq!(io.last_write(0x0caa_a3c4), Some(0x4b96_1200));
+    assert_eq!(io.last_write(0x0caa_a3c8), Some(0x0001_8000));
+    assert_eq!(io.last_write(0x0caa_a3cc), Some(0x0000_000c));
+    assert_eq!(io.last_write(0x0caa_a3d4), Some(0x0000_0043));
+    assert_eq!(io.last_write(0x0caa_a3d8), Some(0x4b96_0040));
+    assert_eq!(io.last_write(0x0caa_a3e8), Some(0x0040_000c));
+    assert_eq!(io.last_write(0x0caa_a3f0), Some(0x0000_0000));
+    assert_eq!(io.last_write(0x0caa_f088), Some(0));
+    assert_eq!(io.last_write(0x0caa_f08c), Some(0));
+
+    // Verify Ring A 12-dword `WIFISCH_CMD_STATUS_E` (0x0f9) decoder & circular drain,
+    // including the exact live silicon error record from `0.5tx17` (`w2=0x38a9_0000`, `w3=0x002c_0013`
+    // -> `exec_status=7 (FLUSHED)`, `flush_reason=11 = txpcu_flreq_ppdu_allow_bw_fields_not_set`).
+    let mut aux_ring = [0u32; 384];
+    aux_ring[0] = 0x0000_b1f2;
+    aux_ring[1] = 0x0000_4901;
+    aux_ring[2] = 0x38a9_0000;
+    aux_ring[3] = 0x002c_0013;
+    aux_ring[11] = 0xffff_ffff;
+    aux_ring[12] = hw_tlv_header(0x0f9, 44, 0);
+    aux_ring[13] = 0x0000_4802;
+    aux_ring[14] = 8u32 << 16;
+    aux_ring[15] = 0;
+    let mut decoded = [HwschAuxStatusEntry::default(); 4];
+    let (new_aux_tp, aux_cnt) = drain_hwsch_aux_status_srng(&aux_ring, 0, 24, &mut decoded);
+    assert_eq!(new_aux_tp, 24);
+    assert_eq!(aux_cnt, 2);
+    assert!(decoded[0].is_cmd_status());
+    assert_eq!(decoded[0].schedule_id, 0x0000_4901);
+    assert_eq!(decoded[0].ring_id, 9);
+    assert_eq!(decoded[0].exec_status, 7);
+    assert!(!decoded[0].was_paused);
+    assert_eq!(decoded[0].flush_reason, 11);
+    assert_eq!(decoded[0].w11, 0xffff_ffff);
+    assert!(decoded[1].is_cmd_status());
+    assert_eq!(decoded[1].ring_id, 8);
+    assert_eq!(decoded[1].exec_status, 0);
+    assert!(!decoded[1].was_paused);
+    hwsch.write_aux_srng_tp(&mut io, new_aux_tp);
+    assert_eq!(io.last_write(0x0caa_f08c), Some(24));
 
     hwsch.setup_status_ring(&mut io, 0x4b97_0000, 0x800, 0x4b97_4000);
     assert_eq!(io.last_write(0x0caa_a220), Some(0x4b97_0000));
     assert_eq!(io.last_write(0x0caa_a224), Some(0x800));
     assert_eq!(io.last_write(0x0caa_a228), Some(0x0029_0014));
     assert_eq!(io.last_write(0x0caa_f080), Some(0));
+
+    // Verify TXPCU/PDG/TXDMA/RXPCU Stage C single-chain TX setup clears PDG COEX bit[3] & sets stock regs.
+    let txpcu = TxPcuController::new(WmacId::Wmac0);
+    io.preload(0x0ca8_0010, 0x0000_0008);
+    io.preload(0x0ca9_2008, 0x0000_0010);
+    txpcu.configure_ota_tx_single_chain(&mut io, true);
+    assert_eq!(io.last_write(0x0ca8_0010), Some(0x0000_6000));
+    assert_eq!(io.last_write(0x0ca8_0018), Some(0x0000_1838));
+    assert_eq!(io.last_write(0x0ca8_00e0), Some(0x0000_00ff));
+    assert_eq!(io.last_write(0x0ca8_3050), Some(0x0000_01f4));
+    assert_eq!(io.last_write(0x0ca8_c51c), Some(0x0001_ffff));
+    assert_eq!(io.last_write(0x0ca9_2008), Some(0x0000_0002));
+    assert_eq!(
+        io.last_write(0x0caa_a108).map(|v| v & 0x0007_0001),
+        Some(0x0007_0001)
+    );
+    assert_eq!(io.last_write(0x0caa_e020), Some(0x0000_0100));
+    assert_eq!(io.last_write(0x0cab_0060), Some(0x0000_0410));
+    assert_eq!(io.last_write(0x0cab_0064), Some(0x0025_e022));
+    assert_eq!(io.last_write(0x0ca8_f064), Some(0x0000_0f00));
+    assert_eq!(io.last_write(0x0ca8_f06c), Some(0x0000_0f00));
+    assert_eq!(io.last_write(0x0ca8_f108), Some(0x0020_4081));
+    assert_eq!(io.last_write(0x0ca8_c520), Some(0x000f_fffd));
 
     // Build exact cmd_type = 2 Beacon TX TLV chain.
     let mut tlv_buf = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
@@ -650,6 +849,132 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
         tlv_buf[0x47f],
     ]);
     assert_eq!(hdr_end, hw_tlv_header(0x183, 0, 0));
+    // Verify stock-aligned `WIFITX_FES_SETUP_E`, `WIFIPCU_PPDU_SETUP_INIT_E`, and
+    // `WIFIPDG_FES_SETUP_E` fields (`0.5tx9`).
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_le_bytes([
+            tlv_buf[off],
+            tlv_buf[off + 1],
+            tlv_buf[off + 2],
+            tlv_buf[off + 3],
+        ])
+    };
+    assert_eq!(read_u32(0x010), 0x00a8_0000); // num_users=1 << 23 | fes_ctrl=1 << 21 | ring8 << 16
+    assert_eq!(read_u32(0x014), 0x0000_0300);
+    // `0.5tx25`: `WIFITX_FES_SETUP_E` `word4 (+0x01c)` MUST have `bit[18] = 0` for non-TQM
+    // `cmd_type = 2` (`0x4b1abf48..0x4b1ac008`, `0x4b42e710[2] == 0`) so `TXDMA` fetches
+    // `TX_MSDU_LINK` over MXI instead of stalling on TQM (`+0x4040 = 0x0013`).
+    assert_eq!(read_u32(0x01c), 0x0000_0000);
+    assert_eq!(read_u32(0x020), 0x0000_4101);
+    assert_eq!(read_u32(0x044), 0xffff_ffff);
+    assert_eq!(read_u32(0x048), 0xffff_0000);
+    assert_eq!(read_u32(0x04c), 0xffff_ffff);
+    assert_eq!(read_u32(0x050), 0x0000_ffff);
+    assert_eq!(read_u32(0x054), 0x0000_0000);
+    assert_eq!(read_u32(0x058), 0x0001_0000);
+    assert_eq!(read_u32(0x05c), 0x0001_0000);
+    // Verify `0.5tx18`/`0.5tx24` BW20 DATA PPDU rate/power/chain-mask block (`+0x0e4..+0x0f0`, `+0x124`)
+    assert_eq!(read_u32(0x0e4), 0x8000_001e); // bit[31] (stock 0x4b1b02c8) | pkt_type=0 (11a) << 25 | chain_mask(0x0f) << 1
+    assert_eq!(read_u32(0x0e8), 1u32 | (40u32 << 3) | (0x0fu32 << 19));
+    assert_eq!(read_u32(0x0ec), (40u32 << 8) | (40u32 << 24));
+    assert_eq!(read_u32(0x0f0), 0x0fu32 << 8);
+    assert_eq!(read_u32(0x124), 0x0000_0030); // 11a OFDM 6M extra flags
+    assert_eq!(read_u32(0x17c), 0x0200_0500); // num_users=1 << 25 | bit[10] | bit[8] | no-ack
+    assert_eq!(read_u32(0x180), 0x0000_0040); // ppdu_allow_bw20 = bit[6] (`0x4b1b0300`)
+    assert_eq!(read_u32(0x194), (0x0fu32 << 24) | (40u32 << 8)); // nss=0 (bits[6:4])!
+    assert_eq!(read_u32(0x19c), 0x0000_1000);
+    assert_eq!(read_u32(0x1f0), 0x0000_02c0);
+    assert_eq!(read_u32(0x1f8), 0x0000_0001); // user_bitmap_lo = user 0
+                                              // Verify `0.5tx11`/`0.5tx18`/`0.5tx24` stock-aligned TX pipeline TLVs:
+                                              // - `WIFIPCU_PPDU_SETUP_START_E` (`+0x240 = 0x0020_0000`, `+0x250 = 0x0010_0000`,
+                                              //   `+0x25c = 0x0640_0001`, `+0x260 = 0x0003_0003` 6M OFDM)
+                                              // - `WIFIPCU_PPDU_SETUP_END_E` (`+0x2a8 = (1 << 6) | 1`, `num_users = 1`)
+                                              // - `WIFITX_MPDU_QUEUE_HEAD_E` (`+0x2b8 = ra_hi | (1 << 19)`)
+                                              // - `WIFITX_MPDU_START_E` (`+0x3c4 = paddr_hi`, `+0x3c8` has `mpdu_len<<4` + `seq<<18` + `bit[30]`,
+                                              //   `+0x3cc = 0`, `+0x3d0 = 1 << 16`)
+                                              // - `WIFITX_MPDU_QUEUE_EXT_E` (`+0x454 = seq_num`, `+0x458 = 1` mpdu_bitmap_lo)
+    assert_eq!(read_u32(0x208), 0xffff_ffff);
+    assert_eq!(read_u32(0x20c), 0x8002_ffff);
+    assert_eq!(read_u32(0x210), 0x5455_5274);
+    assert_eq!(read_u32(0x214), 0x0000_0070); // key_type = 7 (NO_CIPHER, stock 0x4b1ae2c4)
+    assert_eq!(read_u32(0x240), 0x0020_0000);
+    assert_eq!(read_u32(0x250), 0x0010_0000);
+    assert_eq!(read_u32(0x25c), 0x0640_0001);
+    assert_eq!(read_u32(0x260), 0x0003_0003);
+    assert_eq!(read_u32(0x270), 0x02a0_a487);
+    assert_eq!(read_u32(0x2a8), 0x0000_0041);
+    assert_eq!(read_u32(0x2ac), 0x0000_000c);
+    assert_eq!(read_u32(0x2b8), 0x0008_ffff);
+    assert_eq!(read_u32(0x318), hw_tlv_header(0x06d, 160, 0));
+    assert_eq!(read_u32(0x3b8), 0x0000_0000);
+    assert_eq!(
+        read_u32(0x3c0),
+        0x4b96_a000 + HWSCH_CMD_TYPE2_MSDU_LINK_OFF as u32
+    );
+    assert_eq!(read_u32(0x3c4), 0x0000_0000);
+    // `bits[2:0]` is `msdu_index = 0` (`msdu_0` at `TX_MSDU_LINK + 0x08`, stock `0x4b1a8f7c`)!
+    assert_eq!(read_u32(0x3c8) & 0x7, 0);
+    assert_eq!(
+        read_u32(0x3c8),
+        ((124u32 & 0x3fff) << 4) | ((42u32 & 0x0fff) << 18) | (1u32 << 30)
+    );
+    assert_eq!(read_u32(0x3cc), 0x0000_0000);
+    assert_eq!(read_u32(0x3d0), 1u32 << 16);
+    assert_eq!(read_u32(0x454), 42);
+    assert_eq!(read_u32(0x458), 0x0000_0001);
+    assert_eq!(read_u32(HWSCH_CMD_TYPE2_MSDU_LINK_OFF + 0x08), 0x4b96_0000);
+    assert_eq!(
+        read_u32(HWSCH_CMD_TYPE2_MSDU_LINK_OFF + 0x14),
+        (120u32 << 3) | (1u32 << 1)
+    );
+    assert_eq!(read_u32(HWSCH_CMD_TYPE2_MSDU_LINK_OFF + 0x18), 0x0000_0000);
+
+    // Verify `TxPcuController::configure_ota_tx_single_chain` & `read_tx_pipeline_xray` (`0.5tx11`/`0.5tx13`/`0.5tx26`).
+    let mut tx_io = MockRegIo::new();
+    tx_io.preload(0x0caa_7014, 0x0001_0000); // stale invalid CRYPTO bits[20:16]=1 must be replaced!
+    let txpcu = TxPcuController::new(WmacId::Wmac0);
+    txpcu.configure_ota_tx_single_chain(&mut tx_io, true);
+    assert_eq!(tx_io.last_write(0x0ca8_00d4), Some(0x00fa_c688));
+    assert_eq!(tx_io.last_write(0x0ca8_00e4), Some(0x01fa_c688));
+    assert_eq!(tx_io.last_write(0x0caa_7014), Some(0x010f_0000));
+    assert_eq!(tx_io.last_write(0x0ca8_9230), Some(0xc000_0280));
+    assert_eq!(tx_io.last_write(0x0ca8_925c), Some(0x0000_0003));
+    assert_eq!(tx_io.last_write(0x0ca8_926c), Some(0x0003_ffff));
+    assert_eq!(tx_io.last_write(0x0ca8_9278), Some(0x0000_7fff));
+    assert_eq!(tx_io.last_write(0x0ca8_f008), Some(0x0014_0038));
+    assert_eq!(tx_io.last_write(0x0ca9_e010), Some(0x0000_0000));
+    assert_eq!(tx_io.last_write(0x0caa_a26c), Some(0x0000_000f));
+    assert_eq!(tx_io.last_write(0x0ca8_f038), Some(0x0000_ffff));
+    assert_eq!(tx_io.last_write(0x0ca8_f050), Some(0x0b40_0000));
+    assert_eq!(tx_io.last_write(0x0ca8_fd24), Some(0x0000_0fa0));
+    assert_eq!(tx_io.last_write(0x0ca9_0db4), Some(0x0000_00ff));
+    assert_eq!(tx_io.last_write(0x0ca9_10b4), Some(0x0000_3000));
+    assert_eq!(tx_io.last_write(0x0caa_7084), Some(0x0000_ff07));
+    assert_eq!(tx_io.last_write(0x0caa_8018), Some(0x0000_55f0));
+    assert_eq!(tx_io.last_write(0x0caa_8060), Some(0x0027_1000));
+    assert_eq!(tx_io.last_write(0x0caa_1054), Some(0xffff_ffff));
+    assert_eq!(tx_io.last_write(0x0ca9_8054), Some(0xffff_ffff));
+    assert_eq!(tx_io.last_write(0x0ca9_8094), Some(1u32 << 8));
+    assert_eq!(tx_io.last_write(0x0cab_0060), Some(0x0000_0410));
+    assert_eq!(tx_io.last_write(0x0cab_0064), Some(0x0025_e022));
+    assert_eq!(tx_io.last_write(0x0cab_0068), Some(0x1adb_0000));
+    assert_eq!(tx_io.last_write(0x0cab_4000), Some(0x0000_7d00));
+    assert_eq!(tx_io.last_write(0x0cab_63f4), Some(0x0000_0001));
+
+    tx_io.preload(0x0ca8_1014, 0x0000_002a);
+    tx_io.preload(0x0ca8_4040, 0x0000_0007);
+    tx_io.preload(0x0ca9_1014, 0x0000_0105);
+    tx_io.preload(0x0ca9_f01c, 0x0000_0003);
+    tx_io.preload(0x0caa_8000, 0x0000_0011);
+    tx_io.preload(0x0ca9_1088, 0x0000_0022);
+    assert_eq!(
+        txpcu.read_tx_pipeline_xray(&tx_io),
+        (0x002a_0007, 0x0105_0003, 0x0011_0022)
+    );
+    tx_io.preload(0x0caa_e028, 0x0000_0014);
+    tx_io.preload(0x0caa_e054, 0x0000_0008);
+    assert_eq!(hwsch.read_debug_mux_xray(&mut tx_io), 0x1414_1408);
+    assert_eq!(tx_io.last_write(0x0caa_e020), Some(0x0000_0100));
 
     // Drain HWSCH status ring containing WIFISCH_CMD_STATUS_E (0x0c3, 12 B)
     let mut status_ring = [0u32; 32];
@@ -722,4 +1047,136 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
         diagnose_rxdma_local_pkt_reject(&hk_buf, 148),
         0x4094_0808 // reason=4, raw_len=148 (0x094), w_pkt=0x0808
     );
+}
+
+#[test]
+fn stage_d_dynamic_rxole_fp_data_routing_and_full_htt_sring_decode() {
+    use ath11k_wcss_hw::umac_lmac_hw::{
+        pdev_thermal, HttPpduStatsIndHeader, HttSringSetupParams, HttSringTarget,
+        MacAssocPeerRouter, UmacSringController, UmacSringTarget,
+    };
+
+    // 1. Dynamic peer-counted RXOLE FP Data routing (0 -> 1 -> 2 -> 1 -> 0).
+    let mut io = MockRegIo::new();
+    let rxpcu = RxPcuController::new(WmacId::Wmac2);
+    rxpcu.enable_nss_safe_fw_mgmt_rx(&mut io, 0x0f);
+    assert_eq!(
+        io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_DATA_RING_SEL_OFF)),
+        0xffff_ffff
+    );
+    assert!(!rxpcu.read_rxole_fp_data_routing_enabled(&io));
+
+    let mut router = MacAssocPeerRouter::new(WmacId::Wmac2);
+    assert!(router.on_peer_assoc(&mut io)); // 0 -> 1 enables FP Data (0x0000_30c3 -> Ring 0)
+    assert_eq!(router.assoc_peer_count(), 1);
+    assert!(router.is_fp_data_enabled());
+    assert!(rxpcu.read_rxole_fp_data_routing_enabled(&io));
+    assert_eq!(
+        io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_DATA_RING_SEL_OFF)),
+        !0x0000_30c3
+    );
+    assert_eq!(
+        io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_DATA_BUF_SEL_OFF)),
+        0x0000_0000
+    );
+    // Mgmt slots & CTRL DROP & host-owned REO/RXPCU filters remain completely intact!
+    assert_eq!(
+        io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_MGMT_RING_SEL0_OFF)),
+        RxPcuController::RXOLE_MGMT_RING_FW_WORD
+    );
+    assert_eq!(
+        io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_CTRL_RING_SEL0_OFF)),
+        0xffff_ffff
+    );
+    assert!(!io.was_written(rxpcu.wmac_reg(RxPcuController::RXPCU_TLV_EN0_WMAC_OFF)));
+
+    assert!(!router.on_peer_assoc(&mut io)); // 1 -> 2 stays enabled
+    assert_eq!(router.assoc_peer_count(), 2);
+    assert!(!router.on_peer_delete(&mut io)); // 2 -> 1 stays enabled
+    assert_eq!(router.assoc_peer_count(), 1);
+    assert!(rxpcu.read_rxole_fp_data_routing_enabled(&io));
+    assert!(router.on_peer_delete(&mut io)); // 1 -> 0 restores Mgmt-only DROP-all
+    assert_eq!(router.assoc_peer_count(), 0);
+    assert!(!router.is_fp_data_enabled());
+    assert!(!rxpcu.read_rxole_fp_data_routing_enabled(&io));
+    assert_eq!(
+        io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_RXOLE_DATA_RING_SEL_OFF)),
+        0xffff_ffff
+    );
+
+    // 2. Verify Linux `ath11k` `enum htt_srng_ring_type` + `enum htt_srng_ring_id` decode
+    //    never clobbers `RemotePktBuf` (`+0x00e0`) or `RXDMA0 +0x0208`.
+    assert_eq!(
+        RxdmaRingKind::from_htt_setup(1, 0),
+        Some(RxdmaRingKind::RemotePktBuf)
+    );
+    assert_eq!(
+        RxdmaRingKind::from_htt_setup(1, 1),
+        Some(RxdmaRingKind::MonitorStatus)
+    );
+    assert_eq!(
+        RxdmaRingKind::from_htt_setup(1, 2),
+        Some(RxdmaRingKind::MonitorPktBuf)
+    );
+    assert_eq!(
+        RxdmaRingKind::from_htt_setup(0, 4),
+        Some(RxdmaRingKind::MonitorDest)
+    );
+    assert_eq!(
+        RxdmaRingKind::from_htt_setup(0, 7),
+        Some(RxdmaRingKind::HostDest)
+    );
+
+    // 3. Verify full UMAC `SW2TCL1`, `REO2SW1`, `WBM2SW0` encode/parse + MMIO wiring.
+    let mut umac_io = MockRegIo::new();
+    umac_io.preload(ReoController::reg(reo_reg::GEN_ENABLE), 0x0000_000c);
+    let sw2tcl1_params = HttSringSetupParams {
+        pdev_id: 0,
+        ring_type: UmacSringTarget::HAL_TCL_DATA,
+        ring_id: 0,
+        base_paddr: 0x0000_0001_4b95_8000,
+        ring_size_dwords: 4096,
+        entry_size_dwords: 8,
+        ring_misc_cfg: 0x02,
+        head_off32_remote_paddr: 0x0000_0000_4b96_0100,
+        tail_off32_remote_paddr: 0x0000_0000_4b96_0108,
+        msi_paddr: 0,
+        msi_data: 0,
+        intr_timer_thres_us: 64,
+        intr_batch_cntr_thres: 8,
+        low_threshold: 32,
+        ring_misc_cfg_2: 0,
+    };
+    let wire = sw2tcl1_params.encode();
+    let decoded = HttSringSetupParams::parse(&wire).expect("roundtrip 52B SRING_SETUP");
+    assert_eq!(decoded, sw2tcl1_params);
+    assert_eq!(
+        decoded.resolve_target(),
+        Some(HttSringTarget::Umac(UmacSringTarget::Sw2Tcl(0)))
+    );
+    let mmio = UmacSringController
+        .setup_ring_from_htt(&mut umac_io, UmacSringTarget::Sw2Tcl(0), &decoded)
+        .expect("SW2TCL1 setup");
+    assert_eq!(mmio.r0_base_lsb_phys(), 0x0ca4_4510);
+    assert_eq!(umac_io.read32(0x0ca4_4510), 0x4b95_8000);
+    assert_eq!(umac_io.read32(0x0ca4_4514), 0x0010_0001);
+    assert_eq!(umac_io.read32(0x0ca4_4518), 8);
+    assert_eq!(umac_io.read32(0x0ca4_4524), 0x4b96_0108); // SRC TP writeback
+    assert_eq!(umac_io.read32(0x0ca4_4548), 32); // low_threshold
+
+    // 4. Verify HTT_T2H_MSG_TYPE_PPDU_STATS_IND (0x1d) and thermal safety helper.
+    let ppdu_hdr = HttPpduStatsIndHeader {
+        pdev_id: 2,
+        payload_size: 32,
+        ppdu_id: 0x1234_5678,
+        timestamp_us: 0x9abc_def0,
+    };
+    let raw_ppdu = ppdu_hdr.encode();
+    assert_eq!(HttPpduStatsIndHeader::parse(&raw_ppdu), Some(ppdu_hdr));
+    assert!(pdev_thermal::is_within_safe_tx_limit(
+        pdev_thermal::DEFAULT_BASELINE_TEMP_C
+    ));
+    assert!(!pdev_thermal::is_within_safe_tx_limit(
+        pdev_thermal::SAFE_TX_MAX_TEMP_C
+    ));
 }

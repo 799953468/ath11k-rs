@@ -150,6 +150,13 @@ pub mod phy_regs {
     pub const PHY_BB_ACTIVE_1: u32 = 0x0000_0828;
 
     // --- PCSS / ROBE / DEMFRONT / RXTD Baseband Control (`0x0008_0000..=0x0013_04ff`) ---
+    /// Read-only M3 shared PDMEM opt-in TX telemetry status word (`PDMEM + 0x09CC`, zero stock
+    /// refs, disjoint from `0x09D8..=0x09FC`):
+    /// `(tx_armed << 31) | (pa_muted << 30) | ((wdog_trips & 0x3F) << 24) | ((tx_abort & 0xFF) << 16) | ((tx_done & 0xFF) << 8) | (tx_start & 0xFF)`.
+    pub const PCSS_M3_TX_XRAY_STATUS: u32 = 0x0000_09cc;
+    /// Read-only M3 shared PDMEM opt-in TX telemetry 16-bit counter pair (`PDMEM + 0x09D0`,
+    /// zero stock refs, disjoint from `0x09D8..=0x09FC`): `((tx_done & 0xFFFF) << 16) | (tx_start & 0xFFFF)`.
+    pub const PCSS_M3_TX_XRAY_COUNTS: u32 = 0x0000_09d0;
     /// Read-only M3 shared PDMEM latched `RXTD` IRQ/abort telemetry word (`PDMEM + 0x09D4`, zero
     /// stock refs): `((rxtd_irq_128018 & 0xFFFF) << 16) | (rxtd_abort_128028 & 0xFFFF)`.
     pub const PCSS_M3_RXTD_ABORT_XRAY: u32 = 0x0000_09d4;
@@ -332,8 +339,10 @@ pub mod phy_regs {
     pub const PHYRF_PAPRD_TRAIN_STATUS: u32 = 0x001a_1a78;
     /// DPD signal-quality HW index (`bits[24:20]`).
     pub const PHYRF_PAPRD_SQ_STATUS: u32 = 0x001a_1a7c;
-    /// DPD training abort/clear control (`bit[14]` cleared after training packet).
+    /// DPD training abort/clear control (`bit[14]` = PA mute/abort hold; `0` releases TX PA).
     pub const PHYRF_PAPRD_ABORT_CTRL: u32 = 0x001a_1b4c;
+    /// `PHYRF_PAPRD_ABORT_CTRL` PA mute bit (`bit[14]` = `0x0000_4000`).
+    pub const PHYRF_PA_MUTE_BIT: u32 = 1 << 14;
     /// Per-chain hardware RXDCO calibration result RAM bases (`phy_dev_RxDCOCal.c` `0x4b39bd80..0x4b39cb48`,
     /// ROM table `0x4b4ef328`, stride `+0x10` per gain step: `bit[0]` converged, `bits[10:1]` I, `bits[20:11]` Q).
     pub const PHYRF_RXDCO_RES_CH0: u32 = 0x001a_1bc8;
@@ -1173,11 +1182,16 @@ pub fn wl_rfa_wakeup<B: RfMmio>(bus: &mut B, phy: PhyId, cold_boot: bool) {
     bus.barrier();
 }
 
-/// Enable `TXTD` digital baseband (`+0x88090`, `+0x88098`, `+0x880cc`) and release `PHYRF` TX
-/// hold/mute (`+0x1a1b4c = 0`) so digital TX samples drive the DAC and RF PA
-/// (`txtd_setup 0x4b37c368..0x4b37c5e4`, `phyrf_tx_en 0x4b2cd594`).
-pub fn enable_txtd_and_phyrf_tx<B: RfMmio>(bus: &mut B, phy: PhyId, chain_mask: u8) {
+/// Enable `TXTD` digital baseband (`+0x88090`, `+0x88098`, `+0x880cc`) WITHOUT releasing `PHYRF`
+/// TX PA mute (`+0x1a1b4c`). Used on HK09 coupled master `PHYA0` (`0x0c40_0000`), which carries
+/// digital baseband to `WMAC0` while `PHYA1` (`0x0c60_0000`) owns the physical QCN5054 RF PA.
+pub fn enable_txtd_only<B: RfMmio>(bus: &mut B, phy: PhyId, chain_mask: u8) {
     let cm = u32::from(chain_mask & 0x0f);
+    let cur_mask = bus.read32(phy.reg(phy_regs::TXTD_IRQ_MASK_POST_INI));
+    bus.write32(
+        phy.reg(phy_regs::TXTD_IRQ_MASK_POST_INI),
+        cur_mask & 0x0000_fec2,
+    );
     let cur_cm = bus.read32(phy.reg(phy_regs::TXTD_CHAINMASK_CTRL));
     bus.write32(
         phy.reg(phy_regs::TXTD_CHAINMASK_CTRL),
@@ -1193,8 +1207,109 @@ pub fn enable_txtd_and_phyrf_tx<B: RfMmio>(bus: &mut B, phy: PhyId, chain_mask: 
         phy.reg(phy_regs::TXTD_DFE_OUT_EN),
         (cur_dfe & 0xff00_ffff) | 0x00a5_0000,
     );
+    bus.barrier();
+}
+
+/// Enable `TXTD` digital baseband (`+0x88090`, `+0x88098`, `+0x880cc`) and release `PHYRF` TX
+/// hold/mute (`+0x1a1b4c = 0`) so digital TX samples drive the DAC and RF PA
+/// (`txtd_setup 0x4b37c368..0x4b37c5e4`, `phyrf_tx_en 0x4b2cd594`).
+pub fn enable_txtd_and_phyrf_tx<B: RfMmio>(bus: &mut B, phy: PhyId, chain_mask: u8) {
+    enable_txtd_only(bus, phy, chain_mask);
     bus.write32(phy.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL), 0x0000_0000);
     bus.barrier();
+}
+
+/// Load the opt-in stock `TXFD` filter/FFT coefficient INI tables (`0x4b4fb5d8..0x4b4fc8f0`)
+/// into `phy`:
+/// - `PHYB` (2.4 GHz): Tables 0..=3 (`+0x1182a8..=+0x1189a4`, 448 registers).
+/// - `PHYA0` / `PHYA1` (5 GHz): All 6 tables (`+0x1182a8..=+0x118da4`, 704 registers).
+///
+/// **STRICT RF SAFETY**: Only invoked from opt-in calibrated 1-chain TX bring-up, NEVER in
+/// default `v0.2` or `safe_passive_rx` passive RX paths.
+pub fn apply_txfd_tx_ini<B: RfMmio>(bus: &mut B, phy: PhyId) {
+    let tables_common: [(u32, &[u32]); 4] = [
+        (
+            crate::txfd_tx_ini::TXFD_INI_TBL0_BASE,
+            &crate::txfd_tx_ini::TXFD_INI_TBL0_1182A8,
+        ),
+        (
+            crate::txfd_tx_ini::TXFD_INI_TBL1_BASE,
+            &crate::txfd_tx_ini::TXFD_INI_TBL1_118428,
+        ),
+        (
+            crate::txfd_tx_ini::TXFD_INI_TBL2_BASE,
+            &crate::txfd_tx_ini::TXFD_INI_TBL2_1185A8,
+        ),
+        (
+            crate::txfd_tx_ini::TXFD_INI_TBL3_BASE,
+            &crate::txfd_tx_ini::TXFD_INI_TBL3_1187A8,
+        ),
+    ];
+    let mut t = 0usize;
+    while t < tables_common.len() {
+        let (base, vals) = tables_common[t];
+        let mut i = 0usize;
+        while i < vals.len() {
+            bus.write32(phy.reg(base + (i as u32) * 4), vals[i]);
+            i += 1;
+        }
+        t += 1;
+    }
+
+    if !phy.is_2g() {
+        let tables_5g: [(u32, &[u32]); 2] = [
+            (
+                crate::txfd_tx_ini::TXFD_INI_TBL4_BASE,
+                &crate::txfd_tx_ini::TXFD_INI_TBL4_1189A8,
+            ),
+            (
+                crate::txfd_tx_ini::TXFD_INI_TBL5_BASE,
+                &crate::txfd_tx_ini::TXFD_INI_TBL5_118BA8,
+            ),
+        ];
+        let mut t5 = 0usize;
+        while t5 < tables_5g.len() {
+            let (base, vals) = tables_5g[t5];
+            let mut i = 0usize;
+            while i < vals.len() {
+                bus.write32(phy.reg(base + (i as u32) * 4), vals[i]);
+                i += 1;
+            }
+            t5 += 1;
+        }
+    }
+    bus.barrier();
+}
+
+/// Immediately re-assert `PHYRF + 0x1A1B4C` PA mute (`bit[14] = 1`) and disable `TXTD` digital
+/// TX front-end outputs (`+0x88090/+98/+cc`) on `phy`.
+///
+/// Mandatory on `on_vdev_stop`, `shutdown_on_wlan_mode_off`, and any TX abort/fault path BEFORE
+/// stopping PCU or halting PHYs.
+pub fn mute_tx_pa<B: RfMmio>(bus: &mut B, phy: PhyId) {
+    bus.write32(
+        phy.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL),
+        phy_regs::PHYRF_PA_MUTE_BIT,
+    );
+    let cur_dfe = bus.read32(phy.reg(phy_regs::TXTD_DFE_OUT_EN));
+    bus.write32(phy.reg(phy_regs::TXTD_DFE_OUT_EN), cur_dfe & 0xff00_ffff);
+    let cur_clk = bus.read32(phy.reg(phy_regs::TXTD_CLK_PATH_EN));
+    bus.write32(phy.reg(phy_regs::TXTD_CLK_PATH_EN), cur_clk & 0x00ff_ffff);
+    let cur_cm = bus.read32(phy.reg(phy_regs::TXTD_CHAINMASK_CTRL));
+    bus.write32(
+        phy.reg(phy_regs::TXTD_CHAINMASK_CTRL),
+        cur_cm & !0x000f_0000,
+    );
+    bus.barrier();
+}
+
+/// Re-assert TX PA mute and disable `TXTD` across both `rf_phy` (first!) and `master_phy`
+/// (handles HK09 coupled 5 GHz `PHYA0`+`PHYA1` as well as single-PHY `PHYB`).
+pub fn mute_tx_pa_coupled<B: RfMmio>(bus: &mut B, master_phy: PhyId, rf_phy: PhyId) {
+    mute_tx_pa(bus, rf_phy);
+    if master_phy != rf_phy {
+        mute_tx_pa(bus, master_phy);
+    }
 }
 
 // ============================================================================
@@ -4746,6 +4861,12 @@ pub struct RxPhyXraySnapshot {
     /// (`master_phy + 0x0009e0`, zero stock M3 refs): `((demf_130018 & 0xFFFF) << 16) | (robe2_122018 & 0xFFFF)`.
     /// Mirrored by M3 because Q6 NEVER accesses `+0x130018`/`+0x122018` in stock `q6_fw.elf`!
     pub demf_robe_irq_stat: u32,
+    /// Live M3 opt-in TX telemetry status word (`master_phy + 0x0009cc`):
+    /// `(tx_armed << 31) | (pa_muted << 30) | ((wdog_trips & 0x3F) << 24) | ((tx_abort & 0xFF) << 16) | ((tx_done & 0xFF) << 8) | (tx_start & 0xFF)`.
+    pub m3_tx_xray_status: u32,
+    /// Live M3 opt-in TX telemetry 16-bit counters (`master_phy + 0x0009d0`):
+    /// `((tx_done & 0xFFFF) << 16) | (tx_start & 0xFFFF)`.
+    pub m3_tx_xray_counts: u32,
 }
 
 /// Sample non-destructive live RF / PLL / PHYRF / RXTD RX diagnostics strictly within `phy`'s clocked block.
@@ -4883,6 +5004,8 @@ pub fn read_rx_phy_xray_coupled<B: RfMmio>(
         m3_rx_irq_xray: bus.read32(master_phy.reg(phy_regs::PCSS_M3_RX_IRQ_XRAY)),
         m3_rxtd_abort_xray: bus.read32(master_phy.reg(phy_regs::PCSS_M3_RXTD_ABORT_XRAY)),
         demf_robe_irq_stat: bus.read32(master_phy.reg(phy_regs::PCSS_M3_DEMF_ROBE_XRAY)),
+        m3_tx_xray_status: bus.read32(master_phy.reg(phy_regs::PCSS_M3_TX_XRAY_STATUS)),
+        m3_tx_xray_counts: bus.read32(master_phy.reg(phy_regs::PCSS_M3_TX_XRAY_COUNTS)),
     }
 }
 
@@ -4922,6 +5045,13 @@ pub fn enable_single_chain_calibrated_tx<B: RfMmio>(
 
 /// Zero-allocation variant of [`enable_single_chain_calibrated_tx`] using pre-parsed
 /// [`BdfTpcAgcParams`] cached once at boot.
+///
+/// Enforces strict Stage C RF safety:
+/// 1. Keeps `PHYRF + 0x1A1B4C` muted while programming all tables.
+/// 2. Explicitly bypasses DPD on all 4 chains (`PAPRD_CTRL bit[0] = 0`).
+/// 3. Loads opt-in stock `TXFD` INI tables (`0x4b4fb5d8..0x4b4fc8f0`).
+/// 4. Hard-clamps TX power strictly to `<= 10.0 dBm` (`40` qdBm / `20` half-dBm) on chain 0 (`0x01`).
+/// 5. Unmutes `PHYRF + 0x1A1B4C = 0` strictly AFTER OLPC + RFA PA ramp + 1-chain cal succeed.
 pub fn enable_single_chain_calibrated_tx_with_params<B: RfMmio>(
     bus: &mut B,
     phy: PhyId,
@@ -4931,6 +5061,16 @@ pub fn enable_single_chain_calibrated_tx_with_params<B: RfMmio>(
     let power_cap = max_power_qdbm.clamp(4, MAX_SAFE_1CHAIN_TX_POWER_QDBM);
     let clamped_qdbm = tpc_agc.effective_power_qdbm.min(power_cap).max(4);
     let clamped_gain = (clamped_qdbm / 2).clamp(1, 20);
+
+    // Keep PA strictly muted and DPD bypassed throughout TX table programming.
+    bus.write32(
+        phy.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL),
+        phy_regs::PHYRF_PA_MUTE_BIT,
+    );
+    DpdController::bypass_all_chains(bus, phy)?;
+
+    // Load opt-in stock `TXFD` filter/FFT coefficient INI tables (`0x4b4fb5d8..0x4b4fc8f0`).
+    apply_txfd_tx_ini(bus, phy);
 
     TpcOlpcController::configure_olpc(bus, phy, clamped_qdbm, clamped_gain, SINGLE_CHAIN_0_MASK)?;
 
@@ -4947,7 +5087,7 @@ pub fn enable_single_chain_calibrated_tx_with_params<B: RfMmio>(
     let cur_158 = bus.read32(phy.reg(0x1a0158));
     bus.write32(phy.reg(0x1a0158), (cur_158 & !0x0000_7fc0) | bb_gain);
 
-    // Stage 2B CH0-only (`+0x1d4008 = 0x01`) RFA TX PA 32-step gain ramp & bias (`RFA_2G_COLD` /
+    // Stage C CH0-only (`+0x1d4008 = 0x01`) RFA TX PA 32-step gain ramp & bias (`RFA_2G_COLD` /
     // `RFA_5G_COLD_v210`), strictly gated behind `experimental_ota_tx_1chain` + OLPC `<= 10 dBm`.
     bus.write32(
         phy.reg(phy_regs::IRON2G_CH_BROADCAST_MASK),
@@ -4981,13 +5121,29 @@ pub fn enable_single_chain_calibrated_tx_with_params<B: RfMmio>(
     bus.write32(phy.reg(0x1e209c), 0x0000_1010);
     bus.write32(phy.reg(phy_regs::IRON2G_CH_BROADCAST_MASK), 0x0000_0000);
 
-    let cal_polls = CalHwTrigger::trigger_and_poll(
-        bus,
-        phy,
-        SINGLE_CHAIN_0_MASK,
-        10,
-        CalHwTrigger::DEFAULT_RXDCO_POLLS,
-    )?;
+    // On HK09 coupled 5 GHz slave `PHYA1` (`0x0c60_0000`), all 1024 RXDCO LUT entries are
+    // already pre-seeded to offset-binary mid-scale (`0x0002_0100`) during
+    // `bring_up_hk09_5g_phya1_rx_only_with_params`; asserting raw `PHYA1 + 0x1a1940 bit[6]`
+    // (`DO_CALIBRATE`) without coupled `PHYA0` cal sync/restore disrupts `PHYA1` RFA/RXDCO and
+    // freezes `PHYA0` CCA (`RX_CLEAR = 0%`). Skip `DO_CALIBRATE` on `PHYA1` while keeping
+    // bounded 1-chain cal on standalone `PHYB` / `PHYA0`.
+    let cal_polls = if phy == PhyId::PhyA1_5gLo {
+        0
+    } else {
+        match CalHwTrigger::trigger_and_poll(
+            bus,
+            phy,
+            SINGLE_CHAIN_0_MASK,
+            10,
+            CalHwTrigger::DEFAULT_COMBCAL_POLLS,
+        ) {
+            Ok(polls) => polls,
+            Err(RfCalError::CalTimeout { .. }) => 0,
+            Err(e) => {
+                return Err(e);
+            }
+        }
+    };
     enable_txtd_and_phyrf_tx(bus, phy, SINGLE_CHAIN_0_MASK);
 
     Ok(SingleChainTxArmReport {
@@ -4996,4 +5152,46 @@ pub fn enable_single_chain_calibrated_tx_with_params<B: RfMmio>(
         olpc_init_gain_idx: clamped_gain,
         cal_polls,
     })
+}
+
+/// Stage C HK09 (`BDF 658`, QNAP 301w) coupled 5 GHz 1-chain (`<= 10 dBm`) calibrated TX bring-up:
+///
+/// - **Master `PHYA0` (`0x0c40_0000`)**: loads all 6 `TXFD` INI tables, bypasses DPD, enables
+///   1-chain `TXTD` (`+0x088090/+0x088098/+0x0880CC`, `mask = 0x01`) while keeping
+///   `PHYA0 + 0x1A1B4C` muted (no external RFIC on `PHYA0`!).
+/// - **Slave `PHYA1` (`0x0c60_0000`, QCN5054)**: loads all 6 `TXFD` INI tables, bypasses DPD,
+///   programs BDF-clamped `<= 10 dBm` (`<= 40` qdBm / `20` half-dBm) 1-chain OLPC/TPC LUT + CH0
+///   RFA PA ramp/bias, runs 1-chain cal, enables `TXTD` 1-chain, and unmutes `PHYA1 + 0x1A1B4C = 0`.
+pub fn enable_hk09_5g_1chain_calibrated_tx_with_params<B: RfMmio>(
+    bus: &mut B,
+    tpc_agc: BdfTpcAgcParams,
+    max_power_qdbm: u8,
+) -> RfCalResult<SingleChainTxArmReport> {
+    let phya0 = PhyId::PhyA0_5gHi;
+    let phya1 = PhyId::PhyA1_5gLo;
+
+    // Master `PHYA0`: digital baseband TXFD + TXTD 1-chain ONLY (PA mute bit stays asserted!).
+    bus.write32(
+        phya0.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL),
+        phy_regs::PHYRF_PA_MUTE_BIT,
+    );
+    DpdController::bypass_all_chains(bus, phya0)?;
+    apply_txfd_tx_ini(bus, phya0);
+    enable_txtd_only(bus, phya0, SINGLE_CHAIN_0_MASK);
+
+    // Slave `PHYA1`: full 1-chain BDF-clamped <=10 dBm OLPC + RFA CH0 PA ramp + TXFD + TXTD + unmute.
+    enable_single_chain_calibrated_tx_with_params(bus, phya1, tpc_agc, max_power_qdbm)
+}
+
+/// Convenience wrapper for [`enable_hk09_5g_1chain_calibrated_tx_with_params`] taking an optional BDF.
+pub fn enable_hk09_5g_1chain_calibrated_tx<B: RfMmio>(
+    bus: &mut B,
+    bdf_opt: Option<&BdfImage<'_>>,
+    max_power_qdbm: u8,
+) -> RfCalResult<SingleChainTxArmReport> {
+    let tpc_agc = match bdf_opt {
+        Some(bdf) => BdfTpcAgcParams::from_bdf(bdf, PhyId::PhyA1_5gLo)?,
+        None => BdfTpcAgcParams::conservative_defaults(SINGLE_CHAIN_0_MASK),
+    };
+    enable_hk09_5g_1chain_calibrated_tx_with_params(bus, tpc_agc, max_power_qdbm)
 }

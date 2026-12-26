@@ -596,7 +596,7 @@ fn soak_100k_hwsch_cmd_and_status_tlv_ring_wraparound() {
     let mut bus = WcssSimBus::new();
     let hwsch = HwschController::new(WmacId::Wmac0);
     hwsch
-        .setup_cmd_ring(&mut bus, 8, 0x4b95_d000, CMD_RING_ENTRIES, 1)
+        .setup_cmd_ring(&mut bus, 8, 0x4b95_d000, CMD_RING_ENTRIES, 0)
         .expect("setup cmd ring");
     hwsch.setup_status_ring(
         &mut bus,

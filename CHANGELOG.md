@@ -5,6 +5,10 @@ All notable changes to `ath11k-rs` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Unified Stage B (`0.4rx53`) + Opt-In Stage C (`0.5tx26`) + Stage D Data-Plane Architecture**:
+  - **Stage B Dual-Band Passive RX (`0.4rx53`, Zero-PA)**: Upgraded 2.4 GHz CCK streaming to **34 live neighbor BSSs** (`0 FCS err`, `ΔQ6_heap = 0`, `28–31°C`), fixed `HT_SCAN -22`, kept 5 GHz 160 MHz (`PHYA0+PHYA1`/`WMAC0`) unfrozen with live `IRQ 27`/`IRQ 170` OFDM detection (`DEMF_ERR_28 = 0x00`), zero-read `DEMFRONT` fast paths, 8-byte QWORD DMA alignment guards, and clean `0× invalid msdu_id` `dmesg`.
+  - **Opt-In Stage C 1-Chain `<= 10 dBm` TX (`-StageCTx1Chain`, `0.5tx26`)**: Added `crates/ath11k-wcss-hw/src/txfd_tx_ini.rs`, `HWSCH`/`PDG`/`TXPCU`/`TXDMA`/`TXOLE`/`CRYPTO` LMAC TX setup, M3 `ota_tx_1chain` (`PCSS_DMAC0`, 2 ms `DUALTIMER0` PA-mute watchdog, PA re-mute on stop/shutdown, strict 1-chain `0x01` + `<= 10 dBm` + DPD bypass), and live TXDMA/MXI/TXOLE hardware X-rays verified ice-cold (`28.9–32.4°C`, `ΔQ6_heap = 0`) on QNAP 301w.
+  - **Stage D Data Plane & Security**: Added `RXOLE` dynamic `FP` routing, `TCL`/`TQM`/`REO`/`WBM`/`CRYPTO` plumbing, `HTT_H2T_PPDU_STATS_CFG`, `WMI_MGMT_TX_COMPLETION_EVENTID`, and `crates/ath11k-sim/tests/dataplane_stage_d.rs`.
 - **GNU Toolchain Default (`rust-toolchain.toml`)**: Switched Windows host compilation to `stable-x86_64-pc-windows-gnu` (`rustc 1.101.0`, bundled `rust-mingw`, no MSVC dependency).
 - **End-to-End 2.4 GHz Over-the-Air 802.11b RX into Linux `ath11k` / `mac80211` / `hostapd` (`0.4rx10h`, QNAP 301w IPQ8074 hw2.0)**:
   - All 3 Rust Cortex-M3 PCSS cores (`PHYA0`, `PHYA1`, `PHYB`) booting and completing `WMAC <-> M3 (NVIC IRQ 152) <-> PHY` `PHY_ON` handshakes.
