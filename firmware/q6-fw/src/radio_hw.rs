@@ -382,7 +382,7 @@ mod ipq8074_impl {
         );
     }
 
-    pub fn on_vdev_up(pdev_id: u32, mac_addr: [u8; 6], bssid: [u8; 6]) {
+    pub fn on_vdev_up(pdev_id: u32, mac_addr: [u8; 6], bssid: [u8; 6], _is_ap: bool) {
         let wmac = pdev_to_wmac(pdev_id);
         let mut io = PhysMmio;
         let rxpcu = RxPcuController::new(wmac);
@@ -1008,6 +1008,8 @@ mod ipq8074_impl {
         bdf_base: u32,
         bdf_len: usize,
         bdf_params: [rf_cal::BdfTpcAgcParams; 2],
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        tx_glut_2g: Option<rf_cal::TxGlut2g>,
         rf_a0_id: u32,
         rf_b_id: u32,
         vdev_start_mask: u32,
@@ -1034,6 +1036,8 @@ mod ipq8074_impl {
                     rf_cal::BdfTpcAgcParams::conservative_defaults(0x0f),
                     rf_cal::BdfTpcAgcParams::conservative_defaults(0x0f),
                 ],
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                tx_glut_2g: None,
                 rf_a0_id: rf_cal::RFA_CHIP_ID_FAULT_SENTINEL,
                 rf_b_id: rf_cal::RFA_CHIP_ID_FAULT_SENTINEL,
                 vdev_start_mask: 0,
@@ -1910,11 +1914,15 @@ mod ipq8074_impl {
                 }
             }
         } else {
-            match rf_cal::enable_single_chain_calibrated_tx_with_params(
+            // SAFETY: Mission init finishes before WMI can arm a vdev.
+            let state = unsafe { &*RADIO_STATE.0.get() };
+            let calibration = state.tx_glut_2g.as_ref().map(|curve| (curve, chan_freq));
+            match rf_cal::enable_single_chain_tx_with_glut(
                 &mut rf_bus,
                 rf_phy,
                 cached_params,
                 rf_cal::MAX_SAFE_1CHAIN_TX_POWER_QDBM,
+                calibration,
             ) {
                 Ok(r) => r,
                 Err(_) => {
@@ -2102,7 +2110,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx80 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx92 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx124 m3=a0:");
         #[cfg(all(
@@ -2240,17 +2248,25 @@ mod ipq8074_impl {
         // Parse BDF ONCE at Mission-Mode boot and cache fixed-size `BdfTpcAgcParams` for both PHYs
         // so subsequent `WMI_VDEV_START` / channel-switch / TX-arm calls perform ZERO heap allocs.
         let phy_5g = pdev_to_phy(1);
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        let mut tx_glut_2g = None;
         let (bdf_params_a0, bdf_params_b) = if bdf_base != 0 && bdf_len > 0 {
             // SAFETY: `bdf_base` (`0x4b0c_0000`) is the QMI-allocated BDF DDR region mapped 1:1.
             let bdf_slice =
                 unsafe { slice::from_raw_parts(bdf_base as usize as *const u8, bdf_len) };
             match BdfImage::parse(bdf_slice) {
-                Ok(bdf) => (
-                    rf_cal::BdfTpcAgcParams::from_bdf(&bdf, phy_5g)
-                        .unwrap_or_else(|_| rf_cal::BdfTpcAgcParams::conservative_defaults(0x0f)),
-                    rf_cal::BdfTpcAgcParams::from_bdf(&bdf, PhyId::PhyB_2g)
-                        .unwrap_or_else(|_| rf_cal::BdfTpcAgcParams::conservative_defaults(0x0f)),
-                ),
+                Ok(bdf) => {
+                    #[cfg(feature = "experimental_ota_tx_1chain")]
+                    {
+                        tx_glut_2g = rf_cal::TxGlut2g::from_bdf(&bdf);
+                    }
+                    (
+                        rf_cal::BdfTpcAgcParams::from_bdf(&bdf, phy_5g)
+                            .unwrap_or_else(|_| rf_cal::BdfTpcAgcParams::conservative_defaults(0x0f)),
+                        rf_cal::BdfTpcAgcParams::from_bdf(&bdf, PhyId::PhyB_2g)
+                            .unwrap_or_else(|_| rf_cal::BdfTpcAgcParams::conservative_defaults(0x0f)),
+                    )
+                }
                 Err(_) => (
                     rf_cal::BdfTpcAgcParams::conservative_defaults(0x0f),
                     rf_cal::BdfTpcAgcParams::conservative_defaults(0x0f),
@@ -2263,12 +2279,37 @@ mod ipq8074_impl {
             )
         };
 
+        // ath11k places the per-unit calibration image in the second half
+        // of the IPQ8074 QMI board-data mapping.
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        if bdf_addr == u64::from(DEFAULT_BDF_DDR_BASE)
+            && bdf_size as usize >= 2 * IPQ8074_BDF_SIZE
+        {
+            // SAFETY: Both images fit in the fixed 256 KiB QMI allocation above.
+            let calibration = unsafe {
+                slice::from_raw_parts(
+                    (bdf_base as usize + IPQ8074_BDF_SIZE) as *const u8,
+                    IPQ8074_BDF_SIZE,
+                )
+            };
+            if let Some(factory) = BdfImage::parse(calibration)
+                .ok()
+                .and_then(|image| rf_cal::TxGlut2g::from_bdf(&image))
+            {
+                tx_glut_2g = Some(factory);
+            }
+        }
+
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
             let g = &mut *RADIO_STATE.0.get();
             g.bdf_base = bdf_base;
             g.bdf_len = bdf_len;
             g.bdf_params = [bdf_params_a0, bdf_params_b];
+            #[cfg(feature = "experimental_ota_tx_1chain")]
+            {
+                g.tx_glut_2g = tx_glut_2g;
+            }
             g.rf_a0_id = raw_a0;
             g.rf_b_id = raw_b;
             g.mission_hw_ready = true;
@@ -2537,7 +2578,7 @@ mod ipq8074_impl {
     /// inside `0x4b96_0100..=0x4b97_1fff` and unpause `RXPCU` via `enable_nss_safe_fw_mgmt_rx`
     /// (preserving host `+0x15060`). Under `experimental_ota_tx_1chain`, also arms single-chain
     /// (`chain 0`) `<= 10 dBm` BDF-calibrated TX.
-    pub fn on_vdev_up(pdev_id: u32, mac_addr: [u8; 6], bssid: [u8; 6]) {
+    pub fn on_vdev_up(pdev_id: u32, mac_addr: [u8; 6], bssid: [u8; 6], is_ap: bool) {
         let mac_idx = pdev_to_mac_idx(pdev_id);
         let wmac = pdev_to_wmac(pdev_id);
         let mut io = PhysMmio;
@@ -2570,6 +2611,7 @@ mod ipq8074_impl {
         //    BEFORE arming/resetting the 4 FW-owned `RXDMA0` SRNG rings so warm reload never leaves
         //    `RXDMA0` wedged or clears `+0x063c8` after `arm_fw_local_rxdma`!
         rxpcu.set_mac_and_bssid(&mut io, mac_addr, bssid);
+        rxpcu.set_ap_mode(&mut io, is_ap && cfg!(feature = "experimental_ota_tx_1chain"));
         rxpcu.enable_nss_safe_fw_mgmt_rx(&mut io, 0x0f);
         // Preserve dynamic RXOLE FP Data routing state (0 peers -> Mgmt-only DROP-all;
         // An associated STA can receive data through SW buffers and RXDMA2REO.
@@ -2673,6 +2715,8 @@ mod ipq8074_impl {
             }
         }
         let rxpcu = RxPcuController::new(wmac);
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        rxpcu.set_ap_mode(&mut io, false);
         io.rmw_keep(
             rxpcu.wmac_reg(RxPcuController::RXPCU_PAUSE_WMAC_OFF),
             !(1u32 << 15),
@@ -4947,7 +4991,7 @@ mod ipq8074_impl {
         );
     }
 
-    pub fn on_vdev_up(pdev_id: u32, mac_addr: [u8; 6], bssid: [u8; 6]) {
+    pub fn on_vdev_up(pdev_id: u32, mac_addr: [u8; 6], bssid: [u8; 6], _is_ap: bool) {
         let wmac = pdev_to_wmac(pdev_id);
         let mac_idx = pdev_to_mac_idx(pdev_id);
 
@@ -5546,13 +5590,14 @@ pub fn on_vdev_start_traced<F: FnMut(u32)>(
     }
 }
 
-pub fn on_vdev_up(pdev_id: u32, mac_addr: [u8; 6], bssid: [u8; 6]) {
+pub fn on_vdev_up(pdev_id: u32, mac_addr: [u8; 6], bssid: [u8; 6], is_ap: bool) {
     #[cfg(feature = "ipq8074")]
     {
-        ipq8074_impl::on_vdev_up(pdev_id, mac_addr, bssid);
+        ipq8074_impl::on_vdev_up(pdev_id, mac_addr, bssid, is_ap);
     }
     #[cfg(feature = "ipq6018")]
     {
+        let _ = is_ap;
         ipq6018_impl::on_vdev_up(pdev_id, mac_addr, bssid);
     }
 }

@@ -3452,12 +3452,15 @@ impl RxPcuController {
     pub const WMAC_RXDMA0_THRESH_6190_OFF: u32 = 0x06190;
     pub const WMAC_RXDMA0_WDOG_LIMIT_OFF: u32 = 0x0647c;
     pub const WMAC_MCMN_FLUSH_STAT_904C_OFF: u32 = 0x0904c;
-    pub const WMAC_MCMN_PRI_MAC_LO_OFF: u32 = 0x09218;
-    pub const WMAC_MCMN_PRI_MAC_HI_OFF: u32 = 0x0921c;
+    pub const WMAC_MCMN_STA_LO_OFF: u32 = 0x0920c;
+    pub const WMAC_MCMN_STA_HI_OFF: u32 = 0x09210;
+    pub const MCMN_STA_AP: u32 = 1 << 16;
+    pub const WMAC_MCMN_BSSID_LO_OFF: u32 = 0x09218;
+    pub const WMAC_MCMN_BSSID_HI_OFF: u32 = 0x0921c;
     pub const WMAC_MCMN_CFG_9230_OFF: u32 = 0x09230;
     pub const WMAC_MCMN_PROMISC_928C_OFF: u32 = 0x0928c;
-    pub const WMAC_RXPCU_PRI_MAC_LO_OFF: u32 = 0x0c050;
-    pub const WMAC_RXPCU_PRI_MAC_HI_OFF: u32 = 0x0c054;
+    pub const WMAC_RXPCU_ADDR4_MASK_LO_OFF: u32 = 0x0c050;
+    pub const WMAC_RXPCU_ADDR4_MASK_HI_OFF: u32 = 0x0c054;
     pub const WMAC_RXPCU_CFG_094_OFF: u32 = 0x0c094;
     pub const WMAC_RXPCU_CFG_0C4_OFF: u32 = 0x0c0c4;
     pub const WMAC_RXPCU_CFG_0E0_OFF: u32 = 0x0c0e0;
@@ -3479,10 +3482,6 @@ impl RxPcuController {
     /// Verified stock WMAC MIB / RXPCU / MCMN diagnostic readback & control offsets
     /// (`whal_mib_get_cycle_counts 0x4b1a323c..0x4b1a337c`, `0x4b27ec1c..0x4b27ec74`,
     /// `whal_recv.c:startPcuReceive 0x4b19d024..0x4b19dba8`, `0x4b1c0138..0x4b1c0220`).
-    /// `WMAC + 0x0920c`: MCMN RX abort control (`= 0` in `startPcuReceive` `0x4b19da94`).
-    pub const MCMN_RX_ABORT_CTRL_WMAC_OFF: u32 = 0x0920c;
-    /// `WMAC + 0x09210`: MCMN RX abort mask (`&= 0x000f_0000` in `startPcuReceive` `0x4b19daa4`).
-    pub const MCMN_RX_ABORT_MASK_WMAC_OFF: u32 = 0x09210;
     /// `WMAC + 0x09288`: MCMN PHY_ON / RXPCU / AMPI ready status (`bitsset(val, 0x0ba0)` / `0x0300` in `0x4b19cd98`/`0x4b19d298`).
     pub const MCMN_PHY_ON_STATUS_WMAC_OFF: u32 = 0x09288;
     /// `WMAC + 0x0a220`: WMAC -> PHY `MACTX_PHY_OFF_CTRL` (`bit[1]=0` START PCU RX / `1`=STOP,
@@ -3506,12 +3505,9 @@ impl RxPcuController {
     pub const WMAC_RXPCU_RFF_RX_FILTER2_OFF: u32 = 0x0c06c;
     /// Stock `whal_recv_set_rx_filter` (`0x4b5105f0`) promiscuous + management + control mask (legacy).
     pub const RXPCU_RFF_RX_FILTER_PROMISC_MGMT: u32 = 0x6012_e6bf;
-    /// `0.4rx10f`: NSS-safe management + my-BSS filter (`0x6012_e6bf & !0x0000_0488`): clears
-    /// `bit[3]` (`CTRL`), `bit[7]` (`PROMISC`), and `bit[10]` (`COMP_BAR`) so neighbor Control
-    /// (`ACK`/`RTS`/`CTS`/`BA`) and unassociated `MO` Data frames are dropped in `RXPCU` before
-    /// `RXOLE -> RXDMA0`, while `UCAST|MCAST|BCAST` (`0x07`), `BEACON` (`0x10`), `MYBEACON` (`0x20`),
-    /// and `PROBEREQ` (`0x200`) stay enabled!
-    pub const RXPCU_RFF_RX_FILTER_MGMT_SAFE: u32 = 0x6012_e237;
+    /// RFF accepts unicast, multicast, broadcast, beacons and probe requests.
+    /// Bit 7 is PROBE_REQ. PROMISC is controlled separately by MCMN.
+    pub const RXPCU_RFF_RX_FILTER_MGMT_SAFE: u32 = 0x6012_e2b7;
     pub const RXPCU_RFF_RX_FILTER2_DEFAULT: u32 = 0x0000_4d00;
     /// Stock `whal_recv_set_filter_pass_mask` (`0x4b19e554..0x4b19e734`) & `whal_recv_set_rx_filter`
     /// (`0x4b19e098..0x4b19e0ec`) `MD`/`MO` drop masks (`+0x0c524..+0x0c534`, polarity `1 = DROP`,
@@ -3611,21 +3607,34 @@ impl RxPcuController {
         self.mac.phys_base() + wmac_offset
     }
 
-    /// Program the hardware primary MAC address and BSSID filter (`RXPCU+0x0010..+0x001c`) plus
-    /// stock `whal_reset` primary MAC registers (`+0x0c050/54`, `+0x0c340/44`, `+0x09218/1c`).
+    /// MCMN owns the primary receive address and BSSID. Preserve the upper
+    /// control fields when replacing their 48-bit address portions.
     pub fn set_mac_and_bssid<IO: RegIo>(&self, io: &mut IO, sta_mac: [u8; 6], bssid: [u8; 6]) {
         let (mac_lo, mac_hi) = pack_mac_addr_lo_hi(sta_mac);
         let (bssid_lo, bssid_hi) = pack_mac_addr_lo_hi(bssid);
-        io.write32(self.reg(Self::STA_MAC_ADDR_LO), mac_lo);
-        io.write32(self.reg(Self::STA_MAC_ADDR_HI), mac_hi);
-        io.write32(self.reg(Self::BSSID_LO), bssid_lo);
-        io.write32(self.reg(Self::BSSID_HI), bssid_hi);
-        io.write32(self.wmac_reg(Self::WMAC_RXPCU_PRI_MAC_LO_OFF), mac_lo);
-        io.write32(self.wmac_reg(Self::WMAC_RXPCU_PRI_MAC_HI_OFF), mac_hi);
-        io.write32(self.wmac_reg(Self::WMAC_RXPCU_MAC2_LO_OFF), mac_lo);
-        io.write32(self.wmac_reg(Self::WMAC_RXPCU_MAC2_HI_OFF), mac_hi);
-        io.write32(self.wmac_reg(Self::WMAC_MCMN_PRI_MAC_LO_OFF), mac_lo);
-        io.write32_barrier(self.wmac_reg(Self::WMAC_MCMN_PRI_MAC_HI_OFF), mac_hi);
+        io.write32(self.wmac_reg(Self::WMAC_MCMN_STA_LO_OFF), mac_lo);
+        io.rmw_keep(
+            self.wmac_reg(Self::WMAC_MCMN_STA_HI_OFF),
+            0x000f_0000,
+            mac_hi,
+        );
+        io.write32(self.wmac_reg(Self::WMAC_MCMN_BSSID_LO_OFF), bssid_lo);
+        io.rmw_keep(
+            self.wmac_reg(Self::WMAC_MCMN_BSSID_HI_OFF),
+            0x5fff_0000,
+            bssid_hi,
+        );
+        io.write32(self.wmac_reg(Self::WMAC_RXPCU_ADDR4_MASK_LO_OFF), u32::MAX);
+        io.write32_barrier(self.wmac_reg(Self::WMAC_RXPCU_ADDR4_MASK_HI_OFF), 0xffff);
+    }
+
+    /// Set STA_AP on the primary address used for hardware ACK generation.
+    pub fn set_ap_mode<IO: RegIo>(&self, io: &mut IO, enabled: bool) {
+        io.rmw_keep(
+            self.wmac_reg(Self::WMAC_MCMN_STA_HI_OFF),
+            !Self::MCMN_STA_AP,
+            u32::from(enabled) << 16,
+        );
     }
 
     /// Program the 8 `RXPCU` 802.11 frame-type RX filter masks (`+0x0038..+0x0054`).
@@ -3868,15 +3877,8 @@ impl RxPcuController {
         io.write32(self.wmac_reg(Self::WMAC_RXOLE_IRQ_CLR0_OFF), 0xffff_ffff);
         io.write32(self.wmac_reg(Self::WMAC_RXOLE_IRQ_CLR1_OFF), 0xffff_ffff);
 
-        // 4. Clear MCMN & RXPCU RX abort/mask registers (`startPcuReceive 0x4b19da84..0x4b19daf8`):
-        //    WARNING: `WMAC + 0x0c038/40/48` MUST be `0` (NOT `0xffff_ffff`) and `+0x0c03c/44/4c`
-        //    masked with `0x8000_0000` so RXPCU does not abort/mask incoming frames!
-        io.write32(self.wmac_reg(Self::MCMN_RX_ABORT_CTRL_WMAC_OFF), 0);
-        io.rmw_keep(
-            self.wmac_reg(Self::MCMN_RX_ABORT_MASK_WMAC_OFF),
-            0x000f_0000,
-            0,
-        );
+        // Clear unused secondary address slots only. RX is enabled after
+        // WMI_VDEV_UP has populated the primary address in MCMN.
         io.write32(self.reg(Self::RX_FILTER_CTRL0), 0);
         io.rmw_keep(self.reg(Self::RX_FILTER_CTRL1), 0x8000_0000, 0);
         io.write32(self.reg(Self::RX_FILTER_CTRL2), 0);
@@ -3916,11 +3918,7 @@ impl RxPcuController {
         io.write32(self.wmac_reg(0x06484), 0xffff_ffff);
         io.rmw_keep(self.wmac_reg(0x06438), 0x0000_003e, 0);
 
-        // 5b. Program exact stock Hawkeye `RXPCU_R0_RFF_RX_FILTER` (`+0x0c068` without `CTRL`/`PROMISC`/
-        //     `COMP_BAR`), multicast hash (`+0x0c060/64`), `MD`/`MO` subtype drop masks (`+0x0c524..+0x0c534`,
-        //     `1 = DROP`, `0 = PASS`: pass all 16 Mgmt subtypes, drop all Ctrl & `MD`/`MO` Data),
-        //     `whal_init`/`whal_reset`/`whal_recv` RXPCU core/WDOG controls (`+0x0c518`, `+0x0c26c`,
-        //     `+0x0c258/5c/64`, `+0x0c08c/94/b8/c4/c8/e0`), and arm `RXPCU_PHY_ERR_CNT_1` (`+0x0c2c0`).
+        // Accept management frames and my-BSS traffic through RFF.
         io.write32(
             self.wmac_reg(Self::WMAC_RXPCU_MCAST_FILTER0_OFF),
             0xffff_ffff,

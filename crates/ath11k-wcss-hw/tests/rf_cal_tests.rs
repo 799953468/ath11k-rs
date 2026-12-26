@@ -726,6 +726,59 @@ fn real_ipq8074_bdf_to_tpc_and_minimal_rf_bringup() {
 }
 
 #[test]
+fn phyb_programs_ordered_chain_zero_measurements_before_unmute() {
+    use ath11k_wcss_hw::bdf::BdfSectionId;
+    use ath11k_wcss_hw::rf_cal::{enable_single_chain_tx_with_glut, TxGlut2g};
+
+    let path = workspace_root()
+        .join("unpacked/IPQ8074/hw2.0/board/006_bdf_bus=ahb,qmi-chip-id=0,qmi-board-id=658.bin");
+    let mut bytes = fs::read(path).expect("read IPQ8074 board");
+    let bdf = BdfImage::parse(&bytes).unwrap();
+    let phy = PhyId::PhyB_2g;
+    let params = BdfTpcAgcParams::from_bdf(&bdf, phy).unwrap();
+    let curve = TxGlut2g::from_bdf(&bdf).unwrap();
+    let mut bus = MockRfMmio::new();
+    bus.seed(phy.reg(0x1a0170), 1 << 19);
+    bus.seed(phy.reg(0x1b2530), 0x1234);
+
+    let report = enable_single_chain_tx_with_glut(&mut bus, phy, params, 80, Some((&curve, 2412)))
+        .expect("arm 2 GHz");
+    assert_eq!(report.target_power_qdbm, MAX_SAFE_1CHAIN_TX_POWER_QDBM);
+    assert_eq!(bus.get(phy.reg(0x1a0558)), (32 << 17) | (1 << 16) | 218);
+    assert_eq!(bus.get(phy.reg(0x1a0590)), (2 << 17) | (1 << 16) | 0x1ef);
+    assert_eq!(bus.get(phy.reg(0x1a0598)), 0);
+    assert_eq!(bus.get(phy.reg(0x1a0170)) & (1 << 19), 0);
+    assert_eq!(bus.get(phy.reg(0x1b2530)), 0x1234);
+    for pair in 0..4 {
+        assert_eq!(bus.get(phy.reg(0x1a01a8 + pair * 16)), 0x0202_0202);
+        assert_eq!(bus.get(phy.reg(0x1a01b0 + pair * 16)), 0x0505_0505);
+    }
+    let position = |reg, value| {
+        bus.writes
+            .iter()
+            .position(|&write| write == (phy.reg(reg), value))
+            .unwrap()
+    };
+    assert!(position(0x118dc0, 0x8a78_4e25) < position(phy_regs::PHYRF_PAPRD_ABORT_CTRL, 0));
+
+    enable_single_chain_tx_with_glut(&mut bus, phy, params, 40, Some((&curve, 2472))).unwrap();
+    assert_eq!(bus.get(phy.reg(0x1a0558)), (31 << 17) | (1 << 16) | 217);
+    assert!(
+        enable_single_chain_tx_with_glut(&mut bus, phy, params, 40, Some((&curve, 5180))).is_err()
+    );
+    assert_eq!(
+        bus.get(phy.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        phy_regs::PHYRF_PA_MUTE_BIT
+    );
+
+    let section = bdf.section_by_kind(BdfSectionId::CalPierData).unwrap();
+    let first_gain = section.offset + 8 + 16;
+    bytes[first_gain] = 0xff;
+    let invalid = BdfImage::parse_unchecked_checksum(&bytes).unwrap();
+    assert!(TxGlut2g::from_bdf(&invalid).is_none());
+}
+
+#[test]
 fn dbs_safe_wake_rx_only_and_1chain_tx_sequences() {
     let mut bus = MockRfMmio::new();
     bus.seed(

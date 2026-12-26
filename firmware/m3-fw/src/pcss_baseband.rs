@@ -607,6 +607,7 @@ const CCK_IRQ32_STORM_STREAK_LIMIT: u32 = 2048;
 /// Bounded consecutive IRQ 25 / IRQ 35 storm-breaker limit (`0.4rx9n`) so CCK sync lines
 /// can never starve Ring 0 IPC.
 const CCK_SYNC_IRQ_STORM_LIMIT: u32 = 1024;
+const CCK_RX_IDLE_TICKS: u32 = 2;
 #[cfg(any(feature = "cck_rx", feature = "ota_tx_1chain"))]
 /// Bounded poll limit for `PCSS_DMAC0`/`DMAC1`/`DMAC2`/`DMAC3` busy checks (emulator-safe, never hangs).
 const DMAC1_POLL_LIMIT: u32 = 256;
@@ -712,6 +713,8 @@ struct CckRxEngine {
     last_psdu_len: u32,
     /// Latest `ROBE + 0x00C0[31:16]` hardware PPDU counter snapshot (`m3_fw.elf 0x1EE50`).
     last_robe_c0_hi16: u32,
+    /// SysTick of the most recent CCK payload word.
+    last_word_tick: u32,
 }
 
 #[cfg(feature = "cck_rx")]
@@ -748,6 +751,7 @@ impl CckRxEngine {
             last_w0: 0,
             last_psdu_len: 0,
             last_robe_c0_hi16: 0,
+            last_word_tick: 0,
         }
     }
 }
@@ -3345,6 +3349,9 @@ unsafe fn handle_cck_irq32() -> bool {
 
     let irq_cnt = read_volatile(addr_of_mut!((*eng).irq32_cnt)).wrapping_add(1);
     write_volatile(addr_of_mut!((*eng).irq32_cnt), irq_cnt);
+    let mailbox = crate::ipc::M3_MAILBOX.as_ptr();
+    let now = read_volatile(addr_of_mut!((*mailbox).systick_ticks));
+    write_volatile(addr_of_mut!((*eng).last_word_tick), now);
 
     let streak = read_volatile(addr_of_mut!((*eng).storm_streak)).saturating_add(1);
     write_volatile(addr_of_mut!((*eng).storm_streak), streak);
@@ -3559,6 +3566,8 @@ unsafe fn abort_open_cck_ppdu(eng: *mut CckRxEngine) {
     write_mmio(ROBE_DESC_RST1, 0);
     let r2_st = read_mmio(ROBE2_STATUS_CTRL);
     write_mmio(ROBE2_STATUS_CTRL, r2_st & !0x00FF_0000u32);
+    let t418 = read_mmio(RXTD_CCK_TIMING_418);
+    write_mmio(RXTD_CCK_TIMING_418, (t418 & 0xffff_0000) | 0x28);
     write_mmio(RXTD_AGC_STATE_CLR2, 0);
     write_mmio(PHYRF_IRQ_STATUS, 0x0000_0020);
 }
@@ -4537,13 +4546,23 @@ pub fn note_main_loop_progress() {
                     systick::dsb();
                 }
             }
-            if armed && active {
-                let cck_streaming =
-                    !is_5g && read_volatile(addr_of_mut!((*eng).cck_sync_armed)) == 8;
+            let cck_streaming = !is_5g
+                && read_volatile(addr_of_mut!((*eng).armed)) != 0
+                && read_volatile(addr_of_mut!((*eng).cck_sync_armed)) == 8;
+            let mailbox = crate::ipc::M3_MAILBOX.as_ptr();
+            let now = read_volatile(addr_of_mut!((*mailbox).systick_ticks));
+            if cck_streaming {
+                // A missed error IRQ must not leave ROBe expecting data forever.
+                // Schedule retirement on the normal RX abort path, so the TX
+                // descriptor IRQ and its watchdog can still preempt it.
+                let last = read_volatile(addr_of_mut!((*eng).last_word_tick));
+                if now.wrapping_sub(last) >= CCK_RX_IDLE_TICKS {
+                    Nvic::enable_irq(NVIC_IRQ_RXTD_ABORT);
+                    Nvic::set_pending_irq(NVIC_IRQ_RXTD_ABORT);
+                }
+            } else if armed && active {
                 let start = read_volatile(addr_of_mut!((*ofdm).ppdu_start_tick));
-                let mailbox = crate::ipc::M3_MAILBOX.as_ptr();
-                let now = read_volatile(addr_of_mut!((*mailbox).systick_ticks));
-                if !cck_streaming && now.wrapping_sub(start) >= 3 {
+                if now.wrapping_sub(start) >= 3 {
                     finish_ofdm_ppdu(true);
                 }
             }
@@ -4794,7 +4813,18 @@ pub fn handle_rxtd_dfs_irq(irq_num: u32) {
                 let sync_state = read_volatile(addr_of_mut!((*eng).cck_sync_armed));
                 let cur_word = read_volatile(addr_of_mut!((*eng).word_idx));
                 if sync_state == 8 && cur_word > 0 {
+                    let mailbox = crate::ipc::M3_MAILBOX.as_ptr();
+                    let now = read_volatile(addr_of_mut!((*mailbox).systick_ticks));
+                    let last = read_volatile(addr_of_mut!((*eng).last_word_tick));
                     abort_open_cck_ppdu(eng);
+                    if now.wrapping_sub(last) >= CCK_RX_IDLE_TICKS {
+                        write_mmio(RXTD_IRQ_STATUS, 0x0903);
+                        systick::dsb();
+                        for irq in [NVIC_IRQ_RXTD_CCK, NVIC_IRQ_RXTD_PKT_START] {
+                            Nvic::clear_pending_irq(irq);
+                            Nvic::enable_irq(irq);
+                        }
+                    }
                 }
                 write_volatile(addr_of_mut!((*eng).cck_sync_armed), 0);
                 write_volatile(addr_of_mut!((*eng).word_idx), 0);
@@ -5604,7 +5634,10 @@ pub fn handle_txfd_irq(irq_num: u32) {
                     if slow_start {
                         write_mmio(TXFD_IRQ_STATUS, 1 << 4);
                     }
-                    if read_volatile(addr_of_mut!((*tx).tx_in_flight)) == 0 {
+                    // DMAC4 channel 2 also reports the common-user TLV.
+                    // Only a TXFD START event belongs to a new PPDU.
+                    let start = slow_start || status & (1 << 3) != 0;
+                    if start && read_volatile(addr_of_mut!((*tx).tx_in_flight)) == 0 {
                         arm_tx_wdog_2ms();
                         write_volatile(addr_of_mut!((*tx).tx_in_flight), 1);
                         let starts = read_volatile(addr_of_mut!((*tx).tx_start_cnt));

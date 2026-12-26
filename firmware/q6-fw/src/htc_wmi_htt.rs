@@ -1719,7 +1719,14 @@ impl HtcWmiHttEngine {
                     self.vdevs[idx].active = true;
                     self.vdevs[idx].up = true;
                     self.vdevs[idx].pdev_id = pdev_id;
-                    Self::dispatch_vdev_up(ce_dma, reply_eid, pdev_id, vdev_mac, bssid);
+                    Self::dispatch_vdev_up(
+                        ce_dma,
+                        reply_eid,
+                        pdev_id,
+                        vdev_mac,
+                        bssid,
+                        self.vdevs[idx].is_ap,
+                    );
                 }
             }
             WMI_BCN_TMPL_CMDID => {
@@ -2456,13 +2463,14 @@ impl HtcWmiHttEngine {
         pdev_id: u32,
         vdev_mac: [u8; 6],
         bssid: [u8; 6],
+        is_ap: bool,
     ) {
         #[cfg(feature = "hk09_5g_phya1")]
         {
             if pdev_id == 2 {
                 Self::emit_phyb_breadcrumb(ce_dma, reply_eid, 9020);
             }
-            radio_hw::on_vdev_up(pdev_id, vdev_mac, bssid);
+            radio_hw::on_vdev_up(pdev_id, vdev_mac, bssid, is_ap);
             if pdev_id == 2 {
                 Self::emit_phyb_breadcrumb(ce_dma, reply_eid, 9021);
             }
@@ -2470,7 +2478,7 @@ impl HtcWmiHttEngine {
         #[cfg(not(feature = "hk09_5g_phya1"))]
         {
             let _ = (ce_dma, reply_eid);
-            radio_hw::on_vdev_up(pdev_id, vdev_mac, bssid);
+            radio_hw::on_vdev_up(pdev_id, vdev_mac, bssid, is_ap);
         }
     }
 }

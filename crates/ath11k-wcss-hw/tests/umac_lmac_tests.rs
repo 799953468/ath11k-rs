@@ -549,13 +549,12 @@ fn mac_bssid_packing_and_rxpcu_txpcu_ole_config() {
     let rxpcu = RxPcuController::new(WmacId::Wmac1);
     rxpcu.set_mac_and_bssid(&mut io, mac, bssid);
     rxpcu.enable_rx(&mut io, true, 0x0f);
-    assert_eq!(io.last_write(0x0cac_c010), Some(0x5274_8002));
-    assert_eq!(io.last_write(0x0cac_c014), Some(0x0000_5455));
-    assert_eq!(io.last_write(0x0cac_c018), Some(0x5274_8002));
-    assert_eq!(io.last_write(0x0cac_c01c), Some(0x0000_5555));
-    assert_eq!(io.last_write(0x0cac_c050), Some(0x5274_8002));
-    assert_eq!(io.last_write(0x0cac_c340), Some(0x5274_8002));
+    assert_eq!(io.last_write(0x0cac_920c), Some(0x5274_8002));
+    assert_eq!(io.last_write(0x0cac_9210), Some(0x0000_5455));
     assert_eq!(io.last_write(0x0cac_9218), Some(0x5274_8002));
+    assert_eq!(io.last_write(0x0cac_921c), Some(0x0000_5555));
+    assert_eq!(io.last_write(0x0cac_c050), Some(u32::MAX));
+    assert_eq!(io.last_write(0x0cac_c054), Some(0xffff));
     assert_eq!(io.last_write(0x0cac_c060), Some(1));
     assert_eq!(io.last_write(0x0cac_a054), Some(1));
 
@@ -563,12 +562,20 @@ fn mac_bssid_packing_and_rxpcu_txpcu_ole_config() {
     // by filling ALL 20 `RXOLE` ring-select dwords (`+0x1500c..+0x15058`) with `0xffff_ffff` (`0b11` = DROP)
     // and clearing all 20 paired buffer-select dwords (`+0x150b4..+0x15100`) to `0`, then routes ONLY
     // FW MGMT (`ring_id == 1`, `FP | MD | MO`) via `0x1555_5555`/`0x15`, programs `RXPCU` core enable
-    // (`+0x0c518`), `RFF_RX_FILTER` (`+0x0c068 = 0x6012_e237`), `MD`/`MO` drop masks (`+0x0c524/+0x0c52c =
+    // (`+0x0c518`), `RFF_RX_FILTER` (`+0x0c068 = 0x6012_e2b7`), `MD`/`MO` drop masks (`+0x0c524/+0x0c52c =
     // 0xffff_0000`, `+0x0c528/+0x0c530/+0x0c534 = 0xffff_ffff`), WDOG limits (`+0x0c26c`/`+0x15118`/
     // `+0x0647c`), and NEVER touches host/NSS-owned `+0x15060` or `+0x15074..+0x15090`!
     let mut rx_io = MockRegIo::new();
     let rxpcu2 = RxPcuController::new(WmacId::Wmac2);
+    rxpcu2.set_mac_and_bssid(&mut rx_io, mac, bssid);
+    rxpcu2.set_ap_mode(&mut rx_io, true);
     rxpcu2.enable_nss_safe_fw_mgmt_rx(&mut rx_io, 0x0f);
+    assert_eq!(rx_io.last_write(0x0cb0_920c), Some(0x5274_8002));
+    assert_eq!(rx_io.last_write(0x0cb0_9210), Some(0x0001_5455));
+    assert_eq!(rx_io.last_write(0x0cb0_921c), Some(0x0000_5555));
+    assert_ne!(rx_io.last_write(0x0cb0_c068).unwrap() & (1 << 7), 0);
+    rxpcu2.set_ap_mode(&mut rx_io, false);
+    assert_eq!(rx_io.last_write(0x0cb0_9210), Some(0x5455));
     assert_eq!(rx_io.last_write(0x0cb1_500c), Some(0xffff_ffff));
     assert_eq!(rx_io.last_write(0x0cb1_50b4), Some(0x0000_0000));
     assert_eq!(rx_io.last_write(0x0cb1_5010), Some(0x1555_5555));

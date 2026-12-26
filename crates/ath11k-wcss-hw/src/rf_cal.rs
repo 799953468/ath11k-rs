@@ -3547,6 +3547,123 @@ impl BdfTpcAgcParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct TxGainSample {
+    measured: i16,
+    gain: u8,
+}
+
+/// Open-loop gain measurements for PHYB chain 0, indexed by the board's
+/// calibration frequencies. The 2 GHz half of section 8 has 14 piers.
+/// Each pier holds 4 chains of 16 records, followed by 4 thermal samples.
+#[derive(Debug, Clone, Copy)]
+pub struct TxGlut2g {
+    frequencies: [u16; 14],
+    entries: [[TxGainSample; 8]; 14],
+    count: usize,
+}
+
+impl TxGlut2g {
+    /// Only complete, ordered curves may be selected for transmission.
+    pub fn from_bdf(bdf: &BdfImage<'_>) -> Option<Self> {
+        if bdf.raw().len() != crate::bdf::IPQ8074_BDF_SIZE {
+            return None;
+        }
+        let section = bdf.section_by_kind(BdfSectionId::CalPierData).ok()?;
+        let data = section.data;
+        let mut result = Self {
+            frequencies: [0; 14],
+            entries: [[TxGainSample::default(); 8]; 14],
+            count: 0,
+        };
+        for (pier, &bin) in data.get(..14)?.iter().enumerate() {
+            if bin == 0 || bin == 0xff {
+                break;
+            }
+            let frequency = 2300 + u16::from(bin);
+            if !(2400..=2500).contains(&frequency)
+                || (pier > 0 && frequency <= result.frequencies[pier - 1])
+            {
+                return None;
+            }
+            let start = 16 + pier * (4 * 16 * 4 + 4);
+            let samples = data.get(start..start + 32)?;
+            let mut previous_power = 256;
+            for (entry, sample) in result.entries[pier].iter_mut().zip(samples.chunks_exact(4)) {
+                let gain = sample[0];
+                let power = i16::from_le_bytes([sample[1], sample[2]]);
+                if gain > 63 || power < -256 || power >= previous_power {
+                    return None;
+                }
+                *entry = TxGainSample {
+                    measured: power,
+                    gain,
+                };
+                previous_power = power;
+            }
+            result.frequencies[pier] = frequency;
+            result.count += 1;
+        }
+        (result.count != 0).then_some(result)
+    }
+
+    /// Program the active bank while the PA is muted. Upper words contain
+    /// accumulated closed-loop error, which is zero for a new open-loop curve.
+    fn program<B: RfMmio>(
+        &self,
+        bus: &mut B,
+        frequency_mhz: u16,
+        target_qdbm: u8,
+    ) -> RfCalResult<u8> {
+        if !(2400..=2500).contains(&frequency_mhz) {
+            return Err(RfCalError::UnsupportedFrequencyMhz(frequency_mhz));
+        }
+        let pier = (0..self.count)
+            .min_by_key(|&i| self.frequencies[i].abs_diff(frequency_mhz))
+            .ok_or(RfCalError::UnsupportedFrequencyMhz(frequency_mhz))?;
+        let phy = PhyId::PhyB_2g;
+        for index in 0..16 {
+            let address = phy.reg(0x001a_0558 + index * 8);
+            // 9-bit signed measured power, valid flag and a 6-bit RFA gain index.
+            let value = self.entries[pier].get(index as usize).map_or(0, |sample| {
+                (u32::from(sample.measured as u16) & 0x1ff)
+                    | (1 << 16)
+                    | (u32::from(sample.gain) << 17)
+            });
+            bus.write32(address + 4, 0);
+            bus.write32(address, value);
+        }
+
+        // Measurements use eighths of a dBm. Select four adjacent points
+        // bracketing the board-clamped target, matching the PHYB search order.
+        let target = i16::from(target_qdbm) * 2;
+        let mut last = 3usize;
+        while last < 7 {
+            if self.entries[pier][last].measured <= target {
+                break;
+            }
+            last += 1;
+        }
+        let first = (last - 3) as u32;
+        let last = last as u32;
+        // The four CCK/OFDM register pairs each contain four power ranges.
+        // A single programmed byte would leave all higher ranges at index 0.
+        for pair in 0..4 {
+            let address = phy.reg(phy_regs::PHYRF_TPC_GLUT_RANGE_BASE + pair * 16);
+            bus.write32(address, first * 0x0101_0101);
+            bus.write32(address + 8, last * 0x0101_0101);
+        }
+        let ctrl = phy.reg(phy_regs::PHYRF_TPC_GEN_CTRL_L);
+        let gen = bus.read32(ctrl);
+        bus.write32(ctrl, gen | TpcOlpcController::OLPC_MODE_BIT);
+        let settings = phy.reg(0x001a_01f0);
+        let current = bus.read32(settings);
+        bus.write32(settings, current & !0xff);
+        bus.barrier();
+        Ok(first as u8)
+    }
+}
+
 /// Transmit Power Control (`TPC` / `OLPC` / `CLPC` / `GLUT`) controller
 /// (`+0x1a0118`, `+0x1a0148`, `+0x1a0150`, `+0x1a01a8..e8`, `+0x1b2530`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -5052,7 +5169,8 @@ pub struct SingleChainTxArmReport {
     pub tx_chain_mask: u8,
     /// Clamped OLPC TX target power in quarter-dBm (`<= 40` = `10.0 dBm`).
     pub target_power_qdbm: u8,
-    /// Programmed `REG_OLPC_INIT_SETTING_CH0` (`+0x1b2530`) gain index.
+    /// First gain table index on calibrated PHYB, or the initial OLPC
+    /// gain index programmed directly for other transmit paths.
     pub olpc_init_gain_idx: u8,
     /// Number of polls taken for chain-0 calibration to clear `DO_CALIBRATE`.
     pub cal_polls: u32,
@@ -5094,9 +5212,19 @@ pub fn enable_single_chain_calibrated_tx_with_params<B: RfMmio>(
     tpc_agc: BdfTpcAgcParams,
     max_power_qdbm: u8,
 ) -> RfCalResult<SingleChainTxArmReport> {
+    enable_single_chain_tx_with_glut(bus, phy, tpc_agc, max_power_qdbm, None)
+}
+
+/// Arm TX with an optional channel-specific PHYB calibration curve.
+pub fn enable_single_chain_tx_with_glut<B: RfMmio>(
+    bus: &mut B,
+    phy: PhyId,
+    tpc_agc: BdfTpcAgcParams,
+    max_power_qdbm: u8,
+    calibration: Option<(&TxGlut2g, u16)>,
+) -> RfCalResult<SingleChainTxArmReport> {
     let power_cap = max_power_qdbm.clamp(4, MAX_SAFE_1CHAIN_TX_POWER_QDBM);
     let clamped_qdbm = tpc_agc.effective_power_qdbm.min(power_cap).max(4);
-    let clamped_gain = (clamped_qdbm / 2).clamp(1, 20);
 
     // Keep PA strictly muted and DPD bypassed throughout TX table programming.
     bus.write32(
@@ -5107,14 +5235,41 @@ pub fn enable_single_chain_calibrated_tx_with_params<B: RfMmio>(
 
     // Load opt-in stock `TXFD` filter/FFT coefficient INI tables (`0x4b4fb5d8..0x4b4fc8f0`).
     apply_txfd_tx_ini(bus, phy);
+    let clamped_gain = match (phy, calibration) {
+        (PhyId::PhyB_2g, Some((glut, channel))) => {
+            let gain = glut.program(bus, channel, clamped_qdbm)?;
+            // TXB has its own pulse-shaping FIR outside the TXFD FFT tables.
+            // Channel 14 requires a different CCK spectral mask.
+            let filter = if channel == 2484 {
+                [0xf9fb_0104, 0xe504_1005, 0xb183_23e5]
+            } else {
+                [0, 0x0e05_0100, 0x8a78_4e25]
+            };
+            for (index, coefficient) in filter.into_iter().enumerate() {
+                bus.write32(phy.reg(0x0011_8db8 + index as u32 * 4), coefficient);
+            }
+            bus.barrier();
+            gain
+        }
+        _ => {
+            let clamped_gain = (clamped_qdbm / 2).clamp(1, 20);
+            TpcOlpcController::configure_olpc(
+                bus,
+                phy,
+                clamped_qdbm,
+                clamped_gain,
+                SINGLE_CHAIN_0_MASK,
+            )?;
+            clamped_gain
+        }
+    };
 
-    TpcOlpcController::configure_olpc(bus, phy, clamped_qdbm, clamped_gain, SINGLE_CHAIN_0_MASK)?;
-
-    // Stock `phySetTPC_qca8704` (`0x4b39e614..0x4b39ec44`): clear ALUT override (`+0x1a0250 = 0`),
-    // enable OLPC GLUT lookup (`+0x1a0170`), and configure band-specific BB gain (`+0x1a0158`).
-    bus.write32(phy.reg(0x1a0250), 0x0000_0000);
-    let glut_ctrl = bus.read32(phy.reg(0x1a0170));
-    bus.write32(phy.reg(0x1a0170), (glut_ctrl & 0x006f_ffff) | (1 << 19));
+    // The PHYB power controller uses the open-loop path. Force-CLPC
+    // overrides TPC_GEN_CTRL.OLPC_MODE and selects the feedback path.
+    bus.write32(phy.reg(0x1a0250), 0);
+    let glut_ctrl = bus.read32(phy.reg(0x1a0170)) & 0x0067_ffff;
+    let force_clpc = if phy.is_2g() { 0 } else { 1 << 19 };
+    bus.write32(phy.reg(0x1a0170), glut_ctrl | force_clpc);
     let bb_gain = if phy.is_2g() {
         0x0000_0100u32 | (1 << 13)
     } else {
