@@ -1268,7 +1268,7 @@ unsafe fn arm_tx_phy_dma(dma: *mut TxPhyDma) {
                 TXFD_PHY_STATE_ACK,
                 end.add(3) as u32,
             ),
-            link(0x0010_060d, 1 << 4, PHYRF_IRQ_STATUS, end as u32),
+            link(0x0010_0605, 1 << 13, TXFD_IRQ_STATUS, 0),
         ],
     );
 
@@ -1353,6 +1353,10 @@ unsafe fn reset_legacy_tx() {
 unsafe fn handle_tx_phy_desc(dma: *mut TxPhyDma, status: u32) {
     if status & (1 << 3) != 0 {
         let desc = read_volatile(addr_of_mut!((*dma).phy[1]));
+        // Arm END before a short response reaches the last sample.
+        dmac_load_channel(PCSS_DMAC0_BASE, 0, addr_of_mut!((*dma).packet_end[0]));
+        let mask = read_mmio(PHYRF_IRQ_MASK);
+        write_mmio(PHYRF_IRQ_MASK, mask & !(1 << 4));
         // Single-user legacy PPDU. Hand over the baseband to TX before
         // acknowledging the fast descriptor (M3 0x37d1e, 0x37d48).
         let mode = read_mmio(TXFD_BASE + 0xe10);
@@ -5675,14 +5679,7 @@ pub fn handle_txfd_irq(irq_num: u32) {
                     write_mmio(TXFD_RUNTIME_CTRL_0C, (c0 & 0xffff_0000) | 0x96);
                     let df0 = read_mmio(TXFD_HE_SIGB_CFG);
                     write_mmio(TXFD_HE_SIGB_CFG, df0 & !0xff00);
-                    if read_volatile(addr_of_mut!((*tx).dma.active)) != 0 {
-                        // Reload the timestamp chain before releasing PHYRF END.
-                        let end = addr_of_mut!((*tx).dma.packet_end[0]);
-                        dmac_load_channel(PCSS_DMAC0_BASE, 0, end);
-                        let mask = read_mmio(PHYRF_IRQ_MASK);
-                        write_mmio(PHYRF_IRQ_MASK, mask & !(1 << 4));
-                        dmac_load_channel(PCSS_DMAC4_BASE, 2, addr_of_mut!((*tx).dma.capture[0]));
-                    } else {
+                    if read_volatile(addr_of_mut!((*tx).dma.active)) == 0 {
                         disarm_tx_wdog();
                         write_volatile(addr_of_mut!((*tx).tx_in_flight), 0);
                         write_volatile(
@@ -5729,8 +5726,14 @@ pub fn handle_phyrf_irq(irq_num: u32) {
             if read_volatile(addr_of_mut!((*tx).dma.active)) != 0
                 && read_volatile(addr_of_mut!((*tx).tx_in_flight)) != 0
             {
-                disarm_tx_wdog();
+                // The CPU owns the PHYRF event. Leave it asserted until the
+                // timestamp completion has crossed the AMPI port.
+                write_mmio(PHYRF_IRQ_STATUS, 1 << 4);
                 resume_rx_after_tx(tx);
+                dmac_wait_channel_idle(PCSS_DMAC0_BASE, 0);
+                disarm_tx_wdog();
+                reset_legacy_tx();
+                dmac_load_channel(PCSS_DMAC4_BASE, 2, addr_of_mut!((*tx).dma.capture[0]));
                 let mask = read_mmio(PHYRF_IRQ_MASK);
                 write_mmio(PHYRF_IRQ_MASK, mask | (1 << 4));
                 let done = read_volatile(addr_of_mut!((*tx).tx_done_cnt));

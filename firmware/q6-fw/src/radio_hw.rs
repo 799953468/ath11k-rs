@@ -789,6 +789,7 @@ mod ipq8074_impl {
         vdev_up: bool,
         rx_armed: bool,
         assoc_router: MacAssocPeerRouter,
+        host_rx: ap_rx::HostRxRings,
         #[cfg(feature = "hk09_5g_phya1")]
         cck_armed: bool,
         /// Last `opcode 4` IPC status (`0` = never attempted, `1..=6` = `m3_loader::IPC_ST_*`).
@@ -893,6 +894,7 @@ mod ipq8074_impl {
                 vdev_up: false,
                 rx_armed: false,
                 assoc_router: MacAssocPeerRouter::new(wmac),
+                host_rx: ap_rx::HostRxRings::new(),
                 #[cfg(feature = "hk09_5g_phya1")]
                 cck_armed: false,
                 #[cfg(feature = "hk09_5g_phya1")]
@@ -2028,6 +2030,9 @@ mod ipq8074_impl {
 
         let txpcu = TxPcuController::new(mac);
         txpcu.configure_ota_tx_single_chain(io, is_5ghz);
+        if !is_5ghz {
+            txpcu.configure_2g_responses(io, clamped_half_dbm);
+        }
         // Enable the individual DMA counters, including MPDUs, fetched data,
         // flush requests and GXI latency. A test-bus value alone can be idle
         // between two transfers.
@@ -2142,7 +2147,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx96 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx122 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx124 m3=a0:");
         #[cfg(all(
@@ -3066,12 +3071,15 @@ mod ipq8074_impl {
         #[cfg(feature = "experimental_ota_tx_1chain")]
         {
             // Ring 9 has one TLV chain per MAC. Keep it intact until the consumer advances.
-            let st = unsafe { &(*RADIO_STATE.0.get()).macs[mac_idx] };
+            let state = unsafe { &*RADIO_STATE.0.get() };
+            let st = &state.macs[mac_idx];
             let hwsch = HwschController::new(mac_idx_to_wmac(mac_idx));
             if !st.tx_armed
                 || !m3_tx_ready(&PhysMmio, mac_idx)
                 || !st.vdev_up
                 || st.pending_mgmt.is_some()
+                || st.pending_bcn.is_some()
+                || state.data_tx.scheduled(mac_idx)
                 || hwsch.read_cmd_ring_tp(&PhysMmio, HWSCH_RING_MGMT).ok() != Some(st.hwsch_mgmt_hp)
             {
                 return false;
@@ -3164,7 +3172,12 @@ mod ipq8074_impl {
             Some(HttSringTarget::LmacRxdma(_)) => {
                 let wmac = pdev_to_wmac(u32::from(params.pdev_id));
                 let rxdma = RxdmaController::new(wmac);
-                let _ = rxdma.setup_ring_from_htt(&mut io, &params);
+                if let Some(kind) = rxdma.setup_ring_from_htt(&mut io, &params) {
+                    let index = pdev_to_mac_idx(u32::from(params.pdev_id));
+                    // SAFETY: Q6 T0 serializes HTT setup and the RX polling loop.
+                    let state = unsafe { &mut (*RADIO_STATE.0.get()).macs[index] };
+                    state.host_rx.bind(&rxdma, kind, &params);
+                }
                 // Re-sync REO/WBM hardware ring enable masks after Host/NSS DP ring setup
                 // (strictly preserving host-owned REO hash/aging registers).
                 let _ = UmacSringController.sync_umac_ring_enables(&mut io);
@@ -3228,6 +3241,10 @@ mod ipq8074_impl {
         }
 
         let mut io = PhysMmio;
+        // SAFETY: the single Q6 dispatcher owns these two shadow indices.
+        for mac in unsafe { &mut (*RADIO_STATE.0.get()).macs } {
+            mac.host_rx.sync(&mut io);
+        }
 
         #[cfg(feature = "experimental_ota_tx_1chain")]
         {
@@ -3287,6 +3304,15 @@ mod ipq8074_impl {
                                         st.aux_entry0_seen = true;
                                     }
                                     if entry.is_cmd_status() {
+                                        // A flush after repeated requeues pauses only this ring.
+                                        if entry.was_paused
+                                            && matches!(entry.ring_id, HWSCH_RING_BEACON | HWSCH_RING_MGMT)
+                                        {
+                                            io.write32_barrier(
+                                                hwsch.reg(HwschController::RING_PAUSED_STATUS),
+                                                1 << entry.ring_id,
+                                            );
+                                        }
                                         g.process_tx_event(mac_idx, entry.command_event());
                                     }
                                 }
@@ -3348,7 +3374,9 @@ mod ipq8074_impl {
                     }
 
                     // SAFETY: Single-threaded Q6 T0. Release the state borrow before submission.
-                    let st = unsafe { &mut (*RADIO_STATE.0.get()).macs[mac_idx] };
+                    let state = unsafe { &mut *RADIO_STATE.0.get() };
+                    let data_scheduled = state.data_tx.scheduled(mac_idx);
+                    let st = &mut state.macs[mac_idx];
                     if st.vdev_up && st.bcn_active && st.bcn_len >= 24 && st.bcn_paddr != 0 {
                         let now = hwsch.read_tsf1_lo(&io);
                         let due = st.next_bcn_tsf.unwrap_or(now);
@@ -3359,6 +3387,8 @@ mod ipq8074_impl {
                             let base = if late >= period { now } else { due };
                             st.next_bcn_tsf = Some(base.wrapping_add(period));
                             if st.pending_bcn.is_none()
+                                && st.pending_mgmt.is_none()
+                                && !data_scheduled
                                 && hwsch.read_cmd_ring_tp(&io, HWSCH_RING_BEACON).ok()
                                     == Some(st.hwsch_bcn_hp)
                             {
@@ -4349,6 +4379,7 @@ mod ipq8074_impl {
             while i < 2 {
                 g.macs[i].vdev_up = false;
                 g.macs[i].rx_armed = false;
+                g.macs[i].host_rx = ap_rx::HostRxRings::new();
                 #[cfg(feature = "hk09_5g_phya1")]
                 {
                     g.macs[i].cck_armed = false;

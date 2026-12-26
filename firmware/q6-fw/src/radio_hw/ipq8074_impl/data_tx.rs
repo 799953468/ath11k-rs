@@ -72,6 +72,10 @@ impl State {
         }
     }
 
+    pub(super) fn scheduled(&self, index: usize) -> bool {
+        matches!(self.transfer, Transfer::Scheduled { mac_idx, .. } if mac_idx == index)
+    }
+
     pub(super) fn observe(&mut self, index: usize, event: HwschTxEvent) -> Option<u8> {
         let Transfer::Scheduled {
             mac_idx, tx, peer_id, ..
@@ -155,6 +159,7 @@ impl State {
             let mac = &mut macs[index];
             let hwsch = HwschController::new(mac_idx_to_wmac(index));
             if mac.pending_mgmt.is_some()
+                || mac.pending_bcn.is_some()
                 || hwsch.read_cmd_ring_tp(io, HWSCH_RING_MGMT).ok() != Some(mac.hwsch_mgmt_hp)
             {
                 return;

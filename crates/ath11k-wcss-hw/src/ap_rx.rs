@@ -5,13 +5,100 @@
 use crate::hwio::WCSS_PHYS_BASE;
 use crate::lmac::WmacId;
 use crate::srng_hw::{r0_field, reo, wbm, SrngRingMmio, SRNG_R0_RING_STRIDE, SRNG_R2_RING_STRIDE};
-use crate::umac_lmac_hw::{RegIo, RxdmaController, RxdmaRingKind, UmacSringController};
+use crate::umac_lmac_hw::{
+    HttSringSetupParams, RegIo, RxdmaController, RxdmaRingKind, UmacSringController,
+};
 
 // Leave a slot per physical WMAC. HK09 uses slots 0 and 2 even in DBS mode.
 pub const RINGS_BASE: u32 = 0x4b95_5100;
 const MAC_BASE: u32 = RINGS_BASE + 0x300;
 const MAC_STRIDE: u32 = 0x680;
 pub const RINGS_END: u32 = MAC_BASE + 3 * MAC_STRIDE;
+
+/// Linux updates the producer/consumer indices of LMAC rings in shared RAM.
+/// RXDMA writes the opposite indices back to RAM, but only reads R2 locally.
+#[derive(Clone, Copy)]
+struct HostIndex {
+    shadow: u32,
+    doorbell: u32,
+    ring_size: u32,
+    entry_size: u32,
+    published: u32,
+}
+
+impl HostIndex {
+    fn new(shadow: u64, doorbell: u32, params: &HttSringSetupParams) -> Option<Self> {
+        let ring_size = u32::from(params.ring_size_dwords);
+        let entry_size = u32::from(params.entry_size_dwords);
+        if !(0x4000_0000..0x8000_0000).contains(&shadow)
+            || (0x4b00_0000..0x4b98_0000).contains(&shadow)
+            || shadow & 3 != 0
+            || entry_size == 0
+            || ring_size < 2 * entry_size
+            || ring_size % entry_size != 0
+        {
+            return None;
+        }
+        Some(Self {
+            shadow: shadow as u32,
+            doorbell,
+            ring_size,
+            entry_size,
+            published: 0,
+        })
+    }
+
+    fn sync(&mut self, io: &mut impl RegIo) {
+        let index = io.read32(self.shadow);
+        if index != self.published && index < self.ring_size && index % self.entry_size == 0 {
+            io.barrier();
+            io.write32_barrier(self.doorbell, index);
+            self.published = index;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct HostRxRings {
+    refill: Option<HostIndex>,
+    release: Option<HostIndex>,
+}
+
+impl HostRxRings {
+    pub const fn new() -> Self {
+        Self {
+            refill: None,
+            release: None,
+        }
+    }
+
+    pub fn bind(
+        &mut self,
+        rx: &RxdmaController,
+        kind: RxdmaRingKind,
+        params: &HttSringSetupParams,
+    ) {
+        let (hp, tp) = rx.ring_r2_hp_tp(kind);
+        match kind {
+            RxdmaRingKind::RemotePktBuf => {
+                self.refill = HostIndex::new(params.head_off32_remote_paddr, hp, params);
+            }
+            RxdmaRingKind::HostDest => {
+                self.release = HostIndex::new(params.tail_off32_remote_paddr, tp, params);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn sync(&mut self, io: &mut impl RegIo) {
+        if let Some(refill) = &mut self.refill {
+            refill.sync(io);
+        }
+        if let Some(release) = &mut self.release {
+            release.sync(io);
+        }
+    }
+}
 
 fn connect(
     io: &mut impl RegIo,

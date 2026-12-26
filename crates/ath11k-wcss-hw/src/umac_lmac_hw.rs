@@ -1580,19 +1580,14 @@ pub struct ParsedRxMgmtFrame {
     pub rssi_dbm: i32,
     /// SNR above -96 dBm noise floor (`rssi_dbm + 96`, matching `0x4b135e88`).
     pub snr_db: i32,
-    /// Lower 32 bits of RX TSF timestamp (`rx_msdu_end + 0x30`).
+    /// Lower 32 bits of the PPDU timestamp.
     pub tsf_l32: u32,
     /// 802.11 Frame Control field (first 2 bytes of payload).
     pub frame_ctl: u16,
 }
 
-/// Exact `LOCAL_PKT` buffer sub-struct offsets (`base_hdr = 0x08`, `RXDMA0 + 0x00d0..0x00dc` =
-/// `0x0114_00f4`, `0x00e8_0018`, `0x00a0_007c`, `0x0000_0008`).
-///
-/// Verified on live IPQ8074 silicon (`#365`, `DIAG = 0x20E8_0080`): in `LOCAL_PKT` mode `RXDMA0`
-/// packs raw TLV bodies directly at the configured offsets without a 4-byte TLV tag prefix
-/// (`0x0018 - 0x0008 = 16 B` = 4-dword `rx_attention` body; `0x00f4 - 0x00e8 = 12 B` = 3-dword
-/// `rx_mpdu_end` body; raw 802.11 payload starts directly at `+0x0114`).
+/// Offsets in the untagged LOCAL_PKT format. Tagged IPQ8074 descriptors
+/// include their TLV headers and place MPDU_START before MSDU_START.
 pub mod rx_local_pkt_off {
     pub const RX_ATTENTION: usize = 0x0008;
     /// `rx_attention` dword 1 (`+0x08 + 4 = +0x0c`): `BIT(31) = RX_ATTENTION_INFO1_FCS_ERR`.
@@ -1646,7 +1641,7 @@ fn is_valid_80211_mgmt_hdr(buf: &[u8], off: usize) -> bool {
 }
 
 #[inline]
-fn find_rxdma_mgmt_payload_offset(buf: &[u8]) -> Option<usize> {
+fn find_rxdma_mgmt_payload_offset(buf: &[u8], tagged: bool) -> Option<usize> {
     let pkt_off = rx_local_pkt_off::RX_PKT_HDR_ALT;
     if is_valid_80211_mgmt_hdr(buf, pkt_off) {
         return Some(pkt_off);
@@ -1657,7 +1652,8 @@ fn find_rxdma_mgmt_payload_offset(buf: &[u8]) -> Option<usize> {
     }
     // Legacy/unit-test fallback at `+0x00f4` ONLY when `+0x0114..+0x0118` is unpopulated zero,
     // so non-management Data/Control frames sitting at `+0x0114` can never be misclassified.
-    if buf[pkt_off] == 0
+    if !tagged
+        && buf[pkt_off] == 0
         && buf[pkt_off + 1] == 0
         && buf[pkt_off + 2] == 0
         && buf[pkt_off + 3] == 0
@@ -1684,66 +1680,69 @@ fn resolve_rxdma_raw_len(buf: &[u8], msdu_len_hint: u16) -> usize {
 /// `LOCAL_PKT` buffer (`bits[31:28]` = reject reason `1..=5`, `bits[27:16]` = 12-bit `raw_len`,
 /// `bits[15:0]` = first 16 bits at `+0x0114`). Returns `0` when the buffer is valid.
 pub fn diagnose_rxdma_local_pkt_reject(buf: &[u8], msdu_len_hint: u16) -> u32 {
-    if buf.len() < rx_local_pkt_off::RX_PKT_HDR_ALT + 24 {
-        return 0x1000_0000;
-    }
-    let w_pkt = u16::from_le_bytes([
-        buf[rx_local_pkt_off::RX_PKT_HDR_ALT],
-        buf[rx_local_pkt_off::RX_PKT_HDR_ALT + 1],
-    ]);
-    let attn_info1 = read_u32_le_slice(buf, rx_local_pkt_off::RX_ATTENTION_INFO1);
-    if (attn_info1 & rx_local_pkt_off::FCS_ERR_BIT) != 0 {
-        return 0x2000_0000 | (u32::from(msdu_len_hint & 0x0fff) << 16) | u32::from(w_pkt);
-    }
-    let raw_len = resolve_rxdma_raw_len(buf, msdu_len_hint);
-    if raw_len < 24 {
-        return 0x3000_0000 | (((raw_len as u32) & 0x0fff) << 16) | u32::from(w_pkt);
-    }
-    let payload_offset = match find_rxdma_mgmt_payload_offset(buf) {
-        Some(off) => off,
-        None => {
-            return 0x4000_0000 | (((raw_len as u32) & 0x0fff) << 16) | u32::from(w_pkt);
-        }
-    };
-    let frame_len_no_fcs = if raw_len >= 28 { raw_len - 4 } else { raw_len };
-    if payload_offset + frame_len_no_fcs > buf.len() {
-        return 0x5000_0000 | (((raw_len as u32) & 0x0fff) << 16) | u32::from(w_pkt);
-    }
-    0
+    parse_local_mgmt(buf, msdu_len_hint).err().unwrap_or(0)
 }
 
-/// Parse an `RXDMA0` `LOCAL_PKT` buffer (`>= 0x114 + 24` B) into an FCS-stripped 802.11
-/// Management frame slice descriptor. Rejects frames with `fcs_err == 1` (`rx_attention.info1`
-/// `+0x0c bit[31]`), non-management frames (`(frame_ctl & 0x0f) != 0`), or lengths shorter than
-/// a valid 802.11 mgmt header (`24 B`).
+/// Validate an RXDMA0 LOCAL_PKT and locate its FCS-stripped management frame.
 pub fn parse_rxdma_local_pkt_buffer(buf: &[u8], msdu_len_hint: u16) -> Option<ParsedRxMgmtFrame> {
-    if buf.len() < rx_local_pkt_off::RX_PKT_HDR_ALT + 24 {
-        return None;
-    }
+    parse_local_mgmt(buf, msdu_len_hint).ok()
+}
 
-    let attn_info1 = read_u32_le_slice(buf, rx_local_pkt_off::RX_ATTENTION_INFO1);
-    if (attn_info1 & rx_local_pkt_off::FCS_ERR_BIT) != 0 {
-        return None;
-    }
+fn parse_local_mgmt(buf: &[u8], msdu_len_hint: u16) -> core::result::Result<ParsedRxMgmtFrame, u32> {
+    use rx_local_pkt_off as off;
 
-    let raw_len = resolve_rxdma_raw_len(buf, msdu_len_hint);
-    if raw_len < 24 {
-        return None;
+    if buf.len() < off::RX_PKT_HDR_ALT + 24 {
+        return Err(0x1000_0000);
     }
-
-    // Strip trailing 4-byte 802.11 FCS when present (`raw_len >= 28`); preserve 24..27 B frames if
-    // hardware already trimmed FCS.
+    let first = u16::from_le_bytes([buf[off::RX_PKT_HDR_ALT], buf[off::RX_PKT_HDR_ALT + 1]]);
+    let reject = |reason: u32, length: usize| {
+        (reason << 28) | (((length as u32) & 0x0fff) << 16) | u32::from(first)
+    };
+    let hint = usize::from(msdu_len_hint);
+    let read = |offset| read_u32_le_slice(buf, offset);
+    let (tag, len, _) = decode_hw_tlv_header(read(off::RX_ATTENTION));
+    let tagged = tag == 0xd3;
+    let (raw_len, tsf_l32, rssi_raw) = if tagged {
+        // LOCAL_PKT on IPQ8074 carries a 4-byte tag before each descriptor.
+        // The PPDU ID occupies the high half of +0x0c, including bit 31.
+        if len != 12
+            || decode_hw_tlv_header(read(0x18)).0 != 0xcf
+            || decode_hw_tlv_header(read(0x7c)).0 != 0xd1
+            || decode_hw_tlv_header(read(0xa0)).0 != 0xd2
+            || decode_hw_tlv_header(read(0xe8)).0 != 0xd0
+        {
+            return Err(reject(2, hint));
+        }
+        let attention = read(0x10);
+        let done = read(0x14) & (1 << 31) != 0;
+        let mpdu_end = read(0xf0);
+        // FCS, MPDU/MSDU length, overflow, MIC and decrypt failures.
+        if !done || attention & 0xf803_0000 != 0 || mpdu_end & 0x001b_e000 != 0 {
+            return Err(reject(2, hint));
+        }
+        let msdu_len = (read(0x84) & 0x3fff) as usize;
+        if msdu_len < 28 || (hint != 0 && hint != msdu_len) {
+            return Err(reject(3, msdu_len));
+        }
+        (msdu_len, read(0x98), read(0x94) as i8)
+    } else {
+        if read(off::RX_ATTENTION_INFO1) & off::FCS_ERR_BIT != 0 {
+            return Err(reject(2, hint));
+        }
+        let length = resolve_rxdma_raw_len(buf, msdu_len_hint);
+        if length < 24 {
+            return Err(reject(3, length));
+        }
+        (length, read(off::RX_MSDU_END_TSF), read(off::RX_MSDU_END_PHY_META) as i8)
+    };
+    let payload_offset = find_rxdma_mgmt_payload_offset(buf, tagged)
+        .ok_or_else(|| reject(4, raw_len))?;
     let frame_len_no_fcs = if raw_len >= 28 { raw_len - 4 } else { raw_len };
-
-    let payload_offset = find_rxdma_mgmt_payload_offset(buf)?;
-    if payload_offset + frame_len_no_fcs > buf.len() {
-        return None;
+    let required = if tagged { raw_len } else { frame_len_no_fcs };
+    if payload_offset + required > buf.len() {
+        return Err(reject(5, raw_len));
     }
-
     let frame_ctl = u16::from_le_bytes([buf[payload_offset], buf[payload_offset + 1]]);
-    let tsf_l32 = read_u32_le_slice(buf, rx_local_pkt_off::RX_MSDU_END_TSF);
-    let phy_meta = read_u32_le_slice(buf, rx_local_pkt_off::RX_MSDU_END_PHY_META);
-    let rssi_raw = (phy_meta & 0xff) as i8;
     let rssi_dbm = if rssi_raw == 0 || rssi_raw == -128 {
         -55i32
     } else if rssi_raw > 0 {
@@ -1753,7 +1752,7 @@ pub fn parse_rxdma_local_pkt_buffer(buf: &[u8], msdu_len_hint: u16) -> Option<Pa
     };
     let snr_db = (rssi_dbm + 96).clamp(1, 95);
 
-    Some(ParsedRxMgmtFrame {
+    Ok(ParsedRxMgmtFrame {
         payload_offset,
         frame_len_no_fcs,
         rssi_dbm,
@@ -2802,9 +2801,14 @@ pub(crate) fn build_local_tx(
 
     let response_type = u32::from(!params.is_beacon && !params.no_ack);
     let pkt_type = u32::from(!params.is_5ghz);
-    // Use 6 Mbps OFDM on 5 GHz and 2 Mbps long-preamble CCK on 2.4 GHz.
-    // At 1 Mbps a 247-byte beacon already exceeds the 2 ms TX watchdog.
-    let rate_code = if params.is_5ghz { 3u32 } else { 2u32 };
+    // Leave time for the preamble and RF ramp inside the 2 ms M3 limit.
+    let rate_code = if params.is_5ghz {
+        3u32 // 6 Mbps OFDM
+    } else if params.frame_len_no_fcs > 384 {
+        0u32 // 11 Mbps CCK
+    } else {
+        2u32 // 2 Mbps CCK
+    };
     let mpdu_len_with_fcs = u32::from(params.frame_len_no_fcs) + 4;
     let chain_mask = u32::from(params.tx_chain_mask & 0x0f);
     let tpc = u32::from(params.tx_power_half_dbm);
@@ -3032,7 +3036,9 @@ pub(crate) fn build_local_tx(
     // Build 40-byte HwschSchedulerCmd pointing to `tlv_base_paddr`.
     let blocks_128b = (((HWSCH_CMD_TYPE2_TLV_STREAM_LEN + 127) >> 7) as u32) & 0x1ff;
     // PDG mode, MPDU information embedded in the scheduler TLV, no SIFS burst.
-    let flags0 = 1u32 << 22;
+    // Keep one schedule ID and sequence number over up to three reattempts.
+    let retries = if !params.is_5ghz && response_type != 0 { 3 } else { 0 };
+    let flags0 = (1u32 << 22) | (retries << 25);
     let flags1 = (0x3fffu32 << 16) | (u32::from(params.is_beacon) << 7);
     let paddr_hi_and_len =
         (((params.tlv_base_paddr >> 32) as u32) & 0xff) | (blocks_128b << 14) | (blocks_128b << 23);
@@ -3183,8 +3189,11 @@ impl PendingHwschTx {
                 }
             }
             HwschTxEvent::Exchange { schedule_id, acked } if schedule_id == self.schedule_id => {
-                self.exchange_status
-                    .get_or_insert(if acked { 0 } else { HWSCH_TX_NO_ACK });
+                if acked {
+                    self.exchange_status = Some(0);
+                } else if self.exchange_status.is_none() {
+                    self.exchange_status = Some(HWSCH_TX_NO_ACK);
+                }
             }
             _ => return None,
         }
@@ -4770,7 +4779,15 @@ impl TxPcuController {
         io.write32(wmac_base + 0x03008, 0x0000_0050);
         io.rmw_keep(wmac_base + 0x0300c, 0xffff_0000, 0x0000_6590);
         io.write32(wmac_base + 0x03050, 0x0000_01f4);
-        io.write32(wmac_base + 0x03088, 0x0000_7fff);
+        // TXDMA_MSDU_START_CFG1. Begin the first fetch with 16 free dwords
+        // and request a 32-byte minimum final burst. EAPOL M1 spans 131 bytes
+        // and otherwise starves TXPCU when only its last three bytes remain.
+        let msdu_start = if is_5ghz {
+            0x7fff
+        } else {
+            (32 << 15) | (127 << 8) | 16
+        };
+        io.write32(wmac_base + 0x03088, msdu_start);
         io.write32(wmac_base + 0x1e004, 0xffff_ffff);
         io.write32(wmac_base + 0x1e010, 0x0000_0000);
         io.rmw_keep(wmac_base + 0x1e014, 0xffff_0000, 0x0000_5dc0);
@@ -4890,6 +4907,51 @@ impl TxPcuController {
         io.write32(self.ampi_reg(Self::AMPI_LANE_MASK), 0xffff_ffff);
         // Stock `whal_reset` (`0x4b1c0d14..0x4b1c0d30`): enable `AMPI + 0x0008` (`bit[1]=1, bit[4]=0`).
         io.rmw_keep(self.ampi_reg(0x0008), 0x0003_ffed, 1u32 << 1);
+        io.barrier();
+    }
+
+    /// Program the 20 MHz response table used by TXPCU for hardware ACK and BA.
+    /// IPQ8074 uses five words per entry and four 7-bit indices per rate map.
+    pub fn configure_2g_responses<IO: RegIo>(&self, io: &mut IO, power_half_dbm: u8) {
+        // The first seven slots match the long/short CCK maps at 0x104..0x11c.
+        // Legacy OFDM and HT/VHT/HE frames select a 6, 12 or 24 Mbps reply.
+        // Each tuple contains (CCK, hardware rate code, ACK time, BA time) in us.
+        const RESPONSES: [(u32, u32, u32, u32); 10] = [
+            (1, 0, 202, 215),
+            (1, 1, 212, 238),
+            (1, 2, 248, 320),
+            (1, 3, 304, 448),
+            (1, 4, 106, 119),
+            (1, 5, 116, 142),
+            (1, 6, 152, 224),
+            (0, 3, 72, 96),
+            (0, 2, 64, 76),
+            (0, 1, 60, 64),
+        ];
+        let power = u32::from(power_half_dbm.min(20));
+        for (slot, (cck, rate, ack_us, ba_us)) in RESPONSES.into_iter().enumerate() {
+            let entry = self.reg(0x02b0 + 20 * slot as u32);
+            io.write32(entry, (power << 24) | (cck << 11));
+            io.write32(entry + 4, (rate << 24) | (1 << 16) | (power << 5));
+            io.write32(entry + 8, 0);
+            io.write32(entry + 12, 1 << 27);
+            io.write32(entry + 16, (ba_us << 16) | ack_us);
+        }
+
+        const OFDM: [u32; 8] = [9, 9, 8, 7, 9, 9, 8, 7];
+        const MCS: [u32; 12] = [7, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9];
+        for (offset, rates) in [
+            (0x0120, &OFDM[..]),
+            (0x0140, &MCS[..8]),
+            (0x0160, &MCS[..]),
+            (0x0190, &MCS[..]),
+            (0x0270, &MCS[..]),
+            (0x0e24, &MCS[..]),
+        ] {
+            for (slot, &index) in rates.iter().enumerate() {
+                io.write32(self.reg(offset + 4 * slot as u32), index * 0x0020_4081);
+            }
+        }
         io.barrier();
     }
 

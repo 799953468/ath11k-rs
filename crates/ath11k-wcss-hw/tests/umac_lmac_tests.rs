@@ -116,6 +116,29 @@ impl RegIo for SetBitPollingMockIo {
 }
 
 #[test]
+fn ipq8074_2g_local_frames_and_single_chain_responses() {
+    let mac = WmacId::Wmac2;
+    let mut io = MockRegIo::new();
+    let txpcu = TxPcuController::new(mac);
+    txpcu.configure_ota_tx_single_chain(&mut io, false);
+    txpcu.configure_2g_responses(&mut io, 18);
+    assert_eq!(io.last_write(mac.phys_base() + 0x3088), Some(0x0010_7f10));
+    let entry = txpcu.reg(0x2b0 + 2 * 20);
+    assert_eq!(io.last_write(entry), Some(0x1200_0800));
+    assert_eq!(io.last_write(entry + 4), Some(0x0201_0240));
+    assert_eq!(io.last_write(entry + 12), Some(1 << 27));
+    assert_eq!(io.last_write(entry + 16), Some((320 << 16) | 248));
+    assert_eq!(io.last_write(txpcu.reg(0x010c)), Some(0x0040_8102));
+    assert_eq!(io.last_write(txpcu.reg(0x012c)), Some(7 * 0x0020_4081));
+    assert_eq!(io.last_write(txpcu.reg(0x0144)), Some(8 * 0x0020_4081));
+    assert_eq!(io.last_write(txpcu.reg(0x0e50)), Some(9 * 0x0020_4081));
+
+    txpcu.configure_2g_responses(&mut io, 40);
+    assert_eq!(io.last_write(entry), Some(0x1400_0800));
+    assert_eq!(io.last_write(entry + 4), Some(0x0201_0280));
+}
+
+#[test]
 fn ipq8074_2g_tx_restart_preserves_installed_key_cache() {
     let mac = WmacId::Wmac2;
     let mut io = MockRegIo::new();
@@ -977,6 +1000,12 @@ fn su_ack_must_match_the_pending_exchange_across_polls_and_wrap() {
     let mut group = PendingHwschTx::new(id, false);
     assert_eq!(group.observe(command), Some(0));
 
+    let mut retry = PendingHwschTx::new(id, true);
+    for acked in [false, true] {
+        assert_eq!(retry.observe(HwschTxEvent::Exchange { schedule_id: id, acked }), None);
+    }
+    assert_eq!(retry.observe(command), Some(0));
+
     let mut ring = [0u32; 32];
     ring[26..30].copy_from_slice(&[0x3186, id, 0x0029_00ff, 0x10]);
     ring[30] = hw_tlv_header(0xc6, 40, 0);
@@ -1288,6 +1317,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     };
     let cmd = build_hwsch_cmd_type2_tx(&mut tlv_buf, &unicast).unwrap();
     let word = |off: usize| u32::from_le_bytes(tlv_buf[off..off + 4].try_into().unwrap());
+    assert_eq!((cmd.flags0 >> 25) & 15, 3);
     assert_eq!(cmd.flags1, 0x3fff_0000);
     assert_eq!(word(0x01c), 1 << 19);
     assert_eq!(word(0x0e4), 0x0200_0002);
@@ -1304,6 +1334,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     tx_io.preload(0x0caa_7014, 0x0001_0000); // stale invalid CRYPTO bits[20:16]=1 must be replaced!
     let txpcu = TxPcuController::new(WmacId::Wmac0);
     txpcu.configure_ota_tx_single_chain(&mut tx_io, true);
+    assert_eq!(tx_io.last_write(0x0ca8_3088), Some(0x7fff));
     assert_eq!(tx_io.last_write(0x0ca8_00d4), Some(0x00fa_c688));
     assert_eq!(tx_io.last_write(0x0ca8_00e4), Some(0x01fa_c688));
     assert_eq!(tx_io.last_write(0x0caa_7014), Some(0x010f_0000));
@@ -1468,6 +1499,97 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
         diagnose_rxdma_local_pkt_reject(&hk_buf, 148),
         0x4094_0808 // reason=4, raw_len=148 (0x094), w_pkt=0x0808
     );
+}
+
+#[test]
+fn ipq8074_tagged_management_rx_checks_completion_and_uses_msdu_start() {
+    let mut buf = [0u8; 512];
+    // Association request with the PPDU ID crossing 0x8000.
+    for (offset, word) in [
+        (0x08, 0x31a6u32),
+        (0x0c, 0x8001_0010),
+        (0x10, 0x0230_0141),
+        (0x14, 0x8000_0402),
+        (0x18, 0x1819e),
+        (0x1c, 0x8001_2010),
+        (0x7c, 0x81a2),
+        (0x84, 112),
+        (0x94, 40),
+        (0x98, 0x1234_5678),
+        (0xa0, 0x111a4),
+        (0xe8, 0x21a0),
+        (0xf0, 0x0220_0000),
+    ] {
+        buf[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    buf[0x118] = 2;
+    let frame = parse_rxdma_local_pkt_buffer(&buf, 0).unwrap();
+    assert_eq!(frame.payload_offset, 0x114);
+    assert_eq!(frame.frame_len_no_fcs, 108);
+    assert_eq!(frame.rssi_dbm, -56);
+    assert_eq!(frame.tsf_l32, 0x1234_5678);
+    assert_eq!(parse_rxdma_local_pkt_buffer(&buf, 112), Some(frame));
+    assert!(parse_rxdma_local_pkt_buffer(&buf, 113).is_none());
+    for (offset, mask) in [(0x13, 0x80), (0x17, 0x80), (0xf2, 8), (0x12, 1), (0x7c, 2)] {
+        let mut bad = buf;
+        bad[offset] ^= mask;
+        assert!(parse_rxdma_local_pkt_buffer(&bad, 112).is_none());
+        assert_eq!(diagnose_rxdma_local_pkt_reject(&bad, 112) >> 28, 2);
+    }
+}
+
+#[test]
+fn linux_rxdma_shadow_indices_drive_only_the_host_side_of_each_ring() {
+    use ath11k_wcss_hw::ap_rx::HostRxRings;
+    use ath11k_wcss_hw::umac_lmac_hw::HttSringSetupParams;
+
+    let rx = RxdmaController::new(WmacId::Wmac2);
+    let mut io = MockRegIo::new();
+    let mut host = HostRxRings::new();
+    let mut setup = [0u8; 52];
+    setup[..4].copy_from_slice(&[0x0b, 2, 0, 1]);
+    setup[12..16].copy_from_slice(&0x0202_2000u32.to_le_bytes());
+    let mut params = HttSringSetupParams::parse(&setup).unwrap();
+    params.head_off32_remote_paddr = 0x5100_003c;
+    params.tail_off32_remote_paddr = 0x5200_003c;
+    let kind = rx.setup_ring_from_htt(&mut io, &params).unwrap();
+    host.bind(&rx, kind, &params);
+    let (hp, tp) = rx.ring_r2_hp_tp(kind);
+    io.preload(tp, 10);
+    io.preload(0x5100_003c, 8190);
+    host.sync(&mut io);
+    assert_eq!(io.read32(hp), 8190);
+    assert_eq!(io.read32(tp), 10);
+
+    for index in [8192, 7, u32::MAX] {
+        io.preload(0x5100_003c, index);
+        host.sync(&mut io);
+        assert_eq!(io.read32(hp), 8190);
+    }
+    io.preload(0x5100_003c, 0);
+    host.sync(&mut io);
+    assert_eq!(io.read32(hp), 0);
+
+    params.ring_type = 0;
+    params.ring_id = 7;
+    params.entry_size_dwords = 8;
+    params.head_off32_remote_paddr = 0x5200_0040;
+    params.tail_off32_remote_paddr = 0x5100_0040;
+    let kind = rx.setup_ring_from_htt(&mut io, &params).unwrap();
+    host.bind(&rx, kind, &params);
+    let (dst_hp, dst_tp) = rx.ring_r2_hp_tp(kind);
+    io.preload(dst_hp, 48);
+    io.preload(0x5100_0040, 24);
+    host.sync(&mut io);
+    assert_eq!(io.read32(dst_hp), 48);
+    assert_eq!(io.read32(dst_tp), 24);
+
+    params.tail_off32_remote_paddr = 0x4b95_7000;
+    host.bind(&rx, kind, &params);
+    io.preload(0x5100_0040, 40);
+    io.preload(0x4b95_7000, 16);
+    host.sync(&mut io);
+    assert_eq!(io.read32(dst_tp), 24);
 }
 
 #[test]
