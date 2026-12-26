@@ -247,6 +247,13 @@ fn ipq8074_uses_address_search_for_keys_and_avoids_the_crypto_test_engine() {
         assert_eq!(io.last_write(mac.phys_base() + 0xc1bc), Some(mac as u32));
         assert_eq!(io.last_write(0x0ca4_4864), Some(0x4b94_2000));
         assert_eq!(io.last_write(0x0ca4_486c), Some(256));
+        for ctrl in [
+            mac.phys_base() + 0xc1ac,
+            mac.phys_base() + 0x151b8,
+            0x0ca4_4870,
+        ] {
+            assert_eq!(io.last_write(ctrl), Some(0x3000_0280));
+        }
         for offset in [0x20, 0x44, 0x48] {
             assert_eq!(io.last_write(crypto.reg(offset)), None);
         }

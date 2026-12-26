@@ -17,7 +17,10 @@ pub const AST_HASH: u16 = 0;
 /// Keep the address search caches disabled while Q6 publishes entries
 /// directly in shared memory. Linux can still supply the exact index to TCL.
 pub fn configure_address_search(io: &mut impl RegIo, mac: WmacId, ast_base: u32) {
-    const SEARCH_CTRL: u32 = (0xff << 16) | (1 << 9) | MAX_PEERS as u32;
+    // Every lookup starts at zero with the cache disabled. Budget for
+    // all 128 DDR probes, including peers mapped near the end after churn.
+    const SEARCH_TIMEOUT: u32 = 0x3000;
+    const SEARCH_CTRL: u32 = (SEARCH_TIMEOUT << 16) | (1 << 9) | MAX_PEERS as u32;
     let rxpcu = WmacSubBlock::Rxpcu.phys_base(mac);
     let rxole = WmacSubBlock::Rxole.phys_base(mac);
     // Stock Q6 0x4b362350..0x4b3624bc and 0x4b3650bc..0x4b365118.
