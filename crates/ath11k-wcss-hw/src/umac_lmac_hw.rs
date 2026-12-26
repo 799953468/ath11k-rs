@@ -3285,17 +3285,25 @@ impl CoupledRxWatchdog {
 
     /// The 1 MHz MIB counter wraps. Allow a full beacon interval for normal idle gaps.
     pub fn needs_restart(&mut self, cycles: u32, clear: u32, irqs: u32, cca: u32) -> bool {
-        const TIMEOUT_US: u32 = 150_000;
+        const IDLE_TIMEOUT_US: u32 = 150_000;
+        const LATCHED_TIMEOUT_US: u32 = 1_000_000;
 
         // RXTD can retain the last primary RSSI (e.g. 0x8080_cf00) after the
         // secondary lanes go idle. A change in any lane still indicates progress.
-        if cca & 0xffff_00ff != 0x8080_0000 || (clear == 0 && irqs == 0) {
+        if cca == 0 || (clear == 0 && irqs == 0) {
             self.stalled_since = None;
             return false;
         }
         if let Some((start, last_clear, last_irqs, last_cca)) = self.stalled_since {
             if clear == last_clear && irqs == last_irqs && cca == last_cca {
-                if cycles.wrapping_sub(start) < TIMEOUT_US {
+                // All three lanes can also latch a non-idle sample (0xf3ce_cd00).
+                // Require a full second of identical samples before treating it as stuck.
+                let timeout_us = if cca & 0xffff_00ff == 0x8080_0000 {
+                    IDLE_TIMEOUT_US
+                } else {
+                    LATCHED_TIMEOUT_US
+                };
+                if cycles.wrapping_sub(start) < timeout_us {
                     return false;
                 }
                 self.stalled_since = None;

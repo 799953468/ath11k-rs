@@ -1338,3 +1338,18 @@ fn coupled_rx_distinguishes_a_latched_primary_from_live_rssi() {
     assert!(!guard.needs_restart(600_000, 7, 5, 0x9898_9800));
     assert!(!guard.needs_restart(750_000, 7, 5, 0x9898_9800));
 }
+
+#[test]
+fn coupled_rx_times_out_a_frozen_multilane_sample_only_after_one_second() {
+    use ath11k_wcss_hw::umac_lmac_hw::CoupledRxWatchdog;
+
+    let mut guard = CoupledRxWatchdog::new();
+    let latched = 0xf3ce_cd00;
+    assert!(!guard.needs_restart(0, 1, 4, latched));
+    assert!(!guard.needs_restart(999_999, 1, 4, latched));
+    assert!(!guard.needs_restart(1_000_000, 2, 4, latched));
+    assert!(!guard.needs_restart(2_000_000, 2, 5, latched));
+    assert!(!guard.needs_restart(3_000_000, 2, 5, 0xf4ce_cd00));
+    assert!(!guard.needs_restart(4_000_000, 2, 5, latched));
+    assert!(guard.needs_restart(5_000_000, 2, 5, latched));
+}
