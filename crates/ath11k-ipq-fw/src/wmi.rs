@@ -1109,6 +1109,43 @@ fn fixed_param_bytes(pkt: &WmiPacket) -> Result<&[u8]> {
     Ok(&tlv.value)
 }
 
+/// Linux wmi_peer_reorder_queue_setup_cmd with a 40-bit REO queue address.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LinuxReorderQueue {
+    pub vdev_id: u8,
+    pub mac: [u8; 6],
+    pub tid: u8,
+    pub queue_paddr: u64,
+    pub ba_window: u16,
+}
+
+pub fn parse_linux_reorder_queue(tlvs: &[u8]) -> Option<LinuxReorderQueue> {
+    let header = tlvs.get(..4)?;
+    let fixed_len = u16::from_le_bytes([header[0], header[1]]) as usize;
+    let fixed = tlvs.get(4..4 + fixed_len)?;
+    if fixed.len() < 36 {
+        return None;
+    }
+    let tid = read_u32(fixed, 12);
+    let queue_paddr = u64::from(read_u32(fixed, 16)) | (u64::from(read_u32(fixed, 20)) << 32);
+    if tid > 16 || queue_paddr == 0 || queue_paddr >> 40 != 0 {
+        return None;
+    }
+    // queue_no precedes the valid flag and the actual BA window.
+    let ba_window = if read_u32(fixed, 28) != 0 {
+        u16::try_from(read_u32(fixed, 32)).ok()?
+    } else {
+        64
+    };
+    Some(LinuxReorderQueue {
+        vdev_id: u8::try_from(read_u32(fixed, 0)).ok()?,
+        mac: fixed[4..10].try_into().ok()?,
+        tid: tid as u8,
+        queue_paddr,
+        ba_window,
+    })
+}
+
 /// Decode the Linux ath11k WMI_BCN_TMPL_CMDID payload after the command header.
 /// The byte array can include alignment padding. Only buf_len belongs in the MPDU.
 pub fn parse_linux_beacon_template(tlvs: &[u8]) -> Option<(u32, &[u8])> {

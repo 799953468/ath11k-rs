@@ -458,6 +458,45 @@ fn wmi_tlv_codec_and_full_vdev_peer_lifecycle() {
 }
 
 #[test]
+fn linux_reorder_setup_keeps_queue_number_separate_from_ba_window() {
+    use ath11k_ipq_fw::wmi::parse_linux_reorder_queue;
+
+    let mut cmd = [0u8; 40];
+    cmd[0] = 36;
+    cmd[4] = 1;
+    cmd[8..14].copy_from_slice(&[2, 3, 4, 5, 6, 7]);
+    cmd[16] = 16;
+    cmd[20..28].copy_from_slice(&0x12_3456_7800u64.to_le_bytes());
+    cmd[28] = 16;
+    cmd[36..40].copy_from_slice(&256u32.to_le_bytes());
+    assert_eq!(parse_linux_reorder_queue(&cmd).unwrap().ba_window, 64);
+    cmd[32] = 1;
+    let setup = parse_linux_reorder_queue(&cmd).unwrap();
+    assert_eq!(setup.vdev_id, 1);
+    assert_eq!(setup.mac, [2, 3, 4, 5, 6, 7]);
+    assert_eq!(setup.tid, 16);
+    assert_eq!(setup.queue_paddr, 0x12_3456_7800);
+    assert_eq!(setup.ba_window, 256);
+    assert_eq!(parse_linux_reorder_queue(&cmd[..39]), None);
+    cmd[16] = 17;
+    assert_eq!(parse_linux_reorder_queue(&cmd), None);
+    cmd[16] = 0;
+    cmd[25] = 1;
+    assert_eq!(parse_linux_reorder_queue(&cmd), None);
+}
+
+#[test]
+fn peer_unmap2_carries_the_complete_vdev_and_peer_identity() {
+    let mac = [0x02, 0x80, 0x74, 0x52, 0x55, 0x54];
+    for vdev in [0, 1] {
+        assert_eq!(
+            ath11k_ipq_fw::htt::encode_peer_unmap2(vdev, 0x1234, mac),
+            [0x1f, vdev, 0x34, 0x12, 2, 0x80, 0x74, 0x52, 0x55, 0x54, 0, 0]
+        );
+    }
+}
+
+#[test]
 fn htt_and_dp_descriptors_and_packet_loopback() {
     let profile = HardwareProfile::ipq6018_hw1();
     let mut htt = HttEngine::new(&profile);

@@ -56,6 +56,16 @@ impl HttT2hMsgType {
     }
 }
 
+/// Linux htt_t2h_peer_unmap_event, including the vdev and unicast peer address.
+pub fn encode_peer_unmap2(vdev_id: u8, peer_id: u16, mac: [u8; 6]) -> [u8; 12] {
+    let mut event = [0u8; 12];
+    event[0] = HttT2hMsgType::PeerUnmap as u8;
+    event[1] = vdev_id;
+    event[2..4].copy_from_slice(&peer_id.to_le_bytes());
+    event[4..10].copy_from_slice(&mac);
+    event
+}
+
 /// HTT `SRING_SETUP` parameters sent by host to bind a HAL SRNG ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttSringSetupCmd {

@@ -46,15 +46,14 @@ const SRNG_MISC_CONSUMER_EN: u32 = 0x40;
 
 /// Exact physical address of the un-XPU-protected 512 KiB IPQ8074 CE DMA pool verified
 /// directly from stock `q6_fw.elf` (`gp+0x1170 = 0x4b7fd170`: `vaddr=0x4b900000, paddr=0x4b900000, size=0x80000`).
-/// Upper 224 KiB (`0x4b94_8000..=0x4b97_ffff`) is reserved for LMAC AST/RXDMA0/HWSCH/TX buffers,
-/// so `CeDmaPools` MUST fit strictly inside `0x4b90_0000..=0x4b94_7fff` (`0x48000` bytes).
+/// The first 264 KiB cover all CE pools. The IPQ8074 REO LUT starts at 0x4b94_2000.
 #[cfg(feature = "ipq8074")]
 pub const IPQ8074_CE_DMA_POOL_PHYS: usize = 0x4b90_0000;
 #[cfg(feature = "ipq8074")]
 #[allow(dead_code)]
 pub const IPQ8074_CE_DMA_POOL_SIZE: usize = 0x0008_0000;
 #[cfg(feature = "ipq8074")]
-pub const IPQ8074_CE_DMA_POOL_MAX_BYTES: usize = 0x0004_8000;
+pub const IPQ8074_CE_DMA_POOL_MAX_BYTES: usize = 0x0004_2000;
 
 /// Power-of-two ring depth per CE pipe (`>= 8`; total `CeDmaPools` = `0x40c80` <= 512 KiB).
 pub const CE_RING_LEN: usize = 16;

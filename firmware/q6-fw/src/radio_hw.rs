@@ -2,7 +2,7 @@
 //!
 //! Default build (`ipq8074` without `experimental_ota_rf`) preserves the **100% proven-safe `v0.2`
 //! MMIO sequence** (`m3=a0:1/1,b:1/1`, `rf=b:0x40050200`, zero Ethernet drops, zero brownouts,
-//! zero reboots across 6+ live QNAP 301w tests), strictly inside `0x4b94_8000..0x4b97_ffff`.
+//! zero reboots across 6+ live QNAP 301w tests), strictly inside `0x4b94_2000..0x4b97_ffff`.
 //!
 //! Aggressive uncalibrated OTA RF wakeup (`wl_rfa_wakeup`, 4-chain `TXTD`/`PHYRF`, active `HWSCH`
 //! CMD/Status rings, and `RXDMA0` `LOCAL_PKT`/`FW_DEST` DMA arming) is gated behind the opt-in
@@ -714,7 +714,7 @@ mod ipq8074_impl {
 /// - DBS-safe `PHYA0` + `PHYB` RF wake (`dbs_safe_rfa_wake`, ZERO `+0x1d430c bit[16]` hijack).
 /// - Zero-PA passive RX-only RF/PHY bring-up on `WMI_VDEV_START` (`bring_up_phy_rx_only`).
 /// - NSS-safe FW-owned `RXDMA0` (`LOCAL_PKT` + `FW_DEST`) & `RXPCU` (`+0x15064` only) armed
-///   STRICTLY AFTER `WMI_VDEV_UP`, strictly inside `0x4b94_8000..=0x4b97_ffff` (ZERO `0x4b98_0000+`).
+///   STRICTLY AFTER `WMI_VDEV_UP`, strictly inside `0x4b94_2000..=0x4b97_ffff` (ZERO `0x4b98_0000+`).
 /// - Live SMEM `421` telemetry (`rf=a0:0x<id>,b:0x<id> rx=<pkts>/<bytes>`) without SMP2P fatal.
 /// - Optional single-chain (`chain 0`) `<= 10 dBm` BDF-calibrated TX ONLY when
 ///   `feature = "experimental_ota_tx_1chain"` is enabled.
@@ -803,17 +803,19 @@ mod ipq8074_impl {
     }
 
     // ------------------------------------------------------------------------
-    // Strictly Verified Non-Overlapping DDR Layout (`0x4b94_8000..=0x4b97_ffff`)
+    // CE, REO and the LMAC pools share the same uncached 512 KiB DDR window.
     // ------------------------------------------------------------------------
-    const STOCK_POOL_MIN: u32 = 0x4b94_8000;
+    const STOCK_POOL_MIN: u32 = 0x4b94_2000;
     const STOCK_POOL_MAX: u32 = 0x4b97_ffff;
 
-    const AST_DDR_BASE: u32 = 0x4b94_8000; // 16 KiB (`..=0x4b94_bfff`, 1024 * 16 B)
+    // IDs are one-based. The hardware indexes the REO LUT directly by ID and TID.
+    const REO_QDESC_LUT_DDR_BASE: u32 = STOCK_POOL_MIN;
+    const REO_QDESC_LUT_SLOTS: usize =
+        (crate::htc_wmi_htt::MAX_PEERS + 1) * ReoQdescLutEntry::TIDS_PER_PEER;
+    const AST_DDR_BASE: u32 = 0x4b94_8000;
     const AST_ENTRY_COUNT: u16 = 1024;
-    const REO_QDESC_LUT_DDR_BASE: u32 = 0x4b94_c000; // 8 KiB (`..=0x4b94_dfff`, 1024 * 8 B)
-    const REO_QDESC_LUT_SLOTS: usize = 1024;
-    const TQM_PEER_QDESC_DDR_BASE: u32 = 0x4b94_e000; // 8 KiB (`..=0x4b94_ffff`, 64 * 128 B)
-    const TQM_PEER_QDESC_SLOTS: usize = 64;
+    const TQM_PEER_QDESC_DDR_BASE: u32 = 0x4b94_c000;
+    const TQM_PEER_QDESC_SLOTS: usize = crate::htc_wmi_htt::MAX_PEERS;
     const PEER_TABLE_DDR_BASE: u32 = 0x4b95_0000; // 32 KiB (`..=0x4b95_7fff`, 256 * 128 B)
     const MAX_PEER_SLOTS: usize = 256;
     const GROUP_KEY_SLOT_BASE: usize = MAX_PEER_SLOTS - 16;
@@ -908,15 +910,18 @@ mod ipq8074_impl {
 
     const DEFAULT_BDF_DDR_BASE: u32 = 0x4b0c_0000;
 
-    // Compile-time invariants proving ZERO access outside `0x4b94_8000..=0x4b97_ffff`.
-    const _: () = assert!(AST_DDR_BASE >= STOCK_POOL_MIN);
-    const _: () = assert!(AST_DDR_BASE + (AST_ENTRY_COUNT as u32) * 16 <= REO_QDESC_LUT_DDR_BASE);
     const _: () = assert!(
-        REO_QDESC_LUT_DDR_BASE + (REO_QDESC_LUT_SLOTS as u32) * 8 <= TQM_PEER_QDESC_DDR_BASE
+        crate::ce_dma::IPQ8074_CE_DMA_POOL_PHYS + crate::ce_dma::IPQ8074_CE_DMA_POOL_MAX_BYTES
+            <= STOCK_POOL_MIN as usize
     );
+    const _: () =
+        assert!(REO_QDESC_LUT_DDR_BASE + (REO_QDESC_LUT_SLOTS as u32) * 8 <= AST_DDR_BASE);
+    const _: () = assert!(AST_DDR_BASE + (AST_ENTRY_COUNT as u32) * 16 <= TQM_PEER_QDESC_DDR_BASE);
     const _: () = assert!(
         TQM_PEER_QDESC_DDR_BASE + (TQM_PEER_QDESC_SLOTS as u32) * 128 <= PEER_TABLE_DDR_BASE
     );
+    const _: () = assert!(crate::htc_wmi_htt::MAX_PEERS < GROUP_KEY_SLOT_BASE);
+    const _: () = assert!(PEER_TABLE_DDR_BASE + MAX_PEER_SLOTS as u32 * 128 <= BCN_TMPL_DDR_BASE);
     const _: () =
         assert!(RXDMA_LOCAL_LINK_BUF_BASE + 2 * RXDMA_LOCAL_LINK_POOL_STRIDE <= 0x4b95_b000);
     const _: () = assert!(
@@ -1390,7 +1395,7 @@ mod ipq8074_impl {
         }
         let mut i = 0usize;
         while i < len {
-            // SAFETY: Bounds strictly verified inside `0x4b94_8000..=0x4b97_ffff`.
+            // SAFETY: Bounds strictly verified inside `0x4b94_2000..=0x4b97_ffff`.
             unsafe {
                 ptr::write_volatile((dst_paddr as usize + i) as *mut u8, 0);
             }
@@ -2213,9 +2218,9 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx39 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx40 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx101 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx108 m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")
@@ -2308,8 +2313,7 @@ mod ipq8074_impl {
         let mut reg_io = PhysMmio;
         let _ =
             umac_lmac_hw::init_umac_datapath(&mut reg_io, u64::from(AST_DDR_BASE), AST_ENTRY_COUNT);
-        // Zero and bind Q6-owned `REO` QDESC LUT (`0x4b94_c000`) & `TQM` peer QDESC pool (`0x4b94_e000`),
-        // strictly NEVER touching host-owned `REO` hash/aging registers (`0x0ca3_8004..10`/`0x0ca3_8564..70`).
+        // Initialize the firmware-owned tables before publishing their base addresses.
         zero_ddr(AST_DDR_BASE, (AST_ENTRY_COUNT as usize) * 16);
         zero_ddr(REO_QDESC_LUT_DDR_BASE, REO_QDESC_LUT_SLOTS * 8);
         zero_ddr(TQM_PEER_QDESC_DDR_BASE, TQM_PEER_QDESC_SLOTS * 128);
@@ -2981,7 +2985,7 @@ mod ipq8074_impl {
         flow_desc.set_tid_bitmap(TqmTxMsduFlowDesc::ALL_TIDS_MASK);
         let mut mpdu_desc = TqmTxMpduQueueDesc::new(sw_peer_id, 0, 64);
         mpdu_desc.set_tid_bitmap(TqmTxMsduFlowDesc::ALL_TIDS_MASK);
-        // SAFETY: `flow_paddr` and `mpdu_paddr` are 64-byte aligned inside `0x4b94_e000..=0x4b94_ffff`.
+        // SAFETY: `flow_paddr` and `mpdu_paddr` are 64-byte aligned inside `0x4b94_c000..=0x4b94_ffff`.
         unsafe {
             ptr::write_volatile(flow_paddr as usize as *mut TqmTxMsduFlowDesc, flow_desc);
             ptr::write_volatile(mpdu_paddr as usize as *mut TqmTxMpduQueueDesc, mpdu_desc);
@@ -3084,13 +3088,17 @@ mod ipq8074_impl {
         queue_paddr: u64,
         ba_win: u16,
     ) {
-        if sw_peer_id == 0 || queue_paddr == 0 {
+        if sw_peer_id == 0
+            || usize::from(sw_peer_id) > crate::htc_wmi_htt::MAX_PEERS
+            || usize::from(tid) >= ReoQdescLutEntry::TIDS_PER_PEER
+            || queue_paddr == 0
+        {
             return;
         }
         let lut_idx = ReoQdescLutEntry::lut_slot(sw_peer_id, tid, REO_QDESC_LUT_SLOTS);
         let lut_paddr = REO_QDESC_LUT_DDR_BASE + (lut_idx as u32) * 8;
         let lut_entry = ReoQdescLutEntry::new(queue_paddr, ba_win);
-        // SAFETY: `lut_paddr` is 8-byte aligned strictly inside `0x4b94_c000..=0x4b94_dfff`.
+        // SAFETY: `lut_paddr` is 8-byte aligned and inside the REO LUT by the ID and TID checks.
         unsafe {
             ptr::write_volatile(lut_paddr as usize as *mut ReoQdescLutEntry, lut_entry);
         }

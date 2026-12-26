@@ -5573,7 +5573,7 @@ impl TqmTxMpduQueueDesc {
 }
 
 /// 8-byte `REO` `QDESC_LUT` entry mapping `(hw_peer_id, tid)` -> Host `RX_REO_QUEUE` paddr
-/// populated by `WMI_PEER_REORDER_QUEUE_SETUP_CMDID (0x0000_600b)`.
+/// populated by `WMI_PEER_REORDER_QUEUE_SETUP_CMDID (0x0000_6013)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(8))]
 pub struct ReoQdescLutEntry {
