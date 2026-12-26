@@ -1713,50 +1713,11 @@ impl HtcWmiHttEngine {
                 }
             }
             WMI_BCN_TMPL_CMDID => {
-                // Linux 7.3.x `ath11k.ko` (`ath11k_wmi_bcn_tmpl`):
-                // TLV 1 (`0x0067`, typically 4+52B = 56B): vdev_id at +0x04, buf_len at +0x34.
-                // TLV 2 (`0x0069`, 4+8B = 12B): wmi_bcn_prb_info.
-                // TLV 3 (`0x0011`, 4+N B): raw 802.11 Beacon frame.
-                // Walk TLV headers dynamically so kernel struct growth never misaligns TLV 3.
-                if tlv_stream.len() >= 12 {
-                    let tlv1_hdr = read_u32_le(tlv_stream, 0);
-                    let tlv1_len = (tlv1_hdr & 0xffff) as usize;
-                    let vdev_id = read_u32_le(tlv_stream, 0x04);
-                    let hdr_buf_len = if tlv1_len >= 52 && tlv_stream.len() >= 0x38 {
-                        read_u32_le(tlv_stream, 0x34) as usize
-                    } else {
-                        0
-                    };
-
-                    let mut cur = 4usize.saturating_add((tlv1_len + 3) & !3);
-                    let mut bcn_slice: &[u8] = &[];
-                    while cur + 4 <= tlv_stream.len() {
-                        let th = read_u32_le(tlv_stream, cur);
-                        let tag = ((th >> 16) & 0xffff) as u16;
-                        let len = (th & 0xffff) as usize;
-                        let body = cur + 4;
-                        let next = body.saturating_add((len + 3) & !3);
-                        if tag == WMI_TAG_ARRAY_BYTE {
-                            let avail = tlv_stream.len().saturating_sub(body);
-                            let take = if hdr_buf_len > 0 {
-                                hdr_buf_len.min(len).min(avail)
-                            } else {
-                                len.min(avail)
-                            };
-                            if take > 0 {
-                                bcn_slice = &tlv_stream[body..body + take];
-                            }
-                            break;
-                        }
-                        if next <= cur {
-                            break;
-                        }
-                        cur = next;
-                    }
-                    if !bcn_slice.is_empty() {
-                        let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                        radio_hw::on_bcn_tmpl(pdev_id, vdev_id, bcn_slice);
-                    }
+                if let Some((vdev_id, frame)) =
+                    ath11k_ipq_fw::wmi::parse_linux_beacon_template(tlv_stream)
+                {
+                    let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
+                    radio_hw::on_bcn_tmpl(pdev_id, vdev_id, frame);
                 }
             }
             WMI_MGMT_TX_SEND_CMDID => {

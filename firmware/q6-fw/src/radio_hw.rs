@@ -2213,7 +2213,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx34 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx39 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx101 m3=a0:");
         #[cfg(all(
@@ -2797,7 +2797,7 @@ mod ipq8074_impl {
     }
 
     pub fn on_bcn_tmpl(pdev_id: u32, vdev_id: u32, bcn_bytes: &[u8]) {
-        if bcn_bytes.len() < 24 {
+        if bcn_bytes.len() < 36 || bcn_bytes.len() > BCN_TMPL_SLOT_SIZE as usize - 64 {
             return;
         }
         #[cfg(not(feature = "experimental_ota_tx_1chain"))]
@@ -2813,8 +2813,7 @@ mod ipq8074_impl {
             first + usize::from(pending.map(|(_, addr)| addr) == Some(first_paddr))
         };
         let dst_paddr = BCN_TMPL_DDR_BASE + (slot as u32) * BCN_TMPL_SLOT_SIZE;
-        let copy_len = bcn_bytes.len().min((BCN_TMPL_SLOT_SIZE as usize) - 64);
-        copy_to_ddr(dst_paddr, &bcn_bytes[..copy_len]);
+        copy_to_ddr(dst_paddr, bcn_bytes);
 
         #[cfg(feature = "experimental_ota_tx_1chain")]
         {
@@ -2826,7 +2825,7 @@ mod ipq8074_impl {
                 let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
                 st.bcn_active = true;
                 st.bcn_vdev_id = (vdev_id & 0x0f) as u8;
-                st.bcn_len = copy_len as u16;
+                st.bcn_len = bcn_bytes.len() as u16;
                 st.bcn_paddr = dst_paddr;
                 st.mac_addr = bcn_ta;
             }

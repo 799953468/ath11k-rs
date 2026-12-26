@@ -467,11 +467,12 @@ Verified from `ath11k_wmi_bcn_tmpl` (`0xa640..0xa718`) and `ath11k_wmi_tlv_op_rx
 - **TLV 1 (`+0x00..+0x37`)**: Tag **`0x0067`** (`WMI_TAG_BCN_TMPL_CMD`), `len = 52` (`0x34`):
   - `+0x04`: `vdev_id`
   - `+0x08`: `tim_ie_offset` (byte offset of the 802.11 TIM IE inside the beacon frame, so Q6 updates DTIM count/bitmap dynamically!)
-  - `+0x0c`: `csa_switch_count_offset` (0 if no CSA)
-  - `+0x10`: `ext_csa_switch_count_offset`
-  - `+0x14`: `csa_event_bitmap`
+  - `+0x0c`: `buf_len` (exact unpadded length of the 802.11 Beacon frame in bytes)
+  - `+0x10`: `csa_switch_count_offset` (0 if no CSA)
+  - `+0x14`: `ext_csa_switch_count_offset`
+  - `+0x18`: `csa_event_bitmap`
   - `+0x1c`: `mbssid_ie_offset`
-  - `+0x34`: `buf_len` (exact unpadded length of the 802.11 Beacon frame in bytes)
+  - `+0x34`: `ema_params`
 - **TLV 2 (`+0x38..+0x43`)**: Tag **`0x0069`** (`WMI_TAG_BCN_PRB_INFO`), `len = 8`: `{ caps (u32), erp (u32) }` (zeroed by `ath11k`).
 - **TLV 3 (`+0x44..`)**: Tag **`0x0011`** (`WMI_TAG_ARRAY_BYTE`), `len = buf_len` (4-byte padded): **complete raw 802.11 Beacon frame** (starts with `0x80 0x00` FC, duration, `ff:ff:ff:ff:ff:ff` DA, AP BSSID SA/BSSID, seqctl, 8B TSF timestamp placeholder, 2B beacon interval, 2B capability, SSID/Rates/DS/TIM/RSN/HT/VHT/HE IEs!).
 - **Beacon Interrupt Events in Linux 7.3.9 `ath11k.ko`**:

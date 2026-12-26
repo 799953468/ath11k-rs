@@ -296,6 +296,46 @@ fn htc_frame_with_credit_and_lookahead_trailers_round_trips() {
 }
 
 #[test]
+fn linux_beacon_template_excludes_padding_and_rejects_truncation() {
+    use ath11k_ipq_fw::wmi::parse_linux_beacon_template;
+
+    for fixed_len in [12, 52, 56] {
+        let mut fixed = vec![0; fixed_len];
+        fixed[..4].copy_from_slice(&3u32.to_le_bytes());
+        fixed[8..12].copy_from_slice(&269u32.to_le_bytes());
+        if fixed_len >= 52 {
+            fixed[48..52].copy_from_slice(&1u32.to_le_bytes()); // ema_params
+        }
+        let mut frame = vec![0; 269];
+        frame[0] = 0x80;
+        frame[268] = 0xab;
+        let mut array = frame.clone();
+        array.extend_from_slice(&[0xaa; 3]);
+        let packet = WmiPacket::new(
+            0x7003,
+            vec![
+                WmiTlv::new(0x67, fixed),
+                WmiTlv::new(0x69, vec![0; 8]),
+                WmiTlv::new(0x11, array),
+            ],
+        );
+        let mut bytes = packet.encode().unwrap();
+        let tlvs = &mut bytes[4..];
+        assert_eq!(
+            parse_linux_beacon_template(tlvs),
+            Some((3, frame.as_slice()))
+        );
+        for end in 0..tlvs.len() {
+            assert_eq!(parse_linux_beacon_template(&tlvs[..end]), None);
+        }
+        for invalid_len in [0u32, 35, 273, u32::MAX] {
+            tlvs[12..16].copy_from_slice(&invalid_len.to_le_bytes());
+            assert_eq!(parse_linux_beacon_template(tlvs), None);
+        }
+    }
+}
+
+#[test]
 fn wmi_tlv_codec_and_full_vdev_peer_lifecycle() {
     let raw_pkt = WmiPacket::new(
         0x3000,

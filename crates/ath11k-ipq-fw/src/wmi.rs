@@ -1109,6 +1109,39 @@ fn fixed_param_bytes(pkt: &WmiPacket) -> Result<&[u8]> {
     Ok(&tlv.value)
 }
 
+/// Decode the Linux ath11k WMI_BCN_TMPL_CMDID payload after the command header.
+/// The byte array can include alignment padding. Only buf_len belongs in the MPDU.
+pub fn parse_linux_beacon_template(tlvs: &[u8]) -> Option<(u32, &[u8])> {
+    const LINUX_ARRAY_BYTE: u32 = 0x0011;
+    const MIN_BEACON_LEN: usize = 24 + 12;
+
+    if tlvs.len() < 16 {
+        return None;
+    }
+    let fixed_len = (read_u32(tlvs, 0) & 0xffff) as usize;
+    if fixed_len < 12 {
+        return None;
+    }
+    let vdev_id = read_u32(tlvs, 4);
+    let frame_len = read_u32(tlvs, 12) as usize;
+    if frame_len < MIN_BEACON_LEN {
+        return None;
+    }
+
+    let mut rest = tlvs.get(4 + ((fixed_len + 3) & !3)..)?;
+    while rest.len() >= 4 {
+        let header = read_u32(rest, 0);
+        let len = (header & 0xffff) as usize;
+        let body = rest.get(4..4 + len)?;
+        if header >> 16 == LINUX_ARRAY_BYTE {
+            let frame = body.get(..frame_len)?;
+            return (frame[0] == 0x80).then_some((vdev_id, frame));
+        }
+        rest = rest.get(4 + ((len + 3) & !3)..)?;
+    }
+    None
+}
+
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         bytes[offset],
