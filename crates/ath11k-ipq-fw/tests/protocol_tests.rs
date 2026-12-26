@@ -490,6 +490,35 @@ fn linux_key_install_distinguishes_pairwise_group_and_disable() {
 }
 
 #[test]
+fn linux_assoc_keeps_the_2g_peer_identity_inside_the_fixed_tlv() {
+    use ath11k_ipq_fw::wmi::parse_linux_peer_assoc;
+
+    let mac = [2, 3, 4, 5, 6, 7];
+    let mut cmd = [0u8; 36];
+    cmd[..4].copy_from_slice(&0x0065_0018u32.to_le_bytes());
+    cmd[4..10].copy_from_slice(&mac);
+    cmd[10..12].fill(0xff);
+    cmd[12..16].copy_from_slice(&1u32.to_le_bytes());
+    cmd[16] = 1;
+    cmd[28..32].copy_from_slice(&0x0011_0004u32.to_le_bytes());
+    assert_eq!(parse_linux_peer_assoc(&cmd), Some((1, mac)));
+    cmd[16] = 0;
+    assert_eq!(parse_linux_peer_assoc(&cmd), Some((1, mac)));
+    assert_eq!(parse_linux_peer_assoc(&cmd[..27]), None);
+    cmd[13] = 1;
+    assert_eq!(parse_linux_peer_assoc(&cmd), None);
+    cmd[13] = 0;
+    cmd[4] = 1;
+    assert_eq!(parse_linux_peer_assoc(&cmd), None);
+    cmd[4] = 2;
+    cmd[0] = 8;
+    assert_eq!(parse_linux_peer_assoc(&cmd), None);
+    cmd[0] = 24;
+    cmd[2] = 0x64;
+    assert_eq!(parse_linux_peer_assoc(&cmd), None);
+}
+
+#[test]
 fn linux_reorder_setup_keeps_queue_number_separate_from_ba_window() {
     use ath11k_ipq_fw::wmi::parse_linux_reorder_queue;
 

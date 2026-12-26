@@ -121,14 +121,16 @@ impl StageDDataPlaneRig {
     }
 
     fn peer_assoc(&mut self, vdev_id: u8, mac: [u8; 6]) -> bool {
-        let (sw_peer_id, mac_idx, first_assoc) = {
+        let (sw_peer_id, mac_idx) = {
             let entry = self
                 .active_peers
                 .get_mut(&(vdev_id, mac))
                 .expect("peer must exist before assoc");
-            let first = !entry.2;
+            if entry.2 {
+                return false;
+            }
             entry.2 = true;
-            (entry.0, entry.1, first)
+            (entry.0, entry.1)
         };
         let wmac = self.routers[mac_idx].mac();
 
@@ -165,11 +167,7 @@ impl StageDDataPlaneRig {
         }
 
         let _ = CryptoController::new(wmac).flush_key_cache(&mut self.bus, 16);
-        if first_assoc {
-            self.routers[mac_idx].on_peer_assoc(&mut self.bus)
-        } else {
-            false
-        }
+        self.routers[mac_idx].on_peer_assoc(&mut self.bus)
     }
 
     fn peer_install_key(
@@ -350,9 +348,14 @@ fn stage_d_rxole_dynamic_transition_and_1000_peer_lifecycle_zero_leak() {
         // The OTHER radio still has 0 associated STAs and must remain Mgmt-only DROP-all!
         assert!(!other_rxpcu.read_rxole_fp_data_routing_enabled(&rig.bus));
 
-        // Duplicate PEER_ASSOC on STA A must be idempotent (assoc_peer_count stays 1).
+        // Linux can repeat the command after TQM has advanced the live queues.
+        let flow_slot = usize::from(pid_a) % TQM_SLOTS;
+        rig.tqm_flow_descs[flow_slot].set_tid_bitmap(0x0105);
+        rig.tqm_mpdu_descs[flow_slot].set_tid_bitmap(0x0105);
         assert!(!rig.peer_assoc(vdev_id, sta_a));
         assert_eq!(rig.routers[mac_idx].assoc_peer_count(), 1);
+        assert_eq!(rig.tqm_flow_descs[flow_slot].tid_bitmap(), 0x0105);
+        assert_eq!(rig.tqm_mpdu_descs[flow_slot].tid_bitmap(), 0x0105);
 
         // Install WPA2 CCMP-128 (even cycles) or WPA3 GCMP-256 (odd cycles) + AUTHORIZE + 4ADDR.
         if (cycle & 1) == 0 {

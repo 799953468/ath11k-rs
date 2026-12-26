@@ -1903,14 +1903,16 @@ impl HtcWmiHttEngine {
             WMI_PEER_SET_PARAM_CMDID => {
                 // TLV 1 (`WMI_TAG_PEER_SET_PARAM_CMD = 0x0064`, 20 B):
                 // +0x00 = vdev_id, +0x04..+0x0b = peer_mac, +0x0c = param_id, +0x10 = param_value.
-                if first_tlv_body.len() >= 20 {
+                if first_tlv_body.len() >= 20
+                    && read_u32_le(first_tlv_body, 0) < self.vdevs.len() as u32
+                {
                     let vdev_id = read_u32_le(first_tlv_body, 0);
                     let mut mac6 = [0u8; 6];
                     mac6.copy_from_slice(&first_tlv_body[4..10]);
                     let param_id = read_u32_le(first_tlv_body, 12);
                     let param_value = read_u32_le(first_tlv_body, 16);
                     if let Some((sw_peer_id, pdev_id)) =
-                        self.update_peer_param((vdev_id & 0xff) as u8, mac6, param_id, param_value)
+                        self.update_peer_param(vdev_id as u8, mac6, param_id, param_value)
                     {
                         radio_hw::on_peer_set_param(
                             pdev_id,
@@ -1924,28 +1926,24 @@ impl HtcWmiHttEngine {
                 }
             }
             WMI_PEER_ASSOC_CMDID => {
-                let mut peer_mac = [0u8; 8];
-                if first_tlv_body.len() >= 8 {
-                    peer_mac.copy_from_slice(&first_tlv_body[0..8]);
-                }
-                let vdev_id = if first_tlv_body.len() >= 12 {
-                    read_u32_le(first_tlv_body, 8)
-                } else {
-                    0
+                let Some((vdev_id, mac)) = ath11k_ipq_fw::wmi::parse_linux_peer_assoc(tlv_stream)
+                else {
+                    self.maybe_flush_credits(ce_dma, CE_WMI_T2H, reply_eid, true);
+                    return;
                 };
-                let mut mac6 = [0u8; 6];
-                mac6.copy_from_slice(&peer_mac[0..6]);
-                if let Some((sw_peer_id, pdev_id, first_assoc)) =
-                    self.mark_peer_associated((vdev_id & 0xff) as u8, mac6)
-                {
-                    radio_hw::on_peer_assoc(pdev_id, vdev_id as u8, sw_peer_id, mac6, first_assoc);
-                }
+                let Some((sw_peer_id, pdev_id, first_assoc)) =
+                    self.mark_peer_associated(vdev_id, mac)
+                else {
+                    self.maybe_flush_credits(ce_dma, CE_WMI_T2H, reply_eid, true);
+                    return;
+                };
+                radio_hw::on_peer_assoc(pdev_id, vdev_id, sw_peer_id, mac, first_assoc);
                 let mut resp = [0u8; HTC_HDR_SIZE + 4 + 4 + 12];
                 write_htc_hdr_full(&mut resp, reply_eid);
                 write_u32_le(&mut resp, 8, WMI_PEER_ASSOC_CONF_EVENTID);
                 write_u32_le(&mut resp, 12, tlv_hdr(WMI_TAG_PEER_ASSOC_CONF_EVENT, 12));
-                write_u32_le(&mut resp, 16, vdev_id);
-                resp[20..28].copy_from_slice(&peer_mac);
+                write_u32_le(&mut resp, 16, u32::from(vdev_id));
+                resp[20..26].copy_from_slice(&mac);
                 let _ = self.send_t2h_with_credits(ce_dma, CE_WMI_T2H, reply_eid, &resp);
             }
             WMI_PEER_REORDER_QUEUE_SETUP_CMDID => {

@@ -2156,9 +2156,9 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx50 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx51 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx120 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx121 m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")
@@ -2840,7 +2840,9 @@ mod ipq8074_impl {
         mac: [u8; 6],
         first_assoc: bool,
     ) {
-        if sw_peer_id == 0 {
+        // Linux also sends PEER_ASSOC for rate changes. TQM owns these
+        // descriptors once the peer is live, until PEER_DELETE releases them.
+        if sw_peer_id == 0 || !first_assoc {
             return;
         }
         let mac_idx = pdev_to_mac_idx(pdev_id);
@@ -2909,13 +2911,11 @@ mod ipq8074_impl {
 
         // 4. Peer-counted dynamic `RXOLE` `FP` Data routing (`assoc_peer_count: 0 -> 1` enables
         //    my-BSS `FP` Data `0x0000_30c3` -> Ring 0 `REO`/`SW` while dropping neighbor CTRL/Data).
-        if first_assoc {
-            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-            unsafe {
-                let _ = (*RADIO_STATE.0.get()).macs[mac_idx]
-                    .assoc_router
-                    .on_peer_assoc(&mut io);
-            }
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            let _ = (*RADIO_STATE.0.get()).macs[mac_idx]
+                .assoc_router
+                .on_peer_assoc(&mut io);
         }
     }
 

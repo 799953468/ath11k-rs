@@ -1167,6 +1167,25 @@ impl WmiMgmtRxMeta {
     }
 }
 
+/// Extract the station identity from a Linux WMI_PEER_ASSOC_COMPLETE_CMD.
+/// The 8-byte MAC field precedes vdev_id, unlike PEER_CREATE and SET_PARAM.
+pub fn parse_linux_peer_assoc(tlvs: &[u8]) -> Option<(u8, [u8; 6])> {
+    const PEER_ASSOC_COMPLETE: u32 = 0x0065;
+    let header = u32::from_le_bytes(tlvs.get(..4)?.try_into().ok()?);
+    let fixed_len = (header & 0xffff) as usize;
+    // Require the fixed prefix through peer_flags, regardless of any rate TLVs.
+    if header >> 16 != PEER_ASSOC_COMPLETE || fixed_len < 24 {
+        return None;
+    }
+    let fixed = tlvs.get(4..4 + fixed_len)?;
+    let vdev_id = u8::try_from(read_u32(fixed, 8)).ok()?;
+    let mac: [u8; 6] = fixed[..6].try_into().ok()?;
+    if mac == [0; 6] || mac[0] & 1 != 0 {
+        return None;
+    }
+    Some((vdev_id, mac))
+}
+
 /// Linux wmi_peer_reorder_queue_setup_cmd with a 40-bit REO queue address.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LinuxReorderQueue {
