@@ -3396,36 +3396,36 @@ mod ipq8074_impl {
                         let now = hwsch.read_tsf1_lo(&io);
                         let due = st.next_bcn_tsf.unwrap_or(now);
                         let late = now.wrapping_sub(due);
-                        if late < 0x8000_0000 {
+                        // A pending exchange can straddle TBTT. Leave this beacon due until
+                        // the ring is free, so its TIM still reaches sleeping stations.
+                        if late < 0x8000_0000
+                            && st.pending_bcn.is_none()
+                            && st.pending_mgmt.is_none()
+                            && !data_scheduled
+                            && hwsch.read_cmd_ring_tp(&io, HWSCH_RING_BEACON).ok()
+                                == Some(st.hwsch_bcn_hp)
+                        {
                             let period = beacon_period_us(st.bcn_intval_tu);
-                            // Preserve the TBTT cadence across TSF wrap and skip missed intervals.
                             let base = if late >= period { now } else { due };
                             st.next_bcn_tsf = Some(base.wrapping_add(period));
                             state.data_tx.beacon_tick(mac_idx);
-                            if st.pending_bcn.is_none()
-                                && st.pending_mgmt.is_none()
-                                && !data_scheduled
-                                && hwsch.read_cmd_ring_tp(&io, HWSCH_RING_BEACON).ok()
-                                    == Some(st.hwsch_bcn_hp)
-                            {
-                                let (frame, length) = state.data_tx.beacon(mac_idx, st);
-                                let _ = submit_1chain_cmd_type2_frame(
-                                    &mut io,
-                                    mac_idx,
-                                    HWSCH_RING_BEACON,
-                                    bcn_tlv_paddr(mac_idx),
-                                    frame,
-                                    length,
-                                    st.bcn_vdev_id,
-                                    true,
-                                    true,
-                                    0x0080,
-                                    st.bcn_seq,
-                                    [0xff; 6],
-                                    st.mac_addr,
-                                    None,
-                                );
-                            }
+                            let (frame, length) = state.data_tx.beacon(mac_idx, st);
+                            let _ = submit_1chain_cmd_type2_frame(
+                                &mut io,
+                                mac_idx,
+                                HWSCH_RING_BEACON,
+                                bcn_tlv_paddr(mac_idx),
+                                frame,
+                                length,
+                                st.bcn_vdev_id,
+                                true,
+                                true,
+                                0x0080,
+                                st.bcn_seq,
+                                [0xff; 6],
+                                st.mac_addr,
+                                None,
+                            );
                         }
                     }
                 }
