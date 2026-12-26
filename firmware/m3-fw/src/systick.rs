@@ -192,6 +192,17 @@ impl SysTick {
 pub struct Nvic;
 
 impl Nvic {
+    /// Set the encoded NVIC priority. Smaller values preempt larger values.
+    #[cfg(feature = "ota_tx_1chain")]
+    pub fn set_priority(irq: u32, priority: u8) {
+        const NVIC_IPR_BASE: u32 = 0xE000_E400;
+        if irq < MAX_EXTERNAL_IRQS {
+            // SAFETY: each external interrupt has one byte in IPR.
+            unsafe {
+                write_volatile((NVIC_IPR_BASE + irq) as *mut u8, priority);
+            }
+        }
+    }
     /// Enable an external NVIC interrupt (`irq` in `0..240`).
     #[inline]
     pub fn enable_irq(irq: u32) {

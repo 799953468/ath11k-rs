@@ -1199,11 +1199,13 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(cmd.flags1, 0x3fff_0000);
     assert_eq!(word(0x01c), 1 << 19);
     assert_eq!(word(0x0e4), 0x0200_0002);
-    assert_eq!(word(0x124), 0x31);
+    assert_eq!(word(0x124), 0x21); // 2 Mbps long-preamble CCK
+    assert_eq!((word(0x06c) >> 8) & 0x0f, 2);
+    assert_eq!((word(0x198) >> 10) & 0x0f, 2);
     assert_eq!(word(0x17c), 1 << 3);
     assert_eq!(word(0x180), 0x40);
     assert_eq!(word(0x184), 0);
-    assert_eq!(word(0x260), 0x0003_0003);
+    assert_eq!(word(0x260), 0x0002_0002);
 
     // Verify `TxPcuController::configure_ota_tx_single_chain` & `read_tx_pipeline_xray` (`0.5tx11`/`0.5tx13`/`0.5tx26`).
     let mut tx_io = MockRegIo::new();

@@ -2802,8 +2802,9 @@ pub(crate) fn build_local_tx(
 
     let response_type = u32::from(!params.is_beacon && !params.no_ack);
     let pkt_type = u32::from(!params.is_5ghz);
-    // Legacy rate index 3 is 1 Mbps long-preamble CCK or 6 Mbps OFDM.
-    let rate_code = 3u32;
+    // Use 6 Mbps OFDM on 5 GHz and 2 Mbps long-preamble CCK on 2.4 GHz.
+    // At 1 Mbps a 247-byte beacon already exceeds the 2 ms TX watchdog.
+    let rate_code = if params.is_5ghz { 3u32 } else { 2u32 };
     let mpdu_len_with_fcs = u32::from(params.frame_len_no_fcs) + 4;
     let chain_mask = u32::from(params.tx_chain_mask & 0x0f);
     let tpc = u32::from(params.tx_power_half_dbm);
