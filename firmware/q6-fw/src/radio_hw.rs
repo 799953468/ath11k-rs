@@ -26,6 +26,8 @@ pub struct VdevChannel {
 pub struct OtaRxMgmtMeta {
     pub header: ath11k_ipq_fw::wmi::WmiMgmtRxMeta,
     pub frame_len: usize,
+    #[cfg(feature = "ipq8074")]
+    pub protection: Option<ath11k_wcss_hw::umac_lmac_hw::MgmtRxProtection>,
 }
 
 /// Real hardware `HWSCH` Ring 9 Management TX completion emitted to `WMI_MGMT_TX_COMPLETION_EVENTID`.
@@ -2147,7 +2149,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx122 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx141 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx124 m3=a0:");
         #[cfg(all(
@@ -3655,6 +3657,7 @@ mod ipq8074_impl {
                                     publish_smem_telemetry();
                                 }
                                 result_meta = Some(OtaRxMgmtMeta {
+                                    protection: info.protection,
                                     header: ath11k_ipq_fw::wmi::WmiMgmtRxMeta {
                                         pdev_id: (rx_mac as u32) + 1,
                                         channel: freq_mhz_to_ieee_channel(chan_freq),
@@ -5397,6 +5400,7 @@ mod ipq8074_impl {
                                 st.rx_mgmt_ok = st.rx_mgmt_ok.saturating_add(1);
                             }
                             result_meta = Some(OtaRxMgmtMeta {
+                                protection: info.protection,
                                 header: ath11k_ipq_fw::wmi::WmiMgmtRxMeta {
                                     pdev_id: (rx_mac as u32) + 1,
                                     channel: freq_mhz_to_ieee_channel(chan_freq),
@@ -5686,6 +5690,21 @@ const KEY_SLOTS: usize = GROUP_KEY_SLOT_BASE + 16 * ath11k_wcss_hw::peer::KEY_CO
 // follows the address search table to the separate RX peer descriptors.
 #[cfg(feature = "ipq8074")]
 static mut PEER_KEYS: [HwPeerEntry; KEY_SLOTS] = [HwPeerEntry::zeroed(); KEY_SLOTS];
+
+#[cfg(feature = "ipq8074")]
+pub fn accept_protected_mgmt_rx(
+    protection: ath11k_wcss_hw::umac_lmac_hw::MgmtRxProtection,
+    vdev_id: u8,
+    transmitter: [u8; 6],
+) -> bool {
+    let slot = usize::from(protection.sw_peer_id);
+    if !(1..GROUP_KEY_SLOT_BASE).contains(&slot) {
+        return false;
+    }
+    // The Q6 event loop serializes WMI key updates and management delivery.
+    let peer = unsafe { &mut PEER_KEYS[slot] };
+    protection.accept(peer, vdev_id, transmitter)
+}
 
 #[cfg(feature = "ipq8074")]
 fn group_slot(vdev_id: u8, key_id: u8) -> usize {

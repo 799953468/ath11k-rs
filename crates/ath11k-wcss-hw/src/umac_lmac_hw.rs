@@ -1569,6 +1569,89 @@ impl RxFwDestDesc {
     }
 }
 
+/// Hardware authentication and replay metadata for a unicast robust management MPDU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MgmtRxProtection {
+    pub sw_peer_id: u16,
+    cipher: u8,
+    key_id: u8,
+    pn: u64,
+}
+
+impl MgmtRxProtection {
+    /// Management frames bypass the per-TID REO queues. Commit the management
+    /// receive counter only after matching the live PTK and its transmitter.
+    pub fn accept(self, peer: &mut HwPeerEntry, vdev_id: u8, transmitter: [u8; 6]) -> bool {
+        if !peer.matches_peer(vdev_id, self.sw_peer_id, transmitter)
+            || peer.flags & (HwPeerEntry::FLAG_PAIRWISE | HwPeerEntry::FLAG_PTK_RETIRED)
+                != HwPeerEntry::FLAG_PAIRWISE
+            || peer.key_id != self.key_id
+            || peer.key_type != self.cipher
+            || self.pn <= u64::from_le_bytes(peer.rx_pn)
+        {
+            return false;
+        }
+        peer.rx_pn = self.pn.to_le_bytes();
+        true
+    }
+}
+
+fn mgmt_mic_len(cipher: u8) -> Option<usize> {
+    match cipher {
+        t if t == HwCipherType::Ccmp128 as u8 => Some(8),
+        t if t == HwCipherType::Ccmp256 as u8
+            || t == HwCipherType::Gcmp128 as u8
+            || t == HwCipherType::Gcmp256 as u8 => Some(16),
+        _ => None,
+    }
+}
+
+fn mgmt_iv_pn(iv: &[u8]) -> u64 {
+    u64::from_le_bytes([iv[0], iv[1], iv[4], iv[5], iv[6], iv[7], 0, 0])
+}
+
+// The Linux WMI management path marks protected unicast frames decrypted.
+// Require both RX_ATTENTION and RX_MPDU_END to report authenticated plaintext.
+fn parse_protected_mgmt(buf: &[u8], frame: &[u8], fc: u16) -> Option<MgmtRxProtection> {
+    let read = |offset| read_u32_le_slice(buf, offset);
+    let mpdu_end = read(0xf0);
+    let info1 = read(0x24);
+    let info5 = read(0x4c);
+    let sw_peer_id = (read(0x20) >> 16) as u16;
+    let cipher = ((read(0x28) >> 2) & 0xf) as u8;
+    let mic_len = mgmt_mic_len(cipher)?;
+    let header_len = if fc & 0x8000 != 0 { 28 } else { 24 };
+    let header_valid = (1 << 18) | (1 << 9) | 1;
+    if !matches!(fc & 0xff, 0xa0 | 0xc0 | 0xd0)
+        || fc & 0x0700 != 0
+        || frame[22] & 0xf != 0
+        || frame.len() < header_len + 8 + 2 + mic_len
+        || read(0x10) & (1 << 23) != 0
+        || read(0x14) & (7 << 10) != 0
+        || mpdu_end & ((7 << 25) | (1 << 18) | (3 << 11)) != 1 << 18
+        || read(0x1c) & (1 << 13) == 0
+        || sw_peer_id == 0
+        || info1 & header_valid != header_valid
+        || info5 & (1 << 9) == 0
+        || read(0x54) as u16 != fc
+    {
+        return None;
+    }
+
+    let iv = &frame[header_len..header_len + 8];
+    let pn = mgmt_iv_pn(iv);
+    let rx_pn = u64::from(read(0x2c)) | (u64::from(read(0x30) & 0xffff) << 32);
+    if iv[2] != 0 || iv[3] & 0x3f != 0x20 || iv[3] != info5 as u8 || pn == 0 || pn != rx_pn {
+        return None;
+    }
+    Some(MgmtRxProtection {
+        sw_peer_id,
+        cipher,
+        key_id: iv[3] >> 6,
+        pn,
+    })
+}
+
 /// Parsed over-the-air 802.11 Management frame extracted from an `RXDMA0` `LOCAL_PKT` buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedRxMgmtFrame {
@@ -1584,6 +1667,8 @@ pub struct ParsedRxMgmtFrame {
     pub tsf_l32: u32,
     /// 802.11 Frame Control field (first 2 bytes of payload).
     pub frame_ctl: u16,
+    /// Present only for authenticated unicast robust management frames.
+    pub protection: Option<MgmtRxProtection>,
 }
 
 /// Offsets in the untagged LOCAL_PKT format. Tagged IPQ8074 descriptors
@@ -1743,6 +1828,18 @@ fn parse_local_mgmt(buf: &[u8], msdu_len_hint: u16) -> core::result::Result<Pars
         return Err(reject(5, raw_len));
     }
     let frame_ctl = u16::from_le_bytes([buf[payload_offset], buf[payload_offset + 1]]);
+    let frame = &buf[payload_offset..payload_offset + frame_len_no_fcs];
+    let protection = if frame_ctl & 0x4000 != 0 && frame[4] & 1 == 0 {
+        if !tagged
+            || decode_hw_tlv_header(read(0x18)).1 != 96
+            || decode_hw_tlv_header(read(0xe8)).1 != 8
+        {
+            return Err(reject(6, raw_len));
+        }
+        Some(parse_protected_mgmt(buf, frame, frame_ctl).ok_or_else(|| reject(6, raw_len))?)
+    } else {
+        None
+    };
     let rssi_dbm = if rssi_raw == 0 || rssi_raw == -128 {
         -55i32
     } else if rssi_raw > 0 {
@@ -1759,6 +1856,7 @@ fn parse_local_mgmt(buf: &[u8], msdu_len_hint: u16) -> core::result::Result<Pars
         snr_db,
         tsf_l32,
         frame_ctl,
+        protection,
     })
 }
 
@@ -2725,16 +2823,7 @@ pub fn build_hwsch_protected_mgmt_tx(
         return Err(HwError::InvalidTxProtection);
     }
 
-    let mic_len = match peer.key_type {
-        t if t == HwCipherType::Ccmp128 as u8 => 8,
-        t if t == HwCipherType::Ccmp256 as u8
-            || t == HwCipherType::Gcmp128 as u8
-            || t == HwCipherType::Gcmp256 as u8 =>
-        {
-            16
-        }
-        _ => return Err(HwError::InvalidTxProtection),
-    };
+    let mic_len = mgmt_mic_len(peer.key_type).ok_or(HwError::InvalidTxProtection)?;
     let header_len = if fc & 0x8000 != 0 { 28 } else { 24 };
     let minimum = header_len + iv.len() + 2 + mic_len;
     if usize::from(params.frame_len_no_fcs) < minimum {
@@ -2744,7 +2833,7 @@ pub fn build_hwsch_protected_mgmt_tx(
         });
     }
 
-    let pn = u64::from_le_bytes([iv[0], iv[1], iv[4], iv[5], iv[6], iv[7], 0, 0]);
+    let pn = mgmt_iv_pn(&iv);
     if pn == 0 || pn < u64::from_le_bytes(peer.tx_pn) {
         return Err(HwError::InvalidTxProtection);
     }

@@ -1520,6 +1520,31 @@ impl HtcWmiHttEngine {
         let Some(frame) = frame.get(..meta.frame_len) else {
             return false;
         };
+        #[cfg(feature = "ipq8074")]
+        if let Some(protection) = meta.protection {
+            let Some(peer) = self.peers.iter().find(|peer| {
+                peer.active
+                    && peer.sw_peer_id == protection.sw_peer_id
+                    && peer.pdev_id == meta.header.pdev_id
+                    && peer.port.pmf_active()
+            }) else {
+                return false;
+            };
+            let Some(vdev) = self.vdevs.get(usize::from(peer.vdev_id)) else {
+                return false;
+            };
+            let bssid = if vdev.is_ap { vdev.mac } else { peer.mac };
+            if !vdev.active
+                || !vdev.up
+                || vdev.pdev_id != peer.pdev_id
+                || frame.get(4..10) != Some(vdev.mac.as_slice())
+                || frame.get(10..16) != Some(peer.mac.as_slice())
+                || frame.get(16..22) != Some(bssid.as_slice())
+                || !radio_hw::accept_protected_mgmt_rx(protection, peer.vdev_id, peer.mac)
+            {
+                return false;
+            }
+        }
         let mut buf = [0u8; CE_BUF_SIZE];
         let Some(tlv_len) = meta
             .header

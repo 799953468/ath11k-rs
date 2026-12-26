@@ -1501,8 +1501,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     );
 }
 
-#[test]
-fn ipq8074_tagged_management_rx_checks_completion_and_uses_msdu_start() {
+fn tagged_mgmt_rx_buffer() -> [u8; 512] {
     let mut buf = [0u8; 512];
     // Association request with the PPDU ID crossing 0x8000.
     for (offset, word) in [
@@ -1523,6 +1522,12 @@ fn ipq8074_tagged_management_rx_checks_completion_and_uses_msdu_start() {
         buf[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
     }
     buf[0x118] = 2;
+    buf
+}
+
+#[test]
+fn ipq8074_tagged_management_rx_checks_completion_and_uses_msdu_start() {
+    let buf = tagged_mgmt_rx_buffer();
     let frame = parse_rxdma_local_pkt_buffer(&buf, 0).unwrap();
     assert_eq!(frame.payload_offset, 0x114);
     assert_eq!(frame.frame_len_no_fcs, 108);
@@ -1535,6 +1540,57 @@ fn ipq8074_tagged_management_rx_checks_completion_and_uses_msdu_start() {
         bad[offset] ^= mask;
         assert!(parse_rxdma_local_pkt_buffer(&bad, 112).is_none());
         assert_eq!(diagnose_rxdma_local_pkt_reject(&bad, 112) >> 28, 2);
+    }
+}
+
+#[test]
+fn protected_management_rx_requires_hardware_authentication_and_the_current_ptk() {
+    let sender = [2, 0, 0, 0, 0, 1];
+    let mut buf = tagged_mgmt_rx_buffer();
+    for (offset, value) in [
+        (0x14, 0x8000_0002u32),
+        (0x20, 17 << 16),
+        (0x24, 0x0004_025f),
+        (0x2c, 0x0403_0201),
+        (0x30, 0x0605),
+        (0x4c, 0x260),
+        (0x54, 0x40c0),
+        (0xf0, 0x0024_0000),
+    ] {
+        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let payload = 0x114;
+    buf[payload..payload + 2].copy_from_slice(&0x40c0u16.to_le_bytes());
+    buf[payload + 10..payload + 16].copy_from_slice(&sender);
+    buf[payload + 24..payload + 32].copy_from_slice(&[1, 2, 0, 0x60, 3, 4, 5, 6]);
+
+    for (cipher, len, hal) in [(4, 16, 6), (4, 32, 8), (9, 16, 9), (9, 32, 10)] {
+        buf[0x28] = hal << 2;
+        let frame = parse_rxdma_local_pkt_buffer(&buf, 112).unwrap();
+        let protection = frame.protection.unwrap();
+        assert_eq!(protection.sw_peer_id, 17);
+        let mut peer = HwPeerEntry::new_open(sender, 1, 17, 16, 0);
+        let key = [0xa5; 32];
+        assert!(!protection.accept(&mut peer, 1, sender));
+        assert!(peer.apply_linux_key(cipher, 1, true, &key[..len], [0; 8]));
+        assert!(!protection.accept(&mut peer, 2, sender));
+        assert!(!protection.accept(&mut peer, 1, [2; 6]));
+        assert_eq!(peer.rx_pn, [0; 8]);
+        assert!(protection.accept(&mut peer, 1, sender));
+        assert_eq!(peer.rx_pn, [1, 2, 3, 4, 5, 6, 0, 0]);
+        assert!(!protection.accept(&mut peer, 1, sender));
+        assert!(peer.apply_linux_key(cipher, 1, true, &key[..len], [0; 8]));
+        assert!(!protection.accept(&mut peer, 1, sender));
+    }
+
+    for (offset, bit) in [
+        (0x12, 7), (0x15, 2), (0x1d, 5), (0x25, 1), (0x26, 2),
+        (0x2c, 0), (0x4c, 6), (0x4d, 1), (0x54, 4), (0xf1, 4),
+        (0xf2, 2), (0xf3, 1), (payload + 22, 0), (payload + 27, 5),
+    ] {
+        let mut bad = buf;
+        bad[offset] ^= 1 << bit;
+        assert!(parse_rxdma_local_pkt_buffer(&bad, 112).is_none(), "offset {offset:#x}");
     }
 }
 
