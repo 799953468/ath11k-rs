@@ -3269,6 +3269,43 @@ pub const fn unpack_mac_addr_lo_hi(lo: u32, hi: u32) -> [u8; 6] {
     ]
 }
 
+/// Detect a frozen HK09 coupled receiver using hardware time and independent
+/// WMAC and M3 activity. Only the passive 5 GHz path uses this monitor.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CoupledRxWatchdog {
+    stalled_since: Option<(u32, u32, u32)>,
+}
+
+impl CoupledRxWatchdog {
+    pub const fn new() -> Self {
+        Self {
+            stalled_since: None,
+        }
+    }
+
+    /// The 1 MHz MIB counter wraps. Allow a full beacon interval for normal idle gaps.
+    pub fn needs_restart(&mut self, cycles: u32, clear: u32, irqs: u32, cca: u32) -> bool {
+        const INVALID_CCA: u32 = 0x8080_8000;
+        const TIMEOUT_US: u32 = 150_000;
+
+        if cca != INVALID_CCA || (clear == 0 && irqs == 0) {
+            self.stalled_since = None;
+            return false;
+        }
+        if let Some((start, last_clear, last_irqs)) = self.stalled_since {
+            if clear == last_clear && irqs == last_irqs {
+                if cycles.wrapping_sub(start) < TIMEOUT_US {
+                    return false;
+                }
+                self.stalled_since = None;
+                return true;
+            }
+        }
+        self.stalled_since = Some((cycles, clear, irqs));
+        false
+    }
+}
+
 /// RX Protocol Control Unit (`RXPCU`, `WMACn + 0x0c000`) & `MCMN` (`+0x09000`) controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RxPcuController {
@@ -3994,7 +4031,11 @@ impl RxPcuController {
             0xffff_ffff,
         );
         io.write32(self.wmac_reg(Self::WMAC_RXPCU_PHY_ERR_CNT1_OFF), 0);
+        self.restart_pcu_receive(io);
+    }
 
+    /// Repeat the PHY_OFF/PHY_ON handshake without reprogramming RX filters or counters.
+    pub fn restart_pcu_receive<IO: RegIo>(&self, io: &mut IO) {
         let phy_on_reg = self.wmac_reg(Self::MACTX_PHY_ON_CTRL_WMAC_OFF);
         let phy_stat_reg = self.wmac_reg(Self::MCMN_PHY_ON_STATUS_WMAC_OFF);
         let fsm0_reg = self.wmac_reg(Self::WMAC_RXPCU_FSM_STATUS0_OFF);

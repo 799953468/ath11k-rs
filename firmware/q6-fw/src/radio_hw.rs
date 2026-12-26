@@ -926,6 +926,8 @@ mod ipq8074_impl {
         rx_first_reject_diag: u32,
         #[cfg(feature = "hk09_5g_phya1")]
         rx_poll_ticks: u16,
+        #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
+        rx_watchdog: umac_lmac_hw::CoupledRxWatchdog,
         #[cfg(feature = "hk09_5g_phya1")]
         ce2_rx_diag: u16,
         mgmt_tx_slot_next: u8,
@@ -1020,6 +1022,11 @@ mod ipq8074_impl {
                 rx_first_reject_diag: 0,
                 #[cfg(feature = "hk09_5g_phya1")]
                 rx_poll_ticks: 0,
+                #[cfg(all(
+                    feature = "hk09_5g_phya1",
+                    not(feature = "experimental_ota_tx_1chain")
+                ))]
+                rx_watchdog: umac_lmac_hw::CoupledRxWatchdog::new(),
                 #[cfg(feature = "hk09_5g_phya1")]
                 ce2_rx_diag: 0,
                 mgmt_tx_slot_next: 0,
@@ -2159,7 +2166,7 @@ mod ipq8074_impl {
         #[cfg(feature = "experimental_ota_tx_1chain")]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx43 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx110 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx114 m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")
@@ -2655,6 +2662,11 @@ mod ipq8074_impl {
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             unsafe {
                 (*RADIO_STATE.0.get()).macs[mac_idx].rx_armed = true;
+                #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
+                {
+                    (*RADIO_STATE.0.get()).macs[mac_idx].rx_watchdog =
+                        umac_lmac_hw::CoupledRxWatchdog::new();
+                }
             }
         }
 
@@ -3412,6 +3424,24 @@ mod ipq8074_impl {
                     unsafe {
                         let st = &mut (*RADIO_STATE.0.get()).macs[rx_mac];
                         st.rx_poll_ticks = st.rx_poll_ticks.wrapping_add(1);
+                        #[cfg(all(
+                            feature = "hk09_5g_phya1",
+                            not(feature = "experimental_ota_tx_1chain")
+                        ))]
+                        if rx_mac == 0 && st.rx_poll_ticks & 0x007f == 0 {
+                            let rxpcu = RxPcuController::new(mac_idx_to_wmac(rx_mac));
+                            let phy = PhyId::PhyA0_5gHi;
+                            let mut bus = HexagonPhysicalMmio::new();
+                            let cycles =
+                                io.read32(rxpcu.wmac_reg(RxPcuController::WMAC_MIB_CYCLE_CNT_OFF));
+                            let clear = io
+                                .read32(rxpcu.wmac_reg(RxPcuController::WMAC_MIB_RX_CLEAR_CNT_OFF));
+                            let irqs = bus.read32(phy.reg(phy_regs::PCSS_M3_RX_IRQ_XRAY));
+                            let cca = bus.read32(phy.reg(phy_regs::RXTD_LIVE_CCA_STAT));
+                            if st.rx_watchdog.needs_restart(cycles, clear, irqs, cca) {
+                                rxpcu.restart_pcu_receive(&mut io);
+                            }
+                        }
                     }
                 }
                 refill_local_status_ring(&mut io, rx_mac);

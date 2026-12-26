@@ -1296,3 +1296,32 @@ fn stage_d_dynamic_rxole_fp_data_routing_and_full_htt_sring_decode() {
         pdev_thermal::SAFE_TX_MAX_TEMP_C
     ));
 }
+
+#[test]
+fn coupled_rx_requires_invalid_cca_and_no_progress() {
+    use ath11k_wcss_hw::umac_lmac_hw::CoupledRxWatchdog;
+
+    let mut guard = CoupledRxWatchdog::new();
+    let invalid = 0x8080_8000;
+    assert!(!guard.needs_restart(0, 0, 0, invalid));
+    assert!(!guard.needs_restart(200_000, 0, 0, invalid));
+    assert!(!guard.needs_restart(210_000, 7, 5, invalid));
+    assert!(!guard.needs_restart(360_000, 8, 5, invalid));
+    assert!(!guard.needs_restart(510_000, 8, 6, invalid));
+    assert!(!guard.needs_restart(660_000, 8, 6, 0x9898_9800));
+    assert!(!guard.needs_restart(820_000, 8, 6, invalid));
+    assert!(!guard.needs_restart(969_999, 8, 6, invalid));
+    assert!(guard.needs_restart(970_000, 8, 6, invalid));
+    assert!(!guard.needs_restart(970_001, 8, 6, invalid));
+}
+
+#[test]
+fn coupled_rx_timeout_survives_mib_wrap() {
+    use ath11k_wcss_hw::umac_lmac_hw::CoupledRxWatchdog;
+
+    let mut guard = CoupledRxWatchdog::new();
+    let invalid = 0x8080_8000;
+    assert!(!guard.needs_restart(u32::MAX - 99_999, 0, 1, invalid));
+    assert!(!guard.needs_restart(49_999, 0, 1, invalid));
+    assert!(guard.needs_restart(50_000, 0, 1, invalid));
+}
