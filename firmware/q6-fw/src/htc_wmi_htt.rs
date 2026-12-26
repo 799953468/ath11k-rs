@@ -128,7 +128,6 @@ const WMI_TAG_SCAN_EVENT: u16 = 0x0024;
 const WMI_TAG_VDEV_START_RESPONSE_EVENT: u16 = 0x0028;
 const WMI_TAG_VDEV_STOPPED_EVENT: u16 = 0x0029;
 const WMI_TAG_VDEV_INSTALL_KEY_COMPLETE_EVENT: u16 = 0x002a;
-const WMI_TAG_MGMT_RX_HDR: u16 = 0x002c;
 const WMI_TAG_STATS_EVENT: u16 = 0x0046;
 const WMI_TAG_PDEV_TEMPERATURE_EVENT: u16 = 0x0157;
 const WMI_TAG_MGMT_TX_COMPL_EVENT: u16 = 0x01a7;
@@ -1096,12 +1095,10 @@ impl HtcWmiHttEngine {
             let mut ota_rx_count = 0usize;
             while ota_rx_count < 4 {
                 if let Some(meta) = radio_hw::poll_ota_tx_rx(rx_scratch) {
-                    if t2h_retry_is_empty()
+                    let delivered = t2h_retry_is_empty()
                         && ce_dma.t2h_free_slots(CE_WMI_T2H) >= CE2_MGMT_RX_RESERVE_SLOTS
-                    {
-                        let frame_len = meta.frame_len.min(rx_scratch.len());
-                        self.send_wmi_mgmt_rx(ce_dma, &meta, &rx_scratch[..frame_len]);
-                    } else {
+                        && self.send_wmi_mgmt_rx(ce_dma, &meta, rx_scratch);
+                    if !delivered {
                         self.ce2_mgmt_drops = self.ce2_mgmt_drops.saturating_add(1);
                     }
                     ota_rx_count += 1;
@@ -1468,58 +1465,20 @@ impl HtcWmiHttEngine {
         ce_dma: &mut CeDmaEngine,
         meta: &radio_hw::OtaRxMgmtMeta,
         frame: &[u8],
-    ) {
-        // 8B HTC + 4B WMI + (4+68)B tag 0x002c + 4B tag 0x0011 = 88B fixed overhead.
-        const FIXED_OVERHEAD: usize = HTC_HDR_SIZE + 4 + 4 + 68 + 4;
-        let max_frame = (CE_BUF_SIZE - FIXED_OVERHEAD) & !3;
-        let frame_len = frame.len().min(max_frame);
-        if frame_len < 24 {
-            return;
-        }
-        let padded_len = (frame_len + 3) & !3;
-        let total_len = FIXED_OVERHEAD + padded_len;
-
+    ) -> bool {
+        let Some(frame) = frame.get(..meta.frame_len) else {
+            return false;
+        };
         let mut buf = [0u8; CE_BUF_SIZE];
-        write_htc_hdr(&mut buf, EP_WMI0, total_len - HTC_HDR_SIZE);
+        let Some(tlv_len) = meta
+            .header
+            .encode_linux_rx_tlvs(frame, &mut buf[HTC_HDR_SIZE + 4..])
+        else {
+            return false;
+        };
+        write_htc_hdr(&mut buf, EP_WMI0, 4 + tlv_len);
         write_u32_le(&mut buf, 8, WMI_MGMT_RX_EVENTID);
-
-        // TLV 1: WMI_TAG_MGMT_RX_HDR (0x002c), len = 68 bytes (17 * u32), matching upstream Linux
-        // `ath11k.ko` (`pull_mgmt_rx_params_tlv` `.text + 0x678c..0x6798`, `struct wmi_mgmt_rx_hdr`):
-        //   +0x00 = channel (IEEE 1..14 / 36..165), +0x3c = pdev_id (1=5G, 2=2G), +0x40 = chan_freq (MHz).
-        let mut off = 12usize;
-        write_u32_le(&mut buf, off, tlv_hdr(WMI_TAG_MGMT_RX_HDR, 68));
-        off += 4;
-        write_u32_le(&mut buf, off + 0x00, meta.channel); // IEEE channel (1..14 / 36..165)
-        write_u32_le(&mut buf, off + 0x04, meta.snr_db as u32);
-        write_u32_le(&mut buf, off + 0x08, meta.rate_kbps);
-        write_u32_le(&mut buf, off + 0x0c, meta.phy_mode);
-        write_u32_le(&mut buf, off + 0x10, frame_len as u32);
-        write_u32_le(&mut buf, off + 0x14, 0); // status = OK
-        write_u32_le(&mut buf, off + 0x18, 0); // flags = 0
-        write_u32_le(&mut buf, off + 0x1c, meta.rssi_dbm as u32); // rssi
-        write_u32_le(&mut buf, off + 0x20, 0); // tsf_delta
-        write_u32_le(&mut buf, off + 0x24, meta.tsf_l32); // tsf
-        write_u32_le(&mut buf, off + 0x28, meta.snr_db as u32); // rssi_ctl[0]
-        write_u32_le(&mut buf, off + 0x2c, meta.snr_db as u32); // rssi_ctl[1]
-        write_u32_le(&mut buf, off + 0x30, meta.snr_db as u32); // rssi_ctl[2]
-        write_u32_le(&mut buf, off + 0x34, meta.snr_db as u32); // rssi_ctl[3]
-        write_u32_le(&mut buf, off + 0x38, meta.tsf_u32); // ext_info / tsf_hi
-        write_u32_le(&mut buf, off + 0x3c, meta.pdev_id); // pdev_id (1 = 5 GHz, 2 = 2.4 GHz)
-        write_u32_le(&mut buf, off + 0x40, meta.freq_mhz); // chan_freq in MHz (5180 / 2412)
-        off += 68;
-
-        // TLV 2: WMI_TAG_ARRAY_BYTE (0x0011) — WMI TLV framing requires 4-byte-aligned `padded_len`
-        // so Linux `ath11k_wmi_tlv_iter` advances cleanly to the end of the packet (while
-        // `wmi_mgmt_rx_hdr.buf_len` at `off + 0x10` carries the exact unpadded `frame_len`).
-        write_u32_le(
-            &mut buf,
-            off,
-            tlv_hdr(WMI_TAG_ARRAY_BYTE, padded_len as u16),
-        );
-        off += 4;
-        buf[off..off + frame_len].copy_from_slice(&frame[..frame_len]);
-
-        let _ = ce_dma.send_t2h(CE_WMI_T2H, &buf[..total_len]);
+        ce_dma.send_t2h(CE_WMI_T2H, &buf[..HTC_HDR_SIZE + 4 + tlv_len])
     }
 
     /// Emit `WMI_MGMT_TX_COMPLETION_EVENTID (0x0000_7006)` (`tag 0x01a7`, len 20) on `CE2`.

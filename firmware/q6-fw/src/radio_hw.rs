@@ -21,15 +21,7 @@ pub struct VdevChannel {
 /// Metadata for an over-the-air 802.11 Management frame popped from `RXDMA0 FW_DEST`.
 #[derive(Clone, Copy)]
 pub struct OtaRxMgmtMeta {
-    pub pdev_id: u32,
-    pub channel: u32,
-    pub freq_mhz: u32,
-    pub rssi_dbm: i32,
-    pub snr_db: i32,
-    pub rate_kbps: u32,
-    pub phy_mode: u32,
-    pub tsf_l32: u32,
-    pub tsf_u32: u32,
+    pub header: ath11k_ipq_fw::wmi::WmiMgmtRxMeta,
     pub frame_len: usize,
 }
 
@@ -2164,9 +2156,9 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx43 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx48 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx117 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx119 m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")
@@ -3616,8 +3608,8 @@ mod ipq8074_impl {
                         let parsed = parse_rxdma_local_pkt_buffer(pkt_buf, hint);
 
                         if let Some(info) = parsed {
-                            let copy_len = info.frame_len_no_fcs.min(out_frame.len());
-                            if copy_len >= 24 {
+                            let copy_len = info.frame_len_no_fcs;
+                            if (24..=out_frame.len()).contains(&copy_len) {
                                 out_frame[..copy_len].copy_from_slice(
                                     &pkt_buf[info.payload_offset..info.payload_offset + copy_len],
                                 );
@@ -3638,15 +3630,17 @@ mod ipq8074_impl {
                                     publish_smem_telemetry();
                                 }
                                 result_meta = Some(OtaRxMgmtMeta {
-                                    pdev_id: (rx_mac as u32) + 1,
-                                    channel: freq_mhz_to_ieee_channel(chan_freq),
-                                    freq_mhz: u32::from(chan_freq),
-                                    rssi_dbm: info.rssi_dbm,
-                                    snr_db: info.snr_db,
-                                    rate_kbps: if is_5g { 6000 } else { 1000 },
-                                    phy_mode: if is_5g { 0 } else { 2 },
-                                    tsf_l32: info.tsf_l32,
-                                    tsf_u32: 0,
+                                    header: ath11k_ipq_fw::wmi::WmiMgmtRxMeta {
+                                        pdev_id: (rx_mac as u32) + 1,
+                                        channel: freq_mhz_to_ieee_channel(chan_freq),
+                                        freq_mhz: u32::from(chan_freq),
+                                        rssi_dbm: info.rssi_dbm,
+                                        snr_db: info.snr_db,
+                                        rate_kbps: if is_5g { 6000 } else { 1000 },
+                                        phy_mode: if is_5g { 0 } else { 2 },
+                                        tsf_l32: info.tsf_l32,
+                                        tsf_u32: 0,
+                                    },
                                     frame_len: copy_len,
                                 });
                             }
@@ -5412,8 +5406,8 @@ mod ipq8074_impl {
                     let mut result_meta: Option<OtaRxMgmtMeta> = None;
 
                     if let Some(info) = parsed {
-                        let copy_len = info.frame_len_no_fcs.min(out_frame.len());
-                        if copy_len >= 24 {
+                        let copy_len = info.frame_len_no_fcs;
+                        if (24..=out_frame.len()).contains(&copy_len) {
                             out_frame[..copy_len].copy_from_slice(
                                 &pkt_buf[info.payload_offset..info.payload_offset + copy_len],
                             );
@@ -5424,15 +5418,17 @@ mod ipq8074_impl {
                                 st.rx_mgmt_ok = st.rx_mgmt_ok.saturating_add(1);
                             }
                             result_meta = Some(OtaRxMgmtMeta {
-                                pdev_id: (rx_mac as u32) + 1,
-                                channel: freq_mhz_to_ieee_channel(chan_freq),
-                                freq_mhz: u32::from(chan_freq),
-                                rssi_dbm: info.rssi_dbm,
-                                snr_db: info.snr_db,
-                                rate_kbps: if is_5g { 6000 } else { 1000 },
-                                phy_mode: if is_5g { 0 } else { 2 },
-                                tsf_l32: info.tsf_l32,
-                                tsf_u32: 0,
+                                header: ath11k_ipq_fw::wmi::WmiMgmtRxMeta {
+                                    pdev_id: (rx_mac as u32) + 1,
+                                    channel: freq_mhz_to_ieee_channel(chan_freq),
+                                    freq_mhz: u32::from(chan_freq),
+                                    rssi_dbm: info.rssi_dbm,
+                                    snr_db: info.snr_db,
+                                    rate_kbps: if is_5g { 6000 } else { 1000 },
+                                    phy_mode: if is_5g { 0 } else { 2 },
+                                    tsf_l32: info.tsf_l32,
+                                    tsf_u32: 0,
+                                },
                                 frame_len: copy_len,
                             });
                         }

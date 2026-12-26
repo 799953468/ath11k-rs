@@ -2648,7 +2648,7 @@ fn wmi_mgmt_rx_array_byte_tlv_len_is_4byte_aligned_for_unaligned_frames() {
         rate_kbps: 1000,
         phy_mode: 2,
         tsf_l32: 0x1234_5678,
-        tsf_u32: 0,
+        tsf_u32: 0x0102_0304,
     };
 
     // Exact unaligned real OTA lengths observed on QNAP 301w in `#369` (`47 B`, `229 B`, `326 B`).
@@ -2659,6 +2659,21 @@ fn wmi_mgmt_rx_array_byte_tlv_len_is_4byte_aligned_for_unaligned_frames() {
 
         let wire =
             encode_wmi_mgmt_rx_event(&meta, &frame).expect("encode_wmi_mgmt_rx_event must succeed");
+        // Check the Linux driver offsets independently of our event parser.
+        let header = &wire[16..84];
+        let field =
+            |offset: usize| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
+        assert_eq!(field(0x10), frame_len as u32);
+        for offset in [0x18, 0x1c, 0x20, 0x24] {
+            assert_eq!(field(offset), 41);
+        }
+        assert_eq!(field(0x28), 0);
+        assert_eq!(field(0x2c) as i32, -55);
+        assert_eq!(field(0x30), 0);
+        assert_eq!(field(0x34), 0x1234_5678);
+        assert_eq!(field(0x38), 0x0102_0304);
+        assert_eq!(field(0x3c), 2);
+        assert_eq!(field(0x40), 2412);
         let tlv2_hdr = u32::from_le_bytes([wire[84], wire[85], wire[86], wire[87]]);
         let tlv2_len = (tlv2_hdr & 0xffff) as usize;
         let expected_padded = (frame_len + 3) & !3;
@@ -2668,6 +2683,10 @@ fn wmi_mgmt_rx_array_byte_tlv_len_is_4byte_aligned_for_unaligned_frames() {
 
         let validated = validate_wmi_mgmt_rx_event(&wire)
             .expect("validate_wmi_mgmt_rx_event must accept 4B-padded TLV2");
+        assert_eq!(validated.meta, meta);
+        let mut short = vec![0xaa; wire.len() - 12 - 1];
+        assert!(meta.encode_linux_rx_tlvs(&frame, &mut short).is_none());
+        assert!(short.iter().all(|&byte| byte == 0xaa));
         assert_eq!(validated.frame_no_fcs.len(), frame_len);
         assert_eq!(validated.frame_no_fcs, frame);
 

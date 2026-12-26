@@ -1109,6 +1109,64 @@ fn fixed_param_bytes(pkt: &WmiPacket) -> Result<&[u8]> {
     Ok(&tlv.value)
 }
 
+/// Metadata carried in `WMI_TAG_MGMT_RX_HDR (0x002c)` (68 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmiMgmtRxMeta {
+    pub pdev_id: u32,
+    pub channel: u32,
+    pub freq_mhz: u32,
+    pub rssi_dbm: i32,
+    pub snr_db: i32,
+    pub rate_kbps: u32,
+    pub phy_mode: u32,
+    pub tsf_l32: u32,
+    pub tsf_u32: u32,
+}
+
+impl WmiMgmtRxMeta {
+    /// Size of the Linux mgmt RX header TLV and the byte-array TLV header.
+    pub const TLV_OVERHEAD: usize = 4 + 68 + 4;
+
+    /// Encode a complete FCS-stripped frame. Linux reads the unpadded length
+    /// from wmi_mgmt_rx_hdr and uses the rounded array length to find the next TLV.
+    pub fn encode_linux_rx_tlvs(&self, frame: &[u8], out: &mut [u8]) -> Option<usize> {
+        if !(24..=0xfffc).contains(&frame.len()) {
+            return None;
+        }
+        let padded_len = (frame.len() + 3) & !3;
+        let total = Self::TLV_OVERHEAD + padded_len;
+        let packet = out.get_mut(..total)?;
+        let words = [
+            (0x002c << 16) | 68,
+            self.channel,
+            self.snr_db as u32,
+            self.rate_kbps,
+            self.phy_mode,
+            frame.len() as u32,
+            0,                  // status
+            self.snr_db as u32, // rssi_ctl[0..4] precedes flags
+            self.snr_db as u32,
+            self.snr_db as u32,
+            self.snr_db as u32,
+            0, // flags
+            self.rssi_dbm as u32,
+            0, // tsf_delta
+            self.tsf_l32,
+            self.tsf_u32,
+            self.pdev_id,
+            self.freq_mhz,
+            (LINUX_ARRAY_BYTE << 16) | padded_len as u32,
+        ];
+        let (header, payload) = packet.split_at_mut(Self::TLV_OVERHEAD);
+        for (dst, word) in header.chunks_exact_mut(4).zip(words) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        payload[..frame.len()].copy_from_slice(frame);
+        payload[frame.len()..].fill(0);
+        Some(total)
+    }
+}
+
 /// Linux wmi_peer_reorder_queue_setup_cmd with a 40-bit REO queue address.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LinuxReorderQueue {

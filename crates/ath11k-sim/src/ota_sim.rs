@@ -440,19 +440,7 @@ impl VirtualWifi6Client {
 // Linux `ath11k` WMI_MGMT_RX_EVENTID (0x0000_7001) Wire Encoder & Validator
 // ============================================================================
 
-/// Metadata carried in `WMI_TAG_MGMT_RX_HDR (0x002c)` (68 bytes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WmiMgmtRxMeta {
-    pub pdev_id: u32,
-    pub channel: u32,
-    pub freq_mhz: u32,
-    pub rssi_dbm: i32,
-    pub snr_db: i32,
-    pub rate_kbps: u32,
-    pub phy_mode: u32,
-    pub tsf_l32: u32,
-    pub tsf_u32: u32,
-}
+pub use ath11k_ipq_fw::wmi::WmiMgmtRxMeta;
 
 /// Encode an exact HTC + `WMI_MGMT_RX_EVENTID (0x0000_7001)` wire message matching
 /// `firmware/q6-fw/src/htc_wmi_htt.rs::send_wmi_mgmt_rx` and Linux `ath11k`.
@@ -477,46 +465,11 @@ pub fn encode_wmi_mgmt_rx_event(meta: &WmiMgmtRxMeta, frame_no_fcs: &[u8]) -> Si
     // 4B WMI Event ID (`0x0000_7001`)
     buf[8..12].copy_from_slice(&WMI_MGMT_RX_EVENTID.to_le_bytes());
 
-    // TLV 1: WMI_TAG_MGMT_RX_HDR (0x002c), len = 68 bytes
-    let tlv1_hdr = (u32::from(WMI_TAG_MGMT_RX_HDR) << 16) | (WMI_MGMT_RX_HDR_LEN as u32);
-    buf[12..16].copy_from_slice(&tlv1_hdr.to_le_bytes());
-
-    // Exact upstream Linux `ath11k.ko` (`pull_mgmt_rx_params_tlv` `.text + 0x678c..0x6798`,
-    // `struct wmi_mgmt_rx_hdr`, 68 B):
-    // +0x00 = channel (IEEE 1..14 / 36..165), +0x1c = rssi, +0x24 = tsf,
-    // +0x28..+0x34 = rssi_ctl[0..3], +0x3c = pdev_id (1 = 5 GHz, 2 = 2.4 GHz),
-    // +0x40 = chan_freq (MHz, e.g. 5180 / 2412).
-    let hdr_words: [u32; 17] = [
-        meta.channel,
-        meta.snr_db as u32,
-        meta.rate_kbps,
-        meta.phy_mode,
-        frame_len as u32,
-        0, // status = OK
-        0, // flags = 0
-        meta.rssi_dbm as u32,
-        0, // tsf_delta
-        meta.tsf_l32,
-        meta.snr_db as u32,
-        meta.snr_db as u32,
-        meta.snr_db as u32,
-        meta.snr_db as u32,
-        meta.tsf_u32,
-        meta.pdev_id,
-        meta.freq_mhz,
-    ];
-    let mut off = 16usize;
-    for w in hdr_words {
-        buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
-        off += 4;
-    }
-
-    // TLV 2: WMI_TAG_ARRAY_BYTE (0x0011) — 4-byte-aligned `padded_len` required by Linux
-    // `ath11k_wmi_tlv_iter` (exact unpadded `frame_len` is carried in `wmi_mgmt_rx_hdr.buf_len`).
-    let tlv2_hdr = (u32::from(WMI_TAG_ARRAY_BYTE) << 16) | (padded_len as u32);
-    buf[off..off + 4].copy_from_slice(&tlv2_hdr.to_le_bytes());
-    off += 4;
-    buf[off..off + frame_len].copy_from_slice(frame_no_fcs);
+    meta.encode_linux_rx_tlvs(frame_no_fcs, &mut buf[HTC_HDR_SIZE + 4..])
+        .ok_or_else(|| SimError::Protocol {
+            context: "encode_wmi_mgmt_rx_event",
+            detail: "frame does not fit the WMI event".into(),
+        })?;
 
     Ok(buf)
 }
@@ -592,8 +545,8 @@ pub fn validate_wmi_mgmt_rx_event(wire: &[u8]) -> SimResult<ValidatedWmiMgmtRxEv
     let phy_mode = read_u32(28);
     let buf_len = read_u32(32) as usize;
     let status = read_u32(36);
-    let rssi_dbm = read_u32(44) as i32;
-    let tsf_l32 = read_u32(52);
+    let rssi_dbm = read_u32(60) as i32;
+    let tsf_l32 = read_u32(68);
     let tsf_u32 = read_u32(72);
     let pdev_id = read_u32(76);
     let freq_mhz = read_u32(80);
