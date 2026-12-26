@@ -587,8 +587,9 @@ mod ipq8074_impl {
     #[cfg(feature = "experimental_ota_tx_1chain")]
     use ath11k_wcss_hw::umac_lmac_hw::{
         build_hwsch_cmd_type2_tx, build_hwsch_protected_mgmt_tx, drain_hwsch_aux_status_srng,
-        drain_hwsch_status_ring_events, HwschAuxStatusEntry, HwschController, HwschSchedulerCmd,
-        HwschTxFrameParams, TsfTimerId, TxPcuController, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+        drain_hwsch_tx_events, HwschAuxStatusEntry, HwschController, HwschSchedulerCmd,
+        HwschTxEvent, HwschTxFrameParams, PendingHwschTx, TsfTimerId, TxPcuController,
+        HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
     };
 
     use crate::boot_asm;
@@ -735,7 +736,7 @@ mod ipq8074_impl {
     #[cfg(feature = "experimental_ota_tx_1chain")]
     #[derive(Clone, Copy)]
     struct PendingMgmtTxEntry {
-        schedule_id: u32,
+        tx: PendingHwschTx,
         desc_id: u32,
         pdev_id: u32,
         reply_eid: u8,
@@ -843,7 +844,7 @@ mod ipq8074_impl {
         #[cfg(feature = "experimental_ota_tx_1chain")]
         next_bcn_tsf: Option<u32>,
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        pending_bcn: Option<(u32, u32)>,
+        pending_bcn: Option<(PendingHwschTx, u32)>,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         first_tx_dma: Option<(u32, u32)>,
         #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -854,6 +855,8 @@ mod ipq8074_impl {
         hwsch_mgmt_hp: u16,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         hwsch_status_tp: u16,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        current_fes: Option<u32>,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         hwsch_aux_tp: u16,
         #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -956,6 +959,8 @@ mod ipq8074_impl {
                 hwsch_mgmt_hp: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 hwsch_status_tp: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                current_fes: None,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 hwsch_aux_tp: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -1686,33 +1691,59 @@ mod ipq8074_impl {
                     pdev_id: entry.pdev_id,
                     reply_eid: entry.reply_eid,
                     status: u32::from(status != 0),
-                    ppdu_id: entry.schedule_id & 0xff,
+                    ppdu_id: entry.tx.schedule_id & 0xff,
                     ack_rssi: 0,
                 };
                 self.mgmt_comp_tail = next_tail;
             }
         }
 
-        // Both status rings can report the same command. Only its owner can retire it.
-        fn complete_command(&mut self, mac_idx: usize, schedule_id: u32, status: u8) {
+        // The two rings can report the same command or publish in either order.
+        fn process_tx_event(&mut self, mac_idx: usize, event: HwschTxEvent) {
             let st = &mut self.macs[mac_idx];
-            if st.pending_bcn.map(|(id, _)| id) == Some(schedule_id) {
+            let schedule_id = event.schedule_id();
+            let status = if let Some((tx, _)) = st
+                .pending_bcn
+                .as_mut()
+                .filter(|(tx, _)| tx.schedule_id == schedule_id)
+            {
+                let Some(status) = tx.observe(event) else {
+                    return;
+                };
                 st.pending_bcn = None;
                 if status == 0 {
                     st.bcn_tx_ok = st.bcn_tx_ok.saturating_add(1);
                 }
-            } else if st.pending_mgmt.map(|entry| entry.schedule_id) == Some(schedule_id) {
-                if let Some(entry) = st.pending_mgmt.take() {
-                    zero_ddr(mgmt_tlv_paddr(mac_idx), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
-                    // A timed-out command has already returned its host descriptor.
-                    if entry.age_ticks >= MGMT_TX_TIMEOUT_TICKS {
-                        return;
+                status
+            } else if let Some(entry) = st
+                .pending_mgmt
+                .as_mut()
+                .filter(|entry| entry.tx.schedule_id == schedule_id)
+            {
+                let result = entry.tx.observe(event);
+                if entry.age_ticks >= MGMT_TX_TIMEOUT_TICKS {
+                    // The host descriptor has already been returned. Only the
+                    // DMA buffer remains reserved until command retirement.
+                    if entry.tx.command_seen() {
+                        st.pending_mgmt = None;
+                        zero_ddr(mgmt_tlv_paddr(mac_idx), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
                     }
-                    self.complete_mgmt(mac_idx, entry, status);
+                    return;
                 }
-            } else if !self.data_tx.complete(mac_idx, schedule_id, status) {
-                return;
-            }
+                let Some(status) = result else {
+                    return;
+                };
+                let completed = *entry;
+                st.pending_mgmt = None;
+                zero_ddr(mgmt_tlv_paddr(mac_idx), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
+                self.complete_mgmt(mac_idx, completed, status);
+                status
+            } else {
+                let Some(status) = self.data_tx.observe(mac_idx, event) else {
+                    return;
+                };
+                status
+            };
             let st = &mut self.macs[mac_idx];
             st.hwsch_last_sched_id = schedule_id;
             st.hwsch_last_cmd_status = status;
@@ -1835,7 +1866,7 @@ mod ipq8074_impl {
                     &mut st.hwsch_bcn_hp,
                     &cmd,
                 )?;
-                st.pending_bcn = Some((cmd.schedule_id, frame_paddr));
+                st.pending_bcn = Some((PendingHwschTx::new(cmd.schedule_id, false), frame_paddr));
                 st.bcn_seq = st.bcn_seq.wrapping_add(1) & 0x0fff;
                 st.bcn_submitted = st.bcn_submitted.wrapping_add(1);
             } else {
@@ -2015,6 +2046,7 @@ mod ipq8074_impl {
             st.hwsch_bcn_hp = 0;
             st.hwsch_mgmt_hp = 0;
             st.hwsch_status_tp = 0;
+            st.current_fes = None;
             st.hwsch_aux_tp = 0;
             st.aux_entry0_seen = false;
             st.next_bcn_tsf = None;
@@ -2110,7 +2142,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx92 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx96 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx124 m3=a0:");
         #[cfg(all(
@@ -3102,7 +3134,7 @@ mod ipq8074_impl {
                         desc_id,
                         pdev_id,
                         reply_eid,
-                        schedule_id,
+                        tx: PendingHwschTx::new(schedule_id, !no_ack),
                         age_ticks: 0,
                     });
                 }
@@ -3231,21 +3263,7 @@ mod ipq8074_impl {
                                 HwschController::AUX_SRNG_SIZE_DWORDS as usize,
                             )
                         };
-                        let mut aux_entries = [HwschAuxStatusEntry {
-                            w0: 0,
-                            w1: 0,
-                            w2: 0,
-                            w3: 0,
-                            w4: 0,
-                            w5: 0,
-                            w11: 0,
-                            tlv_tag: 0,
-                            schedule_id: 0,
-                            ring_id: 0,
-                            exec_status: 0,
-                            was_paused: false,
-                            flush_reason: 0,
-                        }; 8];
+                        let mut aux_entries = [HwschAuxStatusEntry::default(); 8];
                         let (new_aux_tp, aux_cnt) = drain_hwsch_aux_status_srng(
                             aux_slice,
                             cur_aux_tp,
@@ -3262,18 +3280,14 @@ mod ipq8074_impl {
                                     let st = &mut g.macs[mac_idx];
                                     if !st.aux_entry0_seen
                                         || (entry.is_cmd_status()
-                                            && entry.exec_status != 0
-                                            && st.aux_entry0.exec_status == 0)
+                                            && entry.command_status() != 0
+                                            && st.aux_entry0.command_status() == 0)
                                     {
                                         st.aux_entry0 = entry;
                                         st.aux_entry0_seen = true;
                                     }
                                     if entry.is_cmd_status() {
-                                        g.complete_command(
-                                            mac_idx,
-                                            entry.schedule_id,
-                                            entry.exec_status,
-                                        );
+                                        g.process_tx_event(mac_idx, entry.command_event());
                                     }
                                 }
                             }
@@ -3290,22 +3304,26 @@ mod ipq8074_impl {
                                 HWSCH_STATUS_RING_DWORDS as usize,
                             )
                         };
-                        let mut events = [(0u32, 0u8); 16];
-                        let (new_tp, summary, ev_cnt) =
-                            drain_hwsch_status_ring_events(ring_slice, cur_tp, hp_dw, &mut events);
+                        // SAFETY: Only Q6 T0 consumes this MAC's status rings.
+                        let g = unsafe { &mut *RADIO_STATE.0.get() };
+                        let mut current_fes = g.macs[mac_idx].current_fes;
+                        let (new_tp, summary) = drain_hwsch_tx_events(
+                            ring_slice,
+                            cur_tp,
+                            hp_dw,
+                            &mut current_fes,
+                            |event| {
+                                g.process_tx_event(mac_idx, event);
+                                true
+                            },
+                        );
                         if new_tp != cur_tp {
                             hwsch.write_status_ring_tp(&mut io, new_tp);
-                            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-                            unsafe {
-                                let g = &mut *RADIO_STATE.0.get();
-                                let st = &mut g.macs[mac_idx];
-                                st.hwsch_status_tp = new_tp;
-                                st.hwsch_fes_end =
-                                    st.hwsch_fes_end.saturating_add(summary.fes_end_count);
-                                for &(schedule_id, status) in &events[..ev_cnt] {
-                                    g.complete_command(mac_idx, schedule_id, status);
-                                }
-                            }
+                            let st = &mut g.macs[mac_idx];
+                            st.current_fes = current_fes;
+                            st.hwsch_status_tp = new_tp;
+                            st.hwsch_fes_end =
+                                st.hwsch_fes_end.saturating_add(summary.fes_end_count);
                         }
                     }
 
@@ -3320,6 +3338,10 @@ mod ipq8074_impl {
                             entry.age_ticks = entry.age_ticks.saturating_add(1);
                             if entry.age_ticks == MGMT_TX_TIMEOUT_TICKS {
                                 let expired = *entry;
+                                if expired.tx.command_seen() {
+                                    g.macs[mac_idx].pending_mgmt = None;
+                                    zero_ddr(mgmt_tlv_paddr(mac_idx), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
+                                }
                                 g.complete_mgmt(mac_idx, expired, 1);
                             }
                         }
@@ -4214,7 +4236,7 @@ mod ipq8074_impl {
             let slot_5c = if show_aux_entry0 {
                 aux_entry0.w0
             } else if last_cmd_status != 0 || fes_end != 0 || last_sched_id != 0 {
-                ((u32::from(last_cmd_status) & 0x0f) << 28)
+                (u32::from(last_cmd_status.min(0x0f)) << 28)
                     | ((fes_end & 0x0fff) << 16)
                     | (last_sched_id & 0xffff)
             } else {

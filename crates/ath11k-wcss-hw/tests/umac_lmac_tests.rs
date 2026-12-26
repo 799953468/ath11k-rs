@@ -938,6 +938,89 @@ fn mgmt_tx_requires_the_entire_frame_and_excludes_padding() {
 }
 
 #[test]
+fn scheduler_success_with_data_underrun_never_retires_as_delivered() {
+    use ath11k_wcss_hw::umac_lmac_hw::{PendingHwschTx, HWSCH_TX_UNDERRUN};
+
+    // IPQ8074 Ring A reported this warning alongside FES_END 0x0080_1000.
+    let mut raw = [0u32; 12];
+    raw[..4].copy_from_slice(&[0x0000_b1f2, 0x4901, 0x8029_0000, 0x30]);
+    let entry = HwschAuxStatusEntry::decode(raw);
+    assert!(entry.is_cmd_status());
+    assert_eq!(entry.exec_status, 0);
+    assert!(!entry.was_paused);
+    for needs_ack in [true, false] {
+        let mut pending = PendingHwschTx::new(0x4901, needs_ack);
+        assert_eq!(pending.observe(entry.command_event()), Some(HWSCH_TX_UNDERRUN));
+    }
+
+    let mut ring = [0u32; 32];
+    ring[..12].copy_from_slice(&raw);
+    let mut events = [(0, 0); 1];
+    let (tp, summary, count) = drain_hwsch_status_ring_events(&ring, 0, 12, &mut events);
+    assert_eq!((tp, count, events[0]), (12, 1, (0x4901, HWSCH_TX_UNDERRUN)));
+    assert_eq!((summary.cmd_ok_count, summary.cmd_err_count), (0, 1));
+
+    raw[2] = 0x00a9_0000;
+    let stalled = HwschAuxStatusEntry::decode(raw);
+    assert!(stalled.was_paused);
+    assert_eq!(stalled.command_status(), 0);
+}
+
+#[test]
+fn su_ack_must_match_the_pending_exchange_across_polls_and_wrap() {
+    use ath11k_wcss_hw::umac_lmac_hw::{
+        drain_hwsch_tx_events, HwschTxEvent, PendingHwschTx, HWSCH_TX_NO_ACK,
+    };
+
+    let id = 0x4901;
+    let command = HwschTxEvent::Command { schedule_id: id, status: 0 };
+    let mut group = PendingHwschTx::new(id, false);
+    assert_eq!(group.observe(command), Some(0));
+
+    let mut ring = [0u32; 32];
+    ring[26..30].copy_from_slice(&[0x3186, id, 0x0029_00ff, 0x10]);
+    ring[30] = hw_tlv_header(0xc6, 40, 0);
+    let mut current = None;
+    let (tp, _) = drain_hwsch_tx_events(&ring, 26, 4, &mut current, |_| panic!("partial FES"));
+    assert_eq!((tp, current), (30, Some(id)));
+
+    for (word, expected) in [
+        (0x0090_0000, 0),                // SU basic ACK
+        (0x0080_0000, HWSCH_TX_NO_ACK), // PHY end only
+        (0x0080_1000, HWSCH_TX_NO_ACK), // observed data underrun
+        (0x0090_1000, HWSCH_TX_NO_ACK), // data underrun with stale ACK
+        (0x0090_4000, HWSCH_TX_NO_ACK), // response timeout
+        (0x00c0_0000, HWSCH_TX_NO_ACK), // unrelated block ACK
+    ] {
+        ring[31] = word;
+        let mut seen = current;
+        let mut result = None;
+        let (end, _) = drain_hwsch_tx_events(&ring, tp, 9, &mut seen, |_| false);
+        assert_eq!((end, seen), (tp, Some(id)));
+        let (end, summary) = drain_hwsch_tx_events(&ring, tp, 9, &mut seen, |event| {
+            result = Some(event);
+            true
+        });
+        assert_eq!((end, seen, summary.fes_end_count), (9, None, 1));
+        let exchange = result.unwrap();
+        let mut pending = PendingHwschTx::new(id, true);
+        assert_eq!(pending.observe(command), None);
+        assert_eq!(pending.observe(command), None);
+        assert!(pending.command_seen());
+        assert_eq!(pending.observe(exchange), Some(expected));
+
+        let mut other = PendingHwschTx::new(id + 1, true);
+        assert_eq!(other.observe(exchange), None);
+        assert_eq!(other.observe(command), None);
+        assert!(!other.command_seen());
+
+        let mut reversed = PendingHwschTx::new(id, true);
+        assert_eq!(reversed.observe(exchange), None);
+        assert_eq!(reversed.observe(command), Some(expected));
+    }
+}
+
+#[test]
 fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(core::mem::size_of::<HwschSchedulerCmd>(), 40);
     assert_eq!(core::mem::size_of::<RxLocalPktSrcDesc>(), 8);
@@ -1030,7 +1113,9 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(decoded[0].schedule_id, 0x0000_4901);
     assert_eq!(decoded[0].ring_id, 9);
     assert_eq!(decoded[0].exec_status, 7);
-    assert!(!decoded[0].was_paused);
+    // The failed command stalled Ring 9 (w2[26:23] = 1).
+    assert!(decoded[0].was_paused);
+    assert_eq!(decoded[0].command_status(), 7);
     assert_eq!(decoded[0].flush_reason, 11);
     assert_eq!(decoded[0].w11, 0xffff_ffff);
     assert!(decoded[1].is_cmd_status());

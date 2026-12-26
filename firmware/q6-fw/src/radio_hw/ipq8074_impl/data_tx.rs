@@ -13,6 +13,7 @@ use ath11k_wcss_hw::ap_tx::{
     FRAME_CAPACITY, TCL_EXIT_BASE,
 };
 use ath11k_wcss_hw::rf_cal::SINGLE_CHAIN_0_MASK;
+use ath11k_wcss_hw::umac_lmac_hw::{HwschTxEvent, PendingHwschTx};
 use core::slice;
 
 const _: () = assert!(super::RX_PEER_DDR_BASE + MAX_PEERS as u32 * 448 <= TCL_EXIT_BASE);
@@ -23,7 +24,7 @@ enum Transfer {
     Idle,
     Scheduled {
         mac_idx: usize,
-        schedule_id: u32,
+        tx: PendingHwschTx,
         peer_id: u16,
         started: u32,
         ticks: u32,
@@ -71,36 +72,44 @@ impl State {
         }
     }
 
-    pub(super) fn complete(&mut self, index: usize, id: u32, status: u8) -> bool {
+    pub(super) fn observe(&mut self, index: usize, event: HwschTxEvent) -> Option<u8> {
         let Transfer::Scheduled {
-            mac_idx,
-            schedule_id,
-            peer_id,
-            ..
-        } = self.transfer
+            mac_idx, tx, peer_id, ..
+        } = &mut self.transfer
         else {
-            return false;
+            return None;
         };
-        if index != mac_idx || id != schedule_id {
-            return false;
+        if *mac_idx != index {
+            return None;
         }
+        let status = tx.observe(event)?;
         clear_staging();
         self.transfer = Transfer::Releasing {
-            peer_id,
+            peer_id: *peer_id,
             delivered: status == 0,
         };
-        true
+        Some(status)
     }
 
     pub(super) fn cancel(&mut self, index: usize) {
-        if let Transfer::Scheduled { schedule_id, .. } = self.transfer {
-            self.complete(index, schedule_id, 1);
+        if let Transfer::Scheduled {
+            mac_idx, peer_id, ..
+        } = self.transfer
+        {
+            if index == mac_idx {
+                clear_staging();
+                self.transfer = Transfer::Releasing {
+                    peer_id,
+                    delivered: false,
+                };
+            }
         }
     }
 
     pub(super) fn expired(&mut self, io: &PhysMmio) -> Option<usize> {
         let Transfer::Scheduled {
             mac_idx,
+            tx,
             started,
             ticks,
             ..
@@ -111,6 +120,12 @@ impl State {
         *ticks = ticks.saturating_add(1);
         let clock = HwschController::new(mac_idx_to_wmac(*mac_idx)).read_tsf1_lo(io);
         if clock.wrapping_sub(*started) >= 100_000 || *ticks >= MGMT_TX_TIMEOUT_TICKS {
+            if tx.command_seen() {
+                // A missing SU response cannot pin the host cookie after TXDMA retired.
+                let index = *mac_idx;
+                self.cancel(index);
+                return None;
+            }
             return Some(*mac_idx);
         }
         None
@@ -236,7 +251,7 @@ impl State {
         *seq = seq.wrapping_add(1) & 0xfff;
         Some(Transfer::Scheduled {
             mac_idx: index,
-            schedule_id: command.schedule_id,
+            tx: PendingHwschTx::new(command.schedule_id, !packet.is_group()),
             peer_id,
             started,
             ticks: 0,

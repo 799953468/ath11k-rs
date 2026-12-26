@@ -3080,14 +3080,16 @@ impl HwschAuxStatusEntry {
     ///
     /// Bitfield positions verified against stock IPQ8074 `q6_fw.elf`:
     /// - `w2[20:16]`: `schedule_cmd_ring_id` (`0x4b25a1bc`)
+    /// - `w2[26:23]`: command ring stall status
     /// - `w2[30:27]`: `cmd_execution_status` (`0x4b25a2bc`, `7 = FLUSHED`)
+    /// - `w2[31]`: data underrun warning, including on an otherwise successful command
     /// - `w3[25:18]`: `flush_req_reason` (`0x4b23cd04` & `0x4b253a54`: `extractu(w3, #8, #18)`,
     ///   e.g. `11 = txpcu_flreq_ppdu_allow_bw_fields_not_set`)
     pub const fn decode(raw: [u32; 12]) -> Self {
         let tlv_tag = ((raw[0] >> 1) & 0x1ff) as u16;
         let ring_id = ((raw[2] >> 16) & 0x1f) as u8;
         let exec_status = ((raw[2] >> 27) & 0x0f) as u8;
-        let was_paused = ((raw[2] >> 31) & 1) != 0;
+        let was_paused = ((raw[2] >> 23) & 0x0f) != 0;
         let flush_reason = ((raw[3] >> 18) & 0xff) as u16;
         Self {
             w0: raw[0],
@@ -3110,6 +3112,87 @@ impl HwschAuxStatusEntry {
     pub const fn is_cmd_status(&self) -> bool {
         self.tlv_tag == Self::TAG_SCH_CMD_STATUS
             && decode_hw_tlv_header(self.w0).1 == Self::CMD_STATUS_BYTES
+    }
+
+    /// TXDMA can underrun while the scheduler itself reports success.
+    pub const fn command_status(&self) -> u8 {
+        if self.exec_status == 0 && self.w2 & (1 << 31) != 0 {
+            HWSCH_TX_UNDERRUN
+        } else {
+            self.exec_status
+        }
+    }
+
+    pub const fn command_event(&self) -> HwschTxEvent {
+        HwschTxEvent::Command {
+            schedule_id: self.schedule_id,
+            status: self.command_status(),
+        }
+    }
+}
+
+/// Hardware reports command retirement and the SU frame exchange on
+/// independent rings. The latter is the source of the ACK indication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwschTxEvent {
+    Command { schedule_id: u32, status: u8 },
+    Exchange { schedule_id: u32, acked: bool },
+}
+
+impl HwschTxEvent {
+    pub const fn schedule_id(self) -> u32 {
+        match self {
+            Self::Command { schedule_id, .. } | Self::Exchange { schedule_id, .. } => schedule_id,
+        }
+    }
+}
+
+/// Values above the hardware's four-bit command result are local failures.
+pub const HWSCH_TX_UNDERRUN: u8 = 0x10;
+pub const HWSCH_TX_NO_ACK: u8 = 0x11;
+
+#[derive(Debug, Clone, Copy)]
+pub struct PendingHwschTx {
+    pub schedule_id: u32,
+    command_seen: bool,
+    exchange_status: Option<u8>,
+}
+
+impl PendingHwschTx {
+    pub const fn new(schedule_id: u32, needs_ack: bool) -> Self {
+        Self {
+            schedule_id,
+            command_seen: false,
+            // A group frame can retire on a clean scheduler completion alone.
+            exchange_status: if needs_ack { None } else { Some(0) },
+        }
+    }
+
+    /// The DMA buffers can be released once the command has retired.
+    pub const fn command_seen(&self) -> bool {
+        self.command_seen
+    }
+
+    /// The caller consumes this pending entry as soon as a result is returned.
+    pub fn observe(&mut self, event: HwschTxEvent) -> Option<u8> {
+        match event {
+            HwschTxEvent::Command { schedule_id, status } if schedule_id == self.schedule_id => {
+                self.command_seen = true;
+                if status != 0 {
+                    return Some(status);
+                }
+            }
+            HwschTxEvent::Exchange { schedule_id, acked } if schedule_id == self.schedule_id => {
+                self.exchange_status
+                    .get_or_insert(if acked { 0 } else { HWSCH_TX_NO_ACK });
+            }
+            _ => return None,
+        }
+        if self.command_seen {
+            self.exchange_status
+        } else {
+            None
+        }
     }
 }
 
@@ -3187,11 +3270,35 @@ pub fn drain_hwsch_status_ring_events(
     hp_dw: u16,
     out_events: &mut [(u32, u8)],
 ) -> (u16, HwschStatusSummary, usize) {
+    let mut ev_count = 0;
+    let (new_tp, summary) = drain_hwsch_tx_events(ring_dwords, tp_dw, hp_dw, &mut None, |event| {
+        if let HwschTxEvent::Command { schedule_id, status } = event {
+            if !out_events.is_empty() {
+                let Some(slot) = out_events.get_mut(ev_count) else {
+                    return false;
+                };
+                *slot = (schedule_id, status);
+                ev_count += 1;
+            }
+        }
+        true
+    });
+    (new_tp, summary, ev_count)
+}
+
+/// Keep the current TX_FES_STATUS_START ID across split DMA writes. A callback
+/// returning false leaves the complete TLV pending for the next poll.
+pub fn drain_hwsch_tx_events(
+    ring_dwords: &[u32],
+    tp_dw: u16,
+    hp_dw: u16,
+    current_fes: &mut Option<u32>,
+    mut accept: impl FnMut(HwschTxEvent) -> bool,
+) -> (u16, HwschStatusSummary) {
     let mut summary = HwschStatusSummary::default();
-    let mut ev_count = 0usize;
     let ring_len = ring_dwords.len();
     if ring_len == 0 {
-        return (tp_dw, summary, 0);
+        return (tp_dw, summary);
     }
 
     let base_ptr = ring_dwords.as_ptr();
@@ -3215,6 +3322,7 @@ pub fn drain_hwsch_status_ring_events(
             // Corrupted TLV length header: resync consumer tail to `target` so the
             // status ring never wedges permanently.
             summary.cmd_err_count = summary.cmd_err_count.saturating_add(1);
+            *current_fes = None;
             cur = target;
             break;
         }
@@ -3222,22 +3330,23 @@ pub fn drain_hwsch_status_ring_events(
             break;
         }
 
-        // HAL_TX_FES_STATUS_START (0xc3) shares the schedule ID with the
-        // command completion. Its second word contains no execution result.
+        // SAFETY: Access is restricted to payload words of fully published TLVs.
+        let word = |index: usize| unsafe {
+            core::ptr::read_volatile(base_ptr.add((cur + index) % ring_len))
+        };
         if tag == HwschAuxStatusEntry::TAG_SCH_CMD_STATUS
             && len_bytes == HwschAuxStatusEntry::CMD_STATUS_BYTES
         {
-            if !out_events.is_empty() && ev_count == out_events.len() {
-                break;
-            }
             let mut raw = [0u32; 12];
-            for (index, word) in raw.iter_mut().enumerate() {
-                // SAFETY: The entire TLV is available, including across wrap.
-                *word = unsafe { core::ptr::read_volatile(base_ptr.add((cur + index) % ring_len)) };
+            for (index, value) in raw.iter_mut().enumerate() {
+                *value = word(index);
             }
             let entry = HwschAuxStatusEntry::decode(raw);
+            if !accept(entry.command_event()) {
+                break;
+            }
             let sched_id = entry.schedule_id;
-            let cmd_status = entry.exec_status;
+            let cmd_status = entry.command_status();
             summary.last_schedule_id = sched_id;
             summary.last_cmd_status = cmd_status;
             if cmd_status == 0 {
@@ -3245,12 +3354,26 @@ pub fn drain_hwsch_status_ring_events(
             } else {
                 summary.cmd_err_count = summary.cmd_err_count.saturating_add(1);
             }
-            if ev_count < out_events.len() {
-                out_events[ev_count] = (sched_id, cmd_status);
-                ev_count += 1;
-            }
+        } else if tag == 0x0c3 {
+            *current_fes = (len_bytes >= 12).then(|| word(1));
         } else if tag == 0x0c6 {
-            // HAL_TX_FES_STATUS_END
+            if let Some(schedule_id) = *current_fes {
+                // In SU mode only actual_received_ack_type=1 is a basic ACK.
+                // A failed exchange or an underflow invalidates the response.
+                let acked = if len_bytes >= 28 {
+                    let result = word(1);
+                    let underflow = result & (1 << 12) != 0;
+                    let transmit_result = (result >> 13) & 0xf;
+                    let ack_type = (result >> 20) & 7;
+                    !underflow && transmit_result == 0 && ack_type == 1
+                } else {
+                    false
+                };
+                if !accept(HwschTxEvent::Exchange { schedule_id, acked }) {
+                    break;
+                }
+            }
+            *current_fes = None;
             summary.fes_end_count = summary.fes_end_count.saturating_add(1);
         }
 
@@ -3258,7 +3381,7 @@ pub fn drain_hwsch_status_ring_events(
         guard += total_dw;
     }
 
-    (cur as u16, summary, ev_count)
+    (cur as u16, summary)
 }
 
 // ============================================================================
