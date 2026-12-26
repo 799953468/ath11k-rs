@@ -664,7 +664,7 @@ fn linux_reorder_setup_keeps_queue_number_separate_from_ba_window() {
     use ath11k_ipq_fw::wmi::parse_linux_reorder_queue;
 
     let mut cmd = [0u8; 40];
-    cmd[0] = 36;
+    cmd[..4].copy_from_slice(&0x0225_0024u32.to_le_bytes());
     cmd[4] = 1;
     cmd[8..14].copy_from_slice(&[2, 3, 4, 5, 6, 7]);
     cmd[16] = 16;
@@ -679,12 +679,40 @@ fn linux_reorder_setup_keeps_queue_number_separate_from_ba_window() {
     assert_eq!(setup.tid, 16);
     assert_eq!(setup.queue_paddr, 0x12_3456_7800);
     assert_eq!(setup.ba_window, 256);
+    assert_eq!(setup.queue_number, 16);
     assert_eq!(parse_linux_reorder_queue(&cmd[..39]), None);
+    cmd[2] = 0x26;
+    assert_eq!(parse_linux_reorder_queue(&cmd), None);
+    cmd[2] = 0x25;
     cmd[16] = 17;
     assert_eq!(parse_linux_reorder_queue(&cmd), None);
     cmd[16] = 0;
     cmd[25] = 1;
     assert_eq!(parse_linux_reorder_queue(&cmd), None);
+}
+
+#[test]
+fn linux_peer_map_keeps_the_hardware_index_separate_from_the_search_hash() {
+    let map = ath11k_ipq_fw::htt::encode_peer_map2(1, 20, [2, 1, 3, 5, 7, 9], 19, 0x345);
+    assert_eq!(
+        &map[..14],
+        &[0x1e, 1, 20, 0, 2, 1, 3, 5, 7, 9, 19, 0, 0x45, 3]
+    );
+    assert_eq!(&map[14..], &[0; 6]);
+}
+
+#[test]
+fn linux_reorder_remove_accepts_only_the_peer_tid_bitmap() {
+    use ath11k_ipq_fw::wmi::parse_linux_reorder_remove;
+    let mut cmd = [0u8; 20];
+    cmd[..4].copy_from_slice(&0x0226_0010u32.to_le_bytes());
+    cmd[4] = 1;
+    cmd[8..14].copy_from_slice(&[2; 6]);
+    cmd[16..20].copy_from_slice(&0x10004u32.to_le_bytes());
+    assert_eq!(parse_linux_reorder_remove(&cmd), Some((1, [2; 6], 0x10004)));
+    assert_eq!(parse_linux_reorder_remove(&cmd[..19]), None);
+    cmd[18] = 2;
+    assert_eq!(parse_linux_reorder_remove(&cmd), None);
 }
 
 #[test]

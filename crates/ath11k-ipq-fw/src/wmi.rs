@@ -1250,8 +1250,12 @@ impl LinuxPeerPort {
         self.associated() && self.allow_data && (!self.needs_ptk || self.ptk_index.is_some())
     }
 
+    pub fn has_ptk(&self) -> bool {
+        self.ptk_index.is_some()
+    }
+
     pub fn pmf_active(&self) -> bool {
-        self.pmf && self.ptk_index.is_some() && self.associated()
+        self.pmf && self.has_ptk() && self.associated()
     }
 
     pub fn associate(&mut self, assoc: &LinuxPeerAssoc, is_ap: bool) {
@@ -1303,15 +1307,17 @@ pub struct LinuxReorderQueue {
     pub vdev_id: u8,
     pub mac: [u8; 6],
     pub tid: u8,
+    pub queue_number: u16,
     pub queue_paddr: u64,
     pub ba_window: u16,
 }
 
 pub fn parse_linux_reorder_queue(tlvs: &[u8]) -> Option<LinuxReorderQueue> {
+    const SETUP: u16 = 0x0225;
     let header = tlvs.get(..4)?;
     let fixed_len = u16::from_le_bytes([header[0], header[1]]) as usize;
     let fixed = tlvs.get(4..4 + fixed_len)?;
-    if fixed.len() < 36 {
+    if u16::from_le_bytes([header[2], header[3]]) != SETUP || fixed.len() < 36 {
         return None;
     }
     let tid = read_u32(fixed, 12);
@@ -1329,9 +1335,29 @@ pub fn parse_linux_reorder_queue(tlvs: &[u8]) -> Option<LinuxReorderQueue> {
         vdev_id: u8::try_from(read_u32(fixed, 0)).ok()?,
         mac: fixed[4..10].try_into().ok()?,
         tid: tid as u8,
+        queue_number: u16::try_from(read_u32(fixed, 24)).ok()?,
         queue_paddr,
         ba_window,
     })
+}
+
+/// WMI_PEER_REORDER_QUEUE_REMOVE carries a bitmap covering QoS and non-QoS.
+pub fn parse_linux_reorder_remove(tlvs: &[u8]) -> Option<(u8, [u8; 6], u32)> {
+    const REMOVE: u32 = 0x0226;
+    let header = read_u32(tlvs.get(..4)?, 0);
+    let fixed = tlvs.get(4..4 + (header & 0xffff) as usize)?;
+    if header >> 16 != REMOVE || fixed.len() < 16 {
+        return None;
+    }
+    let tid_mask = read_u32(fixed, 12);
+    if tid_mask == 0 || tid_mask & !0x1ffff != 0 {
+        return None;
+    }
+    Some((
+        u8::try_from(read_u32(fixed, 0)).ok()?,
+        fixed[4..10].try_into().ok()?,
+        tid_mask,
+    ))
 }
 
 const LINUX_ARRAY_BYTE: u32 = 0x0011;

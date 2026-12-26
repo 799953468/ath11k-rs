@@ -18,7 +18,7 @@ use ath11k_wcss_hw::srng_hw::{self, r0_field};
 use ath11k_wcss_hw::umac_lmac_hw::{
     init_umac_datapath, pdev_thermal, reo_reg, wbm_umcmn_reg, wmi_peer_param, CryptoController,
     HttPpduStatsIndHeader, HttRxRingSelectionCfg, HttSringSetupParams, HttSringTarget,
-    HwCipherType, HwPeerEntry, MacAssocPeerRouter, ReoController, ReoQdescLutEntry,
+    HwCipherType, HwPeerEntry, MacAssocPeerRouter, ReoQdescLutEntry,
     RxPcuController, RxdmaController, RxdmaRingConfig, RxdmaRingKind, TclAstEntry,
     TqmTxMpduQueueDesc, TqmTxMsduFlowDesc, UmacSringController, UmacSringTarget,
 };
@@ -49,13 +49,11 @@ impl StageDDataPlaneRig {
         bus.seed_host_umac_rings();
         let _ = init_umac_datapath(&mut bus, 0x4b94_8000, AST_SLOTS as u16)
             .expect("init_umac_datapath must succeed");
-        ReoController.configure_qdesc_lut(&mut bus, 0x4b94_c000, 0x0000_0001);
 
         for mac in [WmacId::Wmac0, WmacId::Wmac2] {
             let crypto = CryptoController::new(mac);
-            crypto.set_peer_table_base(&mut bus, 0x4b95_0000);
+            ath11k_wcss_hw::peer::configure_address_search(&mut bus, mac, 0x4b94_8000);
             crypto.enable_key_cache(&mut bus);
-            let _ = crypto.flush_key_cache(&mut bus, 16);
 
             let rxpcu = RxPcuController::new(mac);
             rxpcu.enable_nss_safe_fw_mgmt_rx(&mut bus, 0x0f);
@@ -132,7 +130,6 @@ impl StageDDataPlaneRig {
             entry.2 = true;
             (entry.0, entry.1)
         };
-        let wmac = self.routers[mac_idx].mac();
 
         // Program AST, TQM TX_MSDU_FLOW/TX_MPDU_QUEUE (TID 0..15), and HwPeerEntry.
         let ast_slot = usize::from(sw_peer_id) % AST_SLOTS;
@@ -166,7 +163,6 @@ impl StageDDataPlaneRig {
             self.reo_qdesc_lut[lut_idx] = ReoQdescLutEntry::new(q_paddr, 256);
         }
 
-        let _ = CryptoController::new(wmac).flush_key_cache(&mut self.bus, 16);
         self.routers[mac_idx].on_peer_assoc(&mut self.bus)
     }
 
@@ -200,11 +196,10 @@ impl StageDDataPlaneRig {
         let wmac = self.routers[mac_idx].mac();
         let crypto = CryptoController::new(wmac);
         crypto.enable_key_cache(&mut self.bus);
-        let _ = crypto.flush_key_cache(&mut self.bus, 16);
     }
 
     fn peer_set_param(&mut self, vdev_id: u8, mac: [u8; 6], param_id: u32, param_value: u32) {
-        let &(sw_peer_id, mac_idx, _) = self
+        let &(sw_peer_id, _, _) = self
             .active_peers
             .get(&(vdev_id, mac))
             .expect("peer must exist");
@@ -214,8 +209,6 @@ impl StageDDataPlaneRig {
         } else if param_id == wmi_peer_param::USE_4ADDR {
             self.peer_key_table[slot].set_use_4addr(param_value != 0);
         }
-        let wmac = self.routers[mac_idx].mac();
-        let _ = CryptoController::new(wmac).flush_key_cache(&mut self.bus, 16);
     }
 
     fn peer_delete(&mut self, vdev_id: u8, mac: [u8; 6]) -> bool {
@@ -223,7 +216,6 @@ impl StageDDataPlaneRig {
             .active_peers
             .remove(&(vdev_id, mac))
             .expect("peer must exist before delete");
-        let wmac = self.routers[mac_idx].mac();
 
         // Zero peer key slot, AST slot, TQM flow/MPDU slot, AND all 17 REO QDESC LUT slots.
         let key_slot = Self::peer_key_slot(vdev_id, sw_peer_id, true);
@@ -237,7 +229,6 @@ impl StageDDataPlaneRig {
             let lut_idx = ReoQdescLutEntry::lut_slot(sw_peer_id, tid, REO_LUT_SLOTS);
             self.reo_qdesc_lut[lut_idx] = ReoQdescLutEntry::zeroed();
         }
-        let _ = CryptoController::new(wmac).flush_key_cache(&mut self.bus, 16);
 
         if was_associated {
             self.routers[mac_idx].on_peer_delete(&mut self.bus)

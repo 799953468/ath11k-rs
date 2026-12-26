@@ -691,7 +691,7 @@ pub struct FullOtaSimReport {
     pub tx_status: HwschStatusSummary,
     pub captured_beacon: DecodedBeacon,
     pub rx_mgmt_events: Vec<ValidatedWmiMgmtRxEvent>,
-    pub crypto_flushes_wmac0: u32,
+    pub crypto_control_wmac0: u32,
 }
 
 /// Full local IPQ8074 WCSS + Virtual Air Medium simulator.
@@ -976,7 +976,6 @@ impl OtaSystemSim {
 
         let crypto = CryptoController::new(mac);
         crypto.enable_key_cache(&mut self.bus);
-        let _ = crypto.flush_key_cache(&mut self.bus, 16);
 
         let rxole = RxOleController::new(mac);
         rxole.configure_decap(&mut self.bus, OleTranslationMode::Ethernet, true, true);
@@ -1462,9 +1461,7 @@ impl OtaSystemSim {
         Ok((parsed, validated))
     }
 
-    /// Install a 128-byte `HwPeerEntry` key (e.g. `Ccmp128` or `Gcmp256`) into the DDR peer
-    /// table (`SIM_PEER_TABLE_DDR_BASE + slot * 128`), configure `CryptoController`, and execute
-    /// a hardware key-cache flush.
+    /// Install and verify the Q6 key shadow in simulated DDR.
     pub fn install_peer_key_and_flush(
         &mut self,
         mac: WmacId,
@@ -1499,11 +1496,11 @@ impl OtaSystemSim {
 
         let crypto = CryptoController::new(mac);
         crypto.enable_key_cache(&mut self.bus);
-        let flushed = crypto.flush_key_cache(&mut self.bus, 16);
-        if !flushed {
+        self.bus.barrier();
+        if self.bus.ddr_read_bytes(paddr, raw.len()) != raw {
             return Err(SimError::Protocol {
                 context: "install_peer_key_and_flush",
-                detail: "CRYPTO key-cache flush did not complete".to_string(),
+                detail: "peer entry readback failed".to_string(),
             });
         }
 
@@ -1632,7 +1629,7 @@ impl OtaSystemSim {
             self.inject_ota_rx_and_emit_wmi(WmacId::Wmac0, &assoc_req, -46, 0x0010_0400)?;
         rx_mgmt_events.push(ev_assoc);
 
-        // Stage 7: `CryptoController` 128B `HwPeerEntry` CCMP-128 & GCMP-256 key install + cache flush.
+        // Stage 7: install the two negotiated ciphers and verify their DDR state.
         let ccmp_key = [0x11u8; 16];
         let gcmp256_key = [0x5au8; 32];
         let _ccmp_entry = self.install_peer_key_and_flush(
@@ -1689,7 +1686,7 @@ impl OtaSystemSim {
             tx_status,
             captured_beacon,
             rx_mgmt_events,
-            crypto_flushes_wmac0: self.bus.crypto_flush_count(WmacId::Wmac0),
+            crypto_control_wmac0: self.bus.peek_reg(CryptoController::new(WmacId::Wmac0).reg(CryptoController::GLOBAL_CTRL)),
         })
     }
 }

@@ -75,44 +75,6 @@ impl RegIo for MockRegIo {
     fn barrier(&self) {}
 }
 
-/// Separate stateful mock for testing bounded polling registers that decrement on read.
-struct PollingMockIo {
-    regs: BTreeMap<u32, u32>,
-    poll_reads: core::cell::Cell<u32>,
-    clear_on_read_count: u32,
-    poll_addr: u32,
-}
-
-impl PollingMockIo {
-    fn new(poll_addr: u32, clear_on_read_count: u32) -> Self {
-        Self {
-            regs: BTreeMap::new(),
-            poll_reads: core::cell::Cell::new(0),
-            clear_on_read_count,
-            poll_addr,
-        }
-    }
-}
-
-impl RegIo for PollingMockIo {
-    fn read32(&self, phys_addr: u32) -> u32 {
-        let val = *self.regs.get(&phys_addr).unwrap_or(&0);
-        if phys_addr == self.poll_addr {
-            let count = self.poll_reads.get().saturating_add(1);
-            self.poll_reads.set(count);
-            if count >= self.clear_on_read_count {
-                return val & !1u32;
-            }
-        }
-        val
-    }
-
-    fn write32(&mut self, phys_addr: u32, value: u32) {
-        self.regs.insert(phys_addr, value);
-    }
-
-    fn barrier(&self) {}
-}
 
 /// Stateful mock for testing bounded polling registers that set bit 0 after `set_on_read_count` reads.
 struct SetBitPollingMockIo {
@@ -166,6 +128,106 @@ fn ipq8074_2g_tx_restart_preserves_installed_key_cache() {
     assert_eq!(io.last_write(ctrl), Some(0x0310_0055));
     crypto.configure_global(&mut io, true, 0);
     assert_eq!(io.last_write(ctrl), Some(0x030f_0055));
+}
+
+#[test]
+fn ipq8074_2g_key_and_queue_wire_layout() {
+    use ath11k_wcss_hw::peer::{AddressSearchEntry, RxPeerEntry};
+
+    let mut peer = HwPeerEntry::new_open([2, 1, 2, 3, 4, 5], 1, 17, 16, 0);
+    let mut rx = RxPeerEntry::new(peer.sw_peer_id, peer.vdev_id);
+    assert_eq!(rx.control & 0xf, 7);
+    assert_eq!(rx.metadata & 0xffff, 17);
+    assert!(rx.set_queue(0, 0x10_abcd_1200, 91));
+    assert!(rx.set_queue(16, 0x11_abcd_1400, 16));
+    assert!(!rx.set_queue(17, 0x1240, 0));
+    assert!(!rx.set_queue(0, 1 << 40, 1));
+    assert_eq!(rx.queues[0], [0xabcd_1200, 0x005b_0010]);
+    assert_eq!(rx.queues[16], [0xabcd_1400, 0x0010_0011]);
+    let key = [0x67; 16];
+    assert!(peer.apply_linux_key(4, 0, true, &key, [0; 8]));
+    peer.set_authorized(true);
+    assert!(rx.update_key(&peer, 0, true));
+    assert_eq!(rx.control, 0x0002_2206);
+    assert_eq!(&rx.keys[0][..16], &key);
+    assert_eq!(rx.keys[0][16..], [0; 16]);
+    let ast = AddressSearchEntry::new(WmacId::Wmac2, &peer, 0x4b94_7c00, 25, false);
+    assert_eq!(ast.words[0], 0x0302_0102);
+    assert_eq!(ast.words[1], 0x0c30_0504);
+    assert_eq!(ast.words[5], 0x4b94_7c00);
+    assert_eq!(ast.words[9], 17);
+    assert_eq!(ast.words[10], 25);
+    rx.remove_queues(1 << 16);
+    assert_eq!(rx.queues[16], [0; 2]);
+    assert_eq!(rx.queues[0], [0xabcd_1200, 0x005b_0010]);
+    assert!(peer.apply_linux_key(0, 0, true, &[], [0; 8]));
+    assert!(rx.update_key(&peer, 0, true));
+    assert_eq!(rx.keys, [[0; 32]; 4]);
+    assert_eq!(rx.control, 0x0002_0007);
+    assert_eq!(rx.queues[0], [0xabcd_1200, 0x005b_0010]);
+}
+
+#[test]
+fn reassociation_retires_ptk_and_accepts_only_fresh_material() {
+    use ath11k_wcss_hw::peer::RxPeerEntry;
+
+    let mut peer = HwPeerEntry::new_open([2; 6], 1, 1, 0, 0);
+    let mut rx = RxPeerEntry::new(1, 1);
+    assert!(peer.apply_linux_key(4, 0, true, &[1; 16], [0; 8]));
+    peer.set_authorized(true);
+    assert!(rx.update_key(&peer, 0, true));
+    peer.retire_pairwise_key();
+    assert!(rx.update_key(&peer, 0, true));
+    assert_eq!(rx.control, 0x0002_0007);
+    assert_eq!(rx.keys, [[0; 32]; 4]);
+    assert!(!peer.apply_linux_key(4, 1, true, &[1; 16], [0; 8]));
+    assert!(peer.apply_linux_key(4, 1, true, &[2; 16], [0; 8]));
+    peer.set_authorized(true);
+    assert!(rx.update_key(&peer, 1, true));
+    assert_eq!(&rx.keys[1][..16], &[2; 16]);
+    assert_eq!(rx.control, 0x0002_2416);
+}
+
+#[test]
+fn ipq8074_group_slots_rotate_without_losing_the_other_key() {
+    use ath11k_wcss_hw::peer::RxPeerEntry;
+
+    let mut rx = RxPeerEntry::new(1, 1);
+    let mut peer = HwPeerEntry::new_open([2; 6], 1, 1, 0, 0);
+    for id in [1, 2] {
+        assert!(peer.apply_linux_key(9, id, false, &[id; 32], [0; 8]));
+        assert!(rx.update_key(&peer, id, false));
+    }
+    assert_eq!(rx.control, 0x0002_0c2a);
+    assert_eq!(rx.keys[1], [1; 32]);
+    assert_eq!(rx.keys[2], [2; 32]);
+    assert!(rx.update_key(&HwPeerEntry::zeroed(), 1, false));
+    assert_eq!(rx.keys[1], [0; 32]);
+    assert_eq!(rx.keys[2], [2; 32]);
+    assert_eq!(rx.control, 0x0002_082a);
+    assert!(rx.update_key(&HwPeerEntry::zeroed(), 2, false));
+    assert_eq!(rx.control, 0x0002_0007);
+    assert_eq!(rx.keys, [[0; 32]; 4]);
+}
+
+#[test]
+fn ipq8074_uses_address_search_for_keys_and_avoids_the_crypto_test_engine() {
+    use ath11k_wcss_hw::peer::configure_address_search;
+
+    let mut io = MockRegIo::new();
+    for mac in [WmacId::Wmac0, WmacId::Wmac2] {
+        configure_address_search(&mut io, mac, 0x4b94_2000);
+        let crypto = CryptoController::new(mac);
+        crypto.enable_key_cache(&mut io);
+        assert_eq!(io.last_write(mac.phys_base() + 0xc1a0), Some(0x4b94_2000));
+        assert_eq!(io.last_write(mac.phys_base() + 0x151ac), Some(0x4b94_2000));
+        assert_eq!(io.last_write(mac.phys_base() + 0xc1bc), Some(mac as u32));
+        assert_eq!(io.last_write(0x0ca4_4864), Some(0x4b94_2000));
+        assert_eq!(io.last_write(0x0ca4_486c), Some(256));
+        for offset in [0x20, 0x44, 0x48] {
+            assert_eq!(io.last_write(crypto.reg(offset)), None);
+        }
+    }
 }
 
 #[test]
@@ -224,8 +286,9 @@ fn linux_group_rekey_ignores_late_removal_of_the_previous_key() {
 fn hw_peer_entry_layout_and_ciphers_match_ipq8074() {
     assert_eq!(core::mem::size_of::<HwPeerEntry>(), 128);
     assert_eq!(core::mem::align_of::<HwPeerEntry>(), 8);
-    assert_eq!(HwCipherType::Open as u8, 0);
-    assert_eq!(HwCipherType::Ccmp128 as u8, 7);
+    assert_eq!(HwCipherType::Open as u8, 7);
+    assert_eq!(HwCipherType::TkipWithMic as u8, 4);
+    assert_eq!(HwCipherType::Ccmp128 as u8, 6);
     assert_eq!(HwCipherType::Ccmp256 as u8, 8);
     assert_eq!(HwCipherType::Gcmp128 as u8, 9);
     assert_eq!(HwCipherType::Gcmp256 as u8, 10);
@@ -257,7 +320,7 @@ fn hw_peer_entry_layout_and_ciphers_match_ipq8074() {
     let ccmp_key = [0xabu8; 16];
     let res = entry.install_key(HwCipherType::Ccmp128, 0, true, &ccmp_key);
     assert!(res.is_ok());
-    assert_eq!(entry.key_type, 7);
+    assert_eq!(entry.key_type, 6);
     assert_eq!(&entry.key[..16], &ccmp_key);
     assert_eq!(&entry.key[16..], &[0u8; 16]);
     assert_eq!(entry.tx_pn[0], 1);
@@ -299,7 +362,6 @@ fn umac_and_wmac_physical_addresses_match_re_map() {
     assert_eq!(TclController::reg(tcl_reg::AST_HASH_SEED), 0x0ca4_4870);
 
     assert_eq!(ReoController::phys_base(), 0x0ca3_8000);
-    assert_eq!(ReoController::reg(reo_reg::QDESC_LUT_BASE0), 0x0ca3_867c);
     assert_eq!(WbmController::phys_base(), 0x0ca3_4000);
     assert_eq!(WbmController::umcmn_reg(0x0080), 0x0ca4_0080);
 
@@ -647,10 +709,9 @@ fn hwsch_fes_tsf_tbtt_edca_and_crypto_flush() {
     assert_eq!(io.last_write(0x0caa_a2c4), Some(102_400));
     assert_eq!(hwsch.read_tsf_enable_mask(&io), 0x01);
 
-    // Bounded poll for CRYPTO key-cache flush (`+0x27020`).
     let crypto = CryptoController::new(WmacId::Wmac0);
-    let mut poll_io = PollingMockIo::new(crypto.reg(CryptoController::KEY_CACHE_FLUSH_CMD), 3);
-    assert!(crypto.flush_key_cache(&mut poll_io, 10));
+    crypto.enable_key_cache(&mut io);
+    assert_eq!(io.last_write(crypto.reg(CryptoController::FIPS_CONTROL)), None);
 }
 
 #[test]

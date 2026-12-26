@@ -111,6 +111,7 @@ const WMI_PEER_ASSOC_CMDID: u32 = 0x0000_6005;
 const WMI_PEER_ASSOC_CONF_EVENTID: u32 = 0x0000_6006;
 const WMI_PEER_DELETE_RESP_EVENTID: u32 = 0x0000_6007;
 const WMI_PEER_REORDER_QUEUE_SETUP_CMDID: u32 = 0x0000_6013;
+const WMI_PEER_REORDER_QUEUE_REMOVE_CMDID: u32 = 0x0000_6014;
 const WMI_MGMT_RX_EVENTID: u32 = 0x0000_7001;
 const WMI_BCN_TMPL_CMDID: u32 = 0x0000_7003;
 const WMI_MGMT_TX_COMPLETION_EVENTID: u32 = 0x0000_7006;
@@ -152,7 +153,6 @@ const HTT_H2T_MSG_TYPE_RX_RING_SELECTION_CFG: u8 = 0x0c;
 const HTT_H2T_MSG_TYPE_PPDU_STATS_CFG: u8 = 0x11;
 const HTT_T2H_MSG_TYPE_VERSION_CONF: u32 = 0x0003_0000; // major=3, minor=0, type=0
 const HTT_T2H_MSG_TYPE_PPDU_STATS_IND: u32 = 0x1d;
-const HTT_T2H_MSG_TYPE_PEER_MAP2: u32 = 0x1e;
 
 /// Linux `ath11k` `WMI_PEER_SET_PARAM_CMDID` parameter IDs (`wmi.h`).
 const WMI_PEER_AUTHORIZE: u32 = 0x3;
@@ -755,8 +755,9 @@ impl HtcWmiHttEngine {
                 peer.vdev_id,
                 peer.sw_peer_id,
                 peer.mac,
+                assoc.aid,
                 !peer.port.associated(),
-                port.authorized(),
+                &port,
             )
         {
             return false;
@@ -769,7 +770,8 @@ impl HtcWmiHttEngine {
         let Some(vdev) = self.vdevs.get(usize::from(request.vdev_id)) else {
             return false;
         };
-        if !vdev.active || (vdev.is_ap && request.pairwise == (request.mac == vdev.mac)) {
+        let is_local = request.mac == vdev.mac;
+        if !vdev.active || (vdev.is_ap && request.pairwise == is_local) {
             return false;
         }
         let Some(slot) = self.peer_slot(request.vdev_id, request.mac) else {
@@ -1883,7 +1885,8 @@ impl HtcWmiHttEngine {
             }
             WMI_PEER_CREATE_CMDID
                 if first_tlv_body.len() >= 12
-                    && read_u32_le(first_tlv_body, 0) < self.vdevs.len() as u32 =>
+                    && read_u32_le(first_tlv_body, 0) < self.vdevs.len() as u32
+                    && self.vdevs[read_u32_le(first_tlv_body, 0) as usize].active =>
             {
                 let vdev_id = read_u32_le(first_tlv_body, 0);
                 let mut mac = [0u8; 6];
@@ -1893,33 +1896,33 @@ impl HtcWmiHttEngine {
                     self.maybe_flush_credits(ce_dma, CE_WMI_T2H, reply_eid, true);
                     return;
                 };
-                let hw_peer_id = peer_id & 0x0fff;
-                let ast_hash = peer_id & 0x0fff;
+                let hw_peer_id = peer_id - 1;
                 if existing.is_none() {
-                    let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
+                    let (pdev_id, local_mac) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
+                    if !radio_hw::on_peer_create(
+                        pdev_id,
+                        vdev_id as u8,
+                        peer_id,
+                        hw_peer_id,
+                        mac,
+                        local_mac == mac,
+                    ) {
+                        self.maybe_flush_credits(ce_dma, CE_WMI_T2H, reply_eid, true);
+                        return;
+                    }
                     self.record_peer(pdev_id, vdev_id as u8, peer_id, hw_peer_id, mac);
-                    radio_hw::on_peer_create(pdev_id, vdev_id as u8, peer_id, hw_peer_id, mac);
                 }
 
+                let payload = ath11k_ipq_fw::htt::encode_peer_map2(
+                    vdev_id as u8,
+                    peer_id,
+                    mac,
+                    hw_peer_id,
+                    0,
+                );
                 let mut map2 = [0u8; HTC_HDR_SIZE + 20];
-                write_htc_hdr(&mut map2, EP_HTT, 20);
-                write_u32_le(
-                    &mut map2,
-                    8,
-                    HTT_T2H_MSG_TYPE_PEER_MAP2 | (vdev_id << 8) | (u32::from(peer_id) << 16),
-                );
-                write_u32_le(
-                    &mut map2,
-                    12,
-                    u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]),
-                );
-                write_u32_le(
-                    &mut map2,
-                    16,
-                    u32::from(mac[4]) | (u32::from(mac[5]) << 8) | (u32::from(ast_hash) << 16),
-                );
-                write_u32_le(&mut map2, 20, u32::from(hw_peer_id));
-                write_u32_le(&mut map2, 24, 0);
+                write_htc_hdr_full(&mut map2, EP_HTT);
+                map2[HTC_HDR_SIZE..].copy_from_slice(&payload);
                 let _ = self.send_t2h_reliable(ce_dma, CE_HTC_HTT_T2H, &map2);
             }
             WMI_PEER_SET_PARAM_CMDID => {
@@ -1960,8 +1963,17 @@ impl HtcWmiHttEngine {
                             peer_id,
                             setup.tid,
                             setup.queue_paddr,
-                            setup.ba_window,
+                            setup.queue_number,
                         );
+                    }
+                }
+            }
+            WMI_PEER_REORDER_QUEUE_REMOVE_CMDID => {
+                if let Some((vdev_id, mac, mask)) =
+                    ath11k_ipq_fw::wmi::parse_linux_reorder_remove(tlv_stream)
+                {
+                    if let Some(peer_id) = self.lookup_peer_id(vdev_id, mac) {
+                        radio_hw::on_peer_reorder_queue_remove(vdev_id, mac, peer_id, mask);
                     }
                 }
             }

@@ -135,9 +135,6 @@ mod ipq8074_impl {
     /// (clear of `CeDmaPools` `0x4b90_0000..0x4b94_0c80` and within the stock 512 KiB pool).
     const AST_DDR_BASE: u32 = 0x4b94_8000;
     const AST_ENTRY_COUNT: u16 = 1024;
-    pub(super) const PEER_TABLE_DDR_BASE: u32 = 0x4b95_8000;
-    const MAX_PEER_SLOTS: usize = 256;
-    pub(super) const GROUP_KEY_SLOT_BASE: usize = MAX_PEER_SLOTS - 16;
     const BCN_TMPL_DDR_BASE: u32 = 0x4b96_0000;
     const BCN_TMPL_SLOT_SIZE: u32 = 0x1000;
     const MAX_VDEV_SLOTS: usize = 16;
@@ -268,9 +265,7 @@ mod ipq8074_impl {
         let txpcu = TxPcuController::new(mac);
         txpcu.enable_tx_and_phy_if(io, 0x0000_0001, 0x0000_0001, 0x0000_0001);
 
-        let crypto = CryptoController::new(mac);
-        crypto.enable_key_cache(io);
-        let _ = crypto.flush_key_cache(io, 16);
+        CryptoController::new(mac).enable_key_cache(io);
 
         let rxole = RxOleController::new(mac);
         rxole.configure_decap(io, OleTranslationMode::Ethernet, true, true);
@@ -422,26 +417,7 @@ mod ipq8074_impl {
         let _ = hwsch.configure_fes_ring(&mut io, HWSCH_RING_BEACON, desc_paddr, 0x0001_0001);
     }
 
-    pub fn on_peer_delete(pdev_id: u32, sw_peer_id: u16, _was_associated: bool) {
-        if sw_peer_id == 0 {
-            return;
-        }
-        let slot = ((usize::from(sw_peer_id) - 1) % (GROUP_KEY_SLOT_BASE - 1)) + 1;
-        let entry_paddr = PEER_TABLE_DDR_BASE + (slot as u32) * 128;
-        let mut i = 0usize;
-        while i < 128 {
-            // SAFETY: `entry_paddr` is strictly inside `0x4b95_8000..0x4b95_ffff`.
-            unsafe {
-                ptr::write_volatile((entry_paddr as usize + i) as *mut u8, 0);
-            }
-            i += 1;
-        }
-        smem::mem_barrier();
-        let wmac = pdev_to_wmac(pdev_id);
-        let mut io = PhysMmio;
-        let crypto = CryptoController::new(wmac);
-        let _ = crypto.flush_key_cache(&mut io, 16);
-    }
+    pub fn on_peer_delete(_pdev_id: u32, _sw_peer_id: u16, _was_associated: bool) {}
 
     pub fn on_peer_reorder_queue_setup(
         _vdev_id: u32,
@@ -592,15 +568,18 @@ mod ipq8074_impl {
 
     use ath11k_wcss_hw::bdf::{BdfImage, IPQ8074_BDF_SIZE};
     use ath11k_wcss_hw::lmac::WmacId;
+    use ath11k_wcss_hw::peer::{
+        configure_address_search, AddressSearchEntry, RxPeerEntry, AST_ENTRIES,
+    };
     use ath11k_wcss_hw::rf_cal::{self, phy_regs, rfa_clk_regs, PhyId, RfMmio};
     #[cfg(feature = "hk09_5g_phya1")]
     use ath11k_wcss_hw::umac_lmac_hw::diagnose_rxdma_local_pkt_reject;
     use ath11k_wcss_hw::umac_lmac_hw::{
         self, parse_rxdma_local_pkt_buffer, pdev_thermal, CryptoController, HttRxRingSelectionCfg,
         HttSringSetupParams, HttSringTarget, HwPeerEntry, MacAssocPeerRouter, OleTranslationMode,
-        PhysMmio, RegIo, ReoController, ReoQdescLutEntry, RxFwDestDesc, RxLocalPktSrcDesc,
-        RxPcuController, RxdmaController, RxdmaRingConfig, RxdmaRingKind, SfmController,
-        TclAstEntry, TqmTxMpduQueueDesc, TqmTxMsduFlowDesc, TxOleController, UmacSringController,
+        PhysMmio, RegIo, RxFwDestDesc, RxLocalPktSrcDesc, RxPcuController, RxdmaController,
+        RxdmaRingConfig, RxdmaRingKind, SfmController, TqmTxMpduQueueDesc, TqmTxMsduFlowDesc,
+        TxOleController, UmacSringController,
     };
     #[cfg(feature = "experimental_ota_tx_1chain")]
     use ath11k_wcss_hw::umac_lmac_hw::{
@@ -669,17 +648,10 @@ mod ipq8074_impl {
     const STOCK_POOL_MIN: u32 = 0x4b94_2000;
     const STOCK_POOL_MAX: u32 = 0x4b97_ffff;
 
-    // IDs are one-based. The hardware indexes the REO LUT directly by ID and TID.
-    const REO_QDESC_LUT_DDR_BASE: u32 = STOCK_POOL_MIN;
-    const REO_QDESC_LUT_SLOTS: usize =
-        (crate::htc_wmi_htt::MAX_PEERS + 1) * ReoQdescLutEntry::TIDS_PER_PEER;
-    const AST_DDR_BASE: u32 = 0x4b94_8000;
-    const AST_ENTRY_COUNT: u16 = 1024;
-    const TQM_PEER_QDESC_DDR_BASE: u32 = 0x4b94_c000;
+    const AST_DDR_BASE: u32 = STOCK_POOL_MIN;
+    const RX_PEER_DDR_BASE: u32 = 0x4b94_6000;
+    const TQM_PEER_QDESC_DDR_BASE: u32 = 0x4b95_4000;
     const TQM_PEER_QDESC_SLOTS: usize = crate::htc_wmi_htt::MAX_PEERS;
-    pub(super) const PEER_TABLE_DDR_BASE: u32 = 0x4b95_0000; // 32 KiB (`..=0x4b95_7fff`, 256 * 128 B)
-    const MAX_PEER_SLOTS: usize = 256;
-    pub(super) const GROUP_KEY_SLOT_BASE: usize = MAX_PEER_SLOTS - 16;
 
     const BCN_TMPL_DDR_BASE: u32 = 0x4b95_8000; // 8 KiB (`..=0x4b95_9fff`, 4 * 2 KiB)
     const BCN_TMPL_SLOT_SIZE: u32 = 0x0800;
@@ -775,14 +747,13 @@ mod ipq8074_impl {
         crate::ce_dma::IPQ8074_CE_DMA_POOL_PHYS + crate::ce_dma::IPQ8074_CE_DMA_POOL_MAX_BYTES
             <= STOCK_POOL_MIN as usize
     );
-    const _: () =
-        assert!(REO_QDESC_LUT_DDR_BASE + (REO_QDESC_LUT_SLOTS as u32) * 8 <= AST_DDR_BASE);
-    const _: () = assert!(AST_DDR_BASE + (AST_ENTRY_COUNT as u32) * 16 <= TQM_PEER_QDESC_DDR_BASE);
+    const _: () = assert!(crate::htc_wmi_htt::MAX_PEERS == ath11k_wcss_hw::peer::MAX_PEERS);
+    const _: () = assert!(AST_DDR_BASE + AST_ENTRIES as u32 * 64 <= RX_PEER_DDR_BASE);
     const _: () = assert!(
-        TQM_PEER_QDESC_DDR_BASE + (TQM_PEER_QDESC_SLOTS as u32) * 128 <= PEER_TABLE_DDR_BASE
+        RX_PEER_DDR_BASE + crate::htc_wmi_htt::MAX_PEERS as u32 * 448 <= TQM_PEER_QDESC_DDR_BASE
     );
-    const _: () = assert!(crate::htc_wmi_htt::MAX_PEERS < GROUP_KEY_SLOT_BASE);
-    const _: () = assert!(PEER_TABLE_DDR_BASE + MAX_PEER_SLOTS as u32 * 128 <= BCN_TMPL_DDR_BASE);
+    const _: () =
+        assert!(TQM_PEER_QDESC_DDR_BASE + TQM_PEER_QDESC_SLOTS as u32 * 128 <= BCN_TMPL_DDR_BASE);
     const _: () =
         assert!(RXDMA_LOCAL_LINK_BUF_BASE + 2 * RXDMA_LOCAL_LINK_POOL_STRIDE <= 0x4b95_b000);
     const _: () = assert!(
@@ -852,6 +823,7 @@ mod ipq8074_impl {
         rx_watchdog: umac_lmac_hw::CoupledRxWatchdog,
         #[cfg(feature = "hk09_5g_phya1")]
         ce2_rx_diag: u16,
+        committed_keys: u16,
         mgmt_tx_slot_next: u8,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         tx_armed: bool,
@@ -951,6 +923,7 @@ mod ipq8074_impl {
                 rx_watchdog: umac_lmac_hw::CoupledRxWatchdog::new(),
                 #[cfg(feature = "hk09_5g_phya1")]
                 ce2_rx_diag: 0,
+                committed_keys: 0,
                 mgmt_tx_slot_next: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 tx_armed: false,
@@ -1979,6 +1952,10 @@ mod ipq8074_impl {
 
         let txpcu = TxPcuController::new(mac);
         txpcu.configure_ota_tx_single_chain(io, is_5ghz);
+        // Enable the individual DMA counters, including MPDUs, fetched data,
+        // flush requests and GXI latency. A test-bus value alone can be idle
+        // between two transfers.
+        io.write32_barrier(mac.phys_base() + 0x04024, 0x1ff);
 
         // Final stock `whal_hwsch_resume` (`0x4b1a6a38..0x4b1a6ac8`) + W1C clear of `+0x0234`
         // strictly AFTER Ring 8/9, Status Ring, TSF/TBTT, and `PDG/TXDMA/TXPCU/AMPI` are armed!
@@ -2086,9 +2063,9 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx52 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx53 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx122 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx123 m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")
@@ -2177,20 +2154,17 @@ mod ipq8074_impl {
         } else {
             IPQ8074_BDF_SIZE
         };
-
         let mut reg_io = PhysMmio;
-        let _ =
-            umac_lmac_hw::init_umac_datapath(&mut reg_io, u64::from(AST_DDR_BASE), AST_ENTRY_COUNT);
-        // Initialize the firmware-owned tables before publishing their base addresses.
-        zero_ddr(AST_DDR_BASE, (AST_ENTRY_COUNT as usize) * 16);
-        zero_ddr(REO_QDESC_LUT_DDR_BASE, REO_QDESC_LUT_SLOTS * 8);
-        zero_ddr(TQM_PEER_QDESC_DDR_BASE, TQM_PEER_QDESC_SLOTS * 128);
-        zero_ddr(PEER_TABLE_DDR_BASE, MAX_PEER_SLOTS * 128);
-        ReoController.configure_qdesc_lut(
-            &mut reg_io,
-            u64::from(REO_QDESC_LUT_DDR_BASE),
-            0x0000_0001,
+        zero_ddr(
+            AST_DDR_BASE,
+            usize::from(AST_ENTRIES) * core::mem::size_of::<AddressSearchEntry>(),
         );
+        zero_ddr(
+            RX_PEER_DDR_BASE,
+            crate::htc_wmi_htt::MAX_PEERS * core::mem::size_of::<RxPeerEntry>(),
+        );
+        zero_ddr(TQM_PEER_QDESC_DDR_BASE, TQM_PEER_QDESC_SLOTS * 128);
+        let _ = umac_lmac_hw::init_umac_datapath(&mut reg_io, u64::from(AST_DDR_BASE), AST_ENTRIES);
 
         #[cfg(feature = "hk09_5g_phya1")]
         let raw_a0 = {
@@ -2208,13 +2182,8 @@ mod ipq8074_impl {
         let mut mac_idx = 0usize;
         while mac_idx < 2 {
             let mac = mac_idx_to_wmac(mac_idx);
-            let crypto = CryptoController::new(mac);
-            crypto.set_peer_table_base(&mut reg_io, u64::from(PEER_TABLE_DDR_BASE));
-            crypto.configure_global(&mut reg_io, true, 0);
-            let _ = crypto.flush_key_cache(&mut reg_io, 16);
-
-            // NOTE (`0.4rx6`): Do NOT call `RxOleController` at `WMAC + 0x15000` here — in Hawkeye
-            // `+0x15074..+0x15084` are host-owned RXPCU filters and `+0x150a8` is FW RXPCU ctrl!
+            configure_address_search(&mut reg_io, mac, AST_DDR_BASE);
+            CryptoController::new(mac).configure_global(&mut reg_io, true, 0);
             let txole = TxOleController::new(mac);
             txole.configure_encap(&mut reg_io, OleTranslationMode::Ethernet, true, true);
             mac_idx += 1;
@@ -2714,38 +2683,88 @@ mod ipq8074_impl {
         }
     }
 
-    pub fn on_peer_create(
-        _pdev_id: u32,
-        vdev_id: u8,
-        sw_peer_id: u16,
-        hw_peer_id: u16,
-        mac: [u8; 6],
-    ) {
-        if sw_peer_id == 0 {
-            return;
-        }
-        let ast_slot = usize::from(hw_peer_id) % usize::from(AST_ENTRY_COUNT);
-        let ast_paddr = AST_DDR_BASE + (ast_slot as u32) * 16;
-        let flow_slot = usize::from(sw_peer_id) % TQM_PEER_QDESC_SLOTS;
-        let entry = TclAstEntry::new(mac, vdev_id, sw_peer_id, hw_peer_id, flow_slot as u32);
-        // SAFETY: `ast_paddr` is 16-byte aligned strictly inside `0x4b94_8000..=0x4b94_bfff`.
-        unsafe {
-            ptr::write_volatile(ast_paddr as usize as *mut TclAstEntry, entry);
-        }
+    fn peer_addresses(sw_peer_id: u16) -> (*mut AddressSearchEntry, *mut RxPeerEntry) {
+        let index = u32::from(sw_peer_id) - 1;
+        (
+            (AST_DDR_BASE + index * 64) as *mut AddressSearchEntry,
+            (RX_PEER_DDR_BASE + index * 448) as *mut RxPeerEntry,
+        )
+    }
 
-        let peer_paddr = PEER_TABLE_DDR_BASE + u32::from(sw_peer_id) * 128;
-        let open_peer = HwPeerEntry::new_open(
-            mac,
-            vdev_id,
-            sw_peer_id,
-            (ast_slot as u16) & 0x0fff,
-            (ast_slot as u16) & 0x0fff,
-        );
-        // SAFETY: `peer_paddr` is 128-byte aligned inside `0x4b95_0000..=0x4b95_7fff`.
+    pub fn create_peer(pdev_id: u32, peer: &HwPeerEntry, local: bool) -> bool {
+        let (ast, rx) = peer_addresses(peer.sw_peer_id);
+        let descriptor = RxPeerEntry::new(peer.sw_peer_id, peer.vdev_id);
+        let mut search = AddressSearchEntry::new(pdev_to_wmac(pdev_id), peer, rx as u32, 0, local);
+        let control = search.words[1];
+        search.words[1] &= !AddressSearchEntry::VALID;
+        // SAFETY: WMI has allocated a unique peer ID in 1..=MAX_PEERS.
+        // All descriptor writes precede the aligned AST valid-bit store.
         unsafe {
-            ptr::write_volatile(peer_paddr as usize as *mut HwPeerEntry, open_peer);
+            ptr::write_volatile(rx, descriptor);
+            ptr::write_volatile(ast, search);
+            smem::mem_barrier();
+            ptr::write_volatile(ptr::addr_of_mut!((*ast).words[1]), control);
+            smem::mem_barrier();
+            ptr::read_volatile(ptr::addr_of!((*ast).words[1])) == control
         }
-        smem::mem_barrier();
+    }
+
+    pub fn publish_key(previous: &HwPeerEntry, next: &HwPeerEntry, pairwise: bool) -> bool {
+        let deleting = next.flags & HwPeerEntry::FLAG_VALID == 0;
+        let owner = if deleting { previous } else { next };
+        let (ast, rx) = peer_addresses(owner.sw_peer_id);
+        // SAFETY: only the WMI worker changes the key and queue fields.
+        // RXPCU owns the AST statistics, so leave those words alone.
+        let original = unsafe { ptr::read_volatile(rx) };
+        let mut entry = original;
+        if entry.metadata as u16 != owner.sw_peer_id
+            || (entry.metadata >> 16) as u8 != owner.vdev_id
+            || !entry.update_key(next, owner.key_id, pairwise)
+        {
+            return false;
+        }
+        unsafe {
+            let control = ptr::addr_of_mut!((*ast).words[1]);
+            let old = ptr::read_volatile(control);
+            if old & AddressSearchEntry::VALID == 0 {
+                return false;
+            }
+            let published = (old & !(0xf << 25)) | ((entry.control & 0xf) << 25);
+            ptr::write_volatile(control, old & !AddressSearchEntry::VALID);
+            smem::mem_barrier();
+            ptr::write_volatile(ptr::addr_of_mut!((*rx).keys), entry.keys);
+            ptr::write_volatile(ptr::addr_of_mut!((*rx).control), entry.control);
+            smem::mem_barrier();
+            let verified = ptr::read_volatile(ptr::addr_of!((*rx).control)) == entry.control
+                && ptr::read_volatile(ptr::addr_of!((*rx).keys)) == entry.keys;
+            if verified {
+                ptr::write_volatile(control, published);
+                smem::mem_barrier();
+                if ptr::read_volatile(control) == published {
+                    return true;
+                }
+            }
+            // Restore the previous material before republishing a failed
+            // update, leaving the slot invalid if DDR verification fails.
+            ptr::write_volatile(control, old & !AddressSearchEntry::VALID);
+            smem::mem_barrier();
+            ptr::write_volatile(ptr::addr_of_mut!((*rx).keys), original.keys);
+            ptr::write_volatile(ptr::addr_of_mut!((*rx).control), original.control);
+            smem::mem_barrier();
+            if ptr::read_volatile(ptr::addr_of!((*rx).keys)) == original.keys
+                && ptr::read_volatile(ptr::addr_of!((*rx).control)) == original.control
+            {
+                ptr::write_volatile(control, old);
+                smem::mem_barrier();
+            }
+            false
+        }
+    }
+
+    pub fn record_key_install(pdev_id: u32) {
+        // SAFETY: single Q6 worker updates the per-radio counter.
+        let st = unsafe { &mut (*RADIO_STATE.0.get()).macs[pdev_to_mac_idx(pdev_id)] };
+        st.committed_keys = st.committed_keys.saturating_add(1);
     }
 
     pub fn on_peer_assoc(
@@ -2753,7 +2772,9 @@ mod ipq8074_impl {
         vdev_id: u8,
         sw_peer_id: u16,
         mac: [u8; 6],
-        authorized: bool,
+        aid: u16,
+        first_assoc: bool,
+        port: &ath11k_ipq_fw::wmi::LinuxPeerPort,
     ) -> bool {
         let mac_idx = pdev_to_mac_idx(pdev_id);
         let slot = usize::from(sw_peer_id);
@@ -2761,43 +2782,36 @@ mod ipq8074_impl {
         if !previous.matches_peer(vdev_id, sw_peer_id, mac) {
             return false;
         }
-
-        // 1. Ensure `TCL` AST entry is populated and valid for this peer.
-        let ast_slot = usize::from(sw_peer_id) % usize::from(AST_ENTRY_COUNT);
-        let ast_paddr = AST_DDR_BASE + (ast_slot as u32) * 16;
-        let flow_slot = usize::from(sw_peer_id) % TQM_PEER_QDESC_SLOTS;
-        let ast_entry = TclAstEntry::new(
-            mac,
-            vdev_id,
-            sw_peer_id,
-            sw_peer_id & 0x0fff,
-            flow_slot as u32,
-        );
-        // SAFETY: `ast_paddr` is 16-byte aligned strictly inside `0x4b94_8000..=0x4b94_bfff`.
+        let (ast, _) = peer_addresses(sw_peer_id);
+        // SAFETY: the peer is live and the Q6 owns the station AID.
         unsafe {
-            ptr::write_volatile(ast_paddr as usize as *mut TclAstEntry, ast_entry);
+            ptr::write_volatile(ptr::addr_of_mut!((*ast).words[10]), u32::from(aid & 0x1fff))
+        };
+        let mut peer_entry = previous;
+        if !port.has_ptk() {
+            peer_entry.retire_pairwise_key();
         }
-
-        // 2. Program per-peer `TQM` `TX_MSDU_FLOW` + `TX_MPDU_QUEUE` descriptors covering TID 0..15.
+        peer_entry.set_authorized(port.authorized());
+        if !first_assoc {
+            return super::commit_peer_entry(pdev_id, slot, previous, peer_entry);
+        }
+        let flow_slot = slot - 1;
+        // TQM owns both queue descriptors after the initial association.
         let flow_paddr = TQM_PEER_QDESC_DDR_BASE + (flow_slot as u32) * 128;
         let mpdu_paddr = flow_paddr + 64;
         let mut flow_desc = TqmTxMsduFlowDesc::new(sw_peer_id, 0, u64::from(mpdu_paddr));
         flow_desc.set_tid_bitmap(TqmTxMsduFlowDesc::ALL_TIDS_MASK);
         let mut mpdu_desc = TqmTxMpduQueueDesc::new(sw_peer_id, 0, 64);
         mpdu_desc.set_tid_bitmap(TqmTxMsduFlowDesc::ALL_TIDS_MASK);
-        // SAFETY: `flow_paddr` and `mpdu_paddr` are 64-byte aligned inside `0x4b94_c000..=0x4b94_ffff`.
+        // SAFETY: `flow_paddr` and `mpdu_paddr` are 64-byte aligned inside `0x4b95_4000..=0x4b95_7fff`.
         unsafe {
             ptr::write_volatile(flow_paddr as usize as *mut TqmTxMsduFlowDesc, flow_desc);
             ptr::write_volatile(mpdu_paddr as usize as *mut TqmTxMpduQueueDesc, mpdu_desc);
         }
 
-        // Publish queue pointers and the controlled port together, preserving
-        // any pairwise key installed before the association command.
-        let mut peer_entry = previous;
         peer_entry.flags |= HwPeerEntry::FLAG_AMSDU_EN | HwPeerEntry::FLAG_DECAP_ETH;
         peer_entry.metadata[2] = flow_paddr;
         peer_entry.metadata[3] = mpdu_paddr;
-        peer_entry.set_authorized(authorized);
         if !super::commit_peer_entry(pdev_id, slot, previous, peer_entry) {
             return false;
         }
@@ -2814,72 +2828,60 @@ mod ipq8074_impl {
         true
     }
 
-    pub fn on_peer_reorder_queue_setup(
-        _vdev_id: u32,
+    fn update_queues(
+        vdev_id: u8,
         peer_mac: [u8; 6],
         sw_peer_id: u16,
-        tid: u8,
-        queue_paddr: u64,
-        ba_win: u16,
+        update: impl FnOnce(&mut RxPeerEntry),
     ) {
-        if sw_peer_id == 0
-            || usize::from(sw_peer_id) > crate::htc_wmi_htt::MAX_PEERS
-            || usize::from(tid) >= ReoQdescLutEntry::TIDS_PER_PEER
-            || queue_paddr == 0
+        let slot = usize::from(sw_peer_id);
+        if slot == 0
+            || slot > crate::htc_wmi_htt::MAX_PEERS
+            || !super::read_peer_entry(slot).matches_peer(vdev_id, sw_peer_id, peer_mac)
         {
             return;
         }
-        let lut_idx = ReoQdescLutEntry::lut_slot(sw_peer_id, tid, REO_QDESC_LUT_SLOTS);
-        let lut_paddr = REO_QDESC_LUT_DDR_BASE + (lut_idx as u32) * 8;
-        let lut_entry = ReoQdescLutEntry::new(queue_paddr, ba_win);
-        // SAFETY: `lut_paddr` is 8-byte aligned and inside the REO LUT by the ID and TID checks.
+        let (_, rx) = peer_addresses(sw_peer_id);
+        // SAFETY: queue references live in words 3..36. The host owns the
+        // pointed-to REO descriptors, including BA and replay windows.
         unsafe {
-            ptr::write_volatile(lut_paddr as usize as *mut ReoQdescLutEntry, lut_entry);
-        }
-
-        // Preserve existing pairwise PTK/key state in `HwPeerEntry`, updating only `metadata[0..2]`.
-        let key_slot = ((usize::from(sw_peer_id) - 1) % (GROUP_KEY_SLOT_BASE - 1)) + 1;
-        let peer_paddr = PEER_TABLE_DDR_BASE + (key_slot as u32) * 128;
-        // SAFETY: `peer_paddr` is 128-byte aligned inside `0x4b95_0000..=0x4b95_7fff`.
-        unsafe {
-            let mut entry = ptr::read_volatile(peer_paddr as usize as *const HwPeerEntry);
-            if (entry.flags & HwPeerEntry::FLAG_VALID) != 0 && entry.peer_mac == peer_mac {
-                entry.metadata[0] = queue_paddr as u32;
-                entry.metadata[1] =
-                    (((queue_paddr >> 32) as u32) & 0xff) | (u32::from(ba_win) << 16);
-                ptr::write_volatile(peer_paddr as usize as *mut HwPeerEntry, entry);
-            }
+            let mut entry = ptr::read_volatile(rx);
+            update(&mut entry);
+            ptr::write_volatile(ptr::addr_of_mut!((*rx).queues), entry.queues);
         }
         smem::mem_barrier();
     }
 
+    pub fn on_peer_reorder_queue_setup(
+        vdev_id: u32,
+        peer_mac: [u8; 6],
+        sw_peer_id: u16,
+        tid: u8,
+        queue_paddr: u64,
+        queue_number: u16,
+    ) {
+        update_queues(vdev_id as u8, peer_mac, sw_peer_id, |peer| {
+            peer.set_queue(tid, queue_paddr, queue_number);
+        });
+    }
+
+    pub fn remove_queues(vdev_id: u8, mac: [u8; 6], sw_peer_id: u16, mask: u32) {
+        update_queues(vdev_id, mac, sw_peer_id, |peer| peer.remove_queues(mask));
+    }
+
     pub fn on_peer_delete(pdev_id: u32, sw_peer_id: u16, was_associated: bool) {
-        if sw_peer_id == 0 {
-            return;
-        }
         let mac_idx = pdev_to_mac_idx(pdev_id);
-        let wmac = pdev_to_wmac(pdev_id);
-
-        // 1. Zero peer key-cache entry (`PEER_TABLE_DDR_BASE`), `TCL` AST entry (`AST_DDR_BASE`),
-        //    `TQM` TX QDESC block (`TQM_PEER_QDESC_DDR_BASE`), AND all 17 `REO` `QDESC_LUT` TID
-        //    slots (`TID 0..=16`) so ZERO slots leak across connect/disconnect cycles!
-        let slot = ((usize::from(sw_peer_id) - 1) % (GROUP_KEY_SLOT_BASE - 1)) + 1;
-        let entry_paddr = PEER_TABLE_DDR_BASE + (slot as u32) * 128;
-        zero_ddr(entry_paddr, 128);
-        let ast_slot = usize::from(sw_peer_id) % usize::from(AST_ENTRY_COUNT);
-        zero_ddr(AST_DDR_BASE + (ast_slot as u32) * 16, 16);
-        let flow_slot = usize::from(sw_peer_id) % TQM_PEER_QDESC_SLOTS;
-        zero_ddr(TQM_PEER_QDESC_DDR_BASE + (flow_slot as u32) * 128, 128);
-        let mut tid = 0u8;
-        while (tid as usize) < ReoQdescLutEntry::TIDS_PER_PEER {
-            let lut_idx = ReoQdescLutEntry::lut_slot(sw_peer_id, tid, REO_QDESC_LUT_SLOTS);
-            zero_ddr(REO_QDESC_LUT_DDR_BASE + (lut_idx as u32) * 8, 8);
-            tid += 1;
-        }
-
-        // 2. Flush `CRYPTO` key cache so deleted peer keys never linger in hardware.
+        let (ast, rx) = peer_addresses(sw_peer_id);
+        // SAFETY: invalidate the unique AST slot before releasing its target.
+        unsafe { ptr::write_volatile(ptr::addr_of_mut!((*ast).words[1]), 0) };
+        smem::mem_barrier();
+        zero_ddr(ast as u32, core::mem::size_of::<AddressSearchEntry>());
+        zero_ddr(rx as u32, core::mem::size_of::<RxPeerEntry>());
+        zero_ddr(
+            TQM_PEER_QDESC_DDR_BASE + (u32::from(sw_peer_id) - 1) * 128,
+            128,
+        );
         let mut io = PhysMmio;
-        let _ = CryptoController::new(wmac).flush_key_cache(&mut io, 16);
 
         // 3. Peer-counted dynamic `RXOLE` teardown (`assoc_peer_count: 1 -> 0` restores Mgmt-only
         //    `RXOLE` DROP-all `0xffff_ffff` so neighbor CTRL/Data frames cannot block RXDMA0).
@@ -3964,26 +3966,11 @@ mod ipq8074_impl {
             let txdma_sch_xray = ((io.read32(wmac.phys_base() + 0x2a26c) & 0xffff) << 16)
                 | (io.read32(wmac.phys_base() + 0x2e098) & 0xffff);
             let hwsch_active_xray = io.read32(wmac.phys_base() + 0x2e030);
-            // `0.5tx23` stock `whal_dump_mac_regs` (`0x4b1a0278`, `0x4b1a0310..1c`, `0x4b35b568..8c`,
-            // `0x4b1d3460`) TXDMA / MXI / TXOLE live debug X-rays in `+0x8c/+0x94/+0x98/+0xb4/+0xbc`:
-            // - `+0x8c`: `WMAC + 0x0a034` (MCMN/TXDMA/MXI hang status)
-            // - `+0x94`: `WMAC + 0x30040` (MAC_MXI_REG debug status after `WMAC+0x31000 = 0x10`)
-            // - `+0x98`: `WMAC + 0x04070` (TXDMA debug word 0 after `WMAC+0x04010 = 0`)
-            // - `+0xb4`: `WMAC + 0x1f014` (TXOLE debug status 0)
-            // - `+0xbc`: `((WMAC+0x03054 & 0xFFFF) << 16) | (WMAC+0x04074 & 0xFFFF)` (TXDMA err | dbg1)
-            // SAFETY: `status_ring_paddr(mac_idx)` is 4-byte aligned in uncached DDR `0x4b95_e000..=0x4b95_ffff`.
             let status_ring_base = status_ring_paddr(mac_idx);
-            let status_ring_w0 =
-                unsafe { ptr::read_volatile(status_ring_base as usize as *const u32) };
-            let mcmn_a034 = io.read32(wmac.phys_base() + 0x0a034);
-            io_mut.write32_barrier(wmac.phys_base() + 0x31000, 0x0000_0010);
-            let mxi_30040 = io.read32(wmac.phys_base() + 0x30040);
-            io_mut.write32_barrier(wmac.phys_base() + 0x04010, 0x0000_0000);
-            let txdma_4070 = io.read32(wmac.phys_base() + 0x04070);
-            let txdma_4074 = io.read32(wmac.phys_base() + 0x04074) & 0xffff;
-            let txdma_3054 = io.read32(wmac.phys_base() + 0x03054) & 0xffff;
-            let txole_1f014 = io.read32(wmac.phys_base() + 0x1f014);
-            let txdma_err_dbg1 = (txdma_3054 << 16) | txdma_4074;
+            // SAFETY: first aligned status word in the active MAC's ring.
+            let status_ring_w0 = unsafe { ptr::read_volatile(status_ring_base as *const u32) };
+            let reg = |offset| io.read32(wmac.phys_base() + offset);
+            let counts = |high, low| ((reg(high) & 0xffff) << 16) | (reg(low) & 0xffff);
 
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             let (
@@ -4136,13 +4123,23 @@ mod ipq8074_impl {
                     txpcu_txole_xray
                 },
             );
-            write_u32_le_slice(pdev_stats_buf, 0x8c, mcmn_a034);
+            // TXDMA's state register and counters cover descriptor fetch,
+            // data fetch and completion. CRYPTO counts actual MPDUs separately.
+            write_u32_le_slice(pdev_stats_buf, 0x8c, counts(0x04028, 0x04030)); // FES setup / status
             write_u32_le_slice(pdev_stats_buf, 0x90, aux_nav_coex);
-            write_u32_le_slice(pdev_stats_buf, 0x94, mxi_30040);
-            write_u32_le_slice(pdev_stats_buf, 0x98, txdma_4070);
-            write_u32_le_slice(pdev_stats_buf, 0xb4, txole_1f014);
+            write_u32_le_slice(pdev_stats_buf, 0x94, counts(0x04038, 0x0403c)); // MPDU / data dwords
+            write_u32_le_slice(pdev_stats_buf, 0x98, reg(0x04040));
+            write_u32_le_slice(pdev_stats_buf, 0xb4, counts(0x28020, 0x28024)); // TX / encrypted
             write_u32_le_slice(pdev_stats_buf, 0xb8, crypto_txpcu2_xray);
-            write_u32_le_slice(pdev_stats_buf, 0xbc, txdma_err_dbg1);
+            write_u32_le_slice(pdev_stats_buf, 0xbc, counts(0x04034, 0x04080)); // flush request / errors
+            write_u32_le_slice(pdev_stats_buf, 0x78, counts(0x28034, 0x28038)); // RX / decrypted
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x80,
+                (u32::from(st.committed_keys) << 16) | (reg(0x28054) & 0xffff),
+            );
+            write_u32_le_slice(pdev_stats_buf, 0x84, reg(0x11014)); // TXPCU state
+            write_u32_le_slice(pdev_stats_buf, 0x9c, reg(0x04078)); // outstanding GXI requests
         }
     }
 
@@ -4251,9 +4248,6 @@ mod ipq8074_impl {
 
     const AST_DDR_BASE: u32 = 0x4b94_8000;
     const AST_ENTRY_COUNT: u16 = 1024;
-    pub(super) const PEER_TABLE_DDR_BASE: u32 = 0x4b95_8000;
-    const MAX_PEER_SLOTS: usize = 256;
-    pub(super) const GROUP_KEY_SLOT_BASE: usize = MAX_PEER_SLOTS - 16;
 
     const BCN_TMPL_DDR_BASE: u32 = 0x4b96_0000;
     const BCN_TMPL_SLOT_SIZE: u32 = 0x0800;
@@ -4699,9 +4693,7 @@ mod ipq8074_impl {
         let txpcu = TxPcuController::new(mac);
         txpcu.configure_ota_tx(io, is_5ghz);
 
-        let crypto = CryptoController::new(mac);
-        crypto.enable_key_cache(io);
-        let _ = crypto.flush_key_cache(io, 16);
+        CryptoController::new(mac).enable_key_cache(io);
 
         let rxole = RxOleController::new(mac);
         rxole.configure_decap(io, OleTranslationMode::Ethernet, true, true);
@@ -4965,16 +4957,7 @@ mod ipq8074_impl {
     ) {
     }
 
-    pub fn on_peer_delete(pdev_id: u32, sw_peer_id: u16, _was_associated: bool) {
-        if sw_peer_id == 0 {
-            return;
-        }
-        let slot = ((usize::from(sw_peer_id) - 1) % (GROUP_KEY_SLOT_BASE - 1)) + 1;
-        let entry_paddr = PEER_TABLE_DDR_BASE + (slot as u32) * 128;
-        zero_ddr(entry_paddr, 128);
-        let mut io = PhysMmio;
-        let _ = CryptoController::new(pdev_to_wmac(pdev_id)).flush_key_cache(&mut io, 16);
-    }
+    pub fn on_peer_delete(_pdev_id: u32, _sw_peer_id: u16, _was_associated: bool) {}
 
     #[allow(clippy::too_many_arguments)]
     pub fn on_mgmt_tx(
@@ -5520,25 +5503,40 @@ pub fn on_bcn_tmpl(pdev_id: u32, vdev_id: u32, bcn_bytes: &[u8]) {
 }
 
 #[cfg(feature = "ipq8074")]
-pub fn clear_vdev_group_key(pdev_id: u32, vdev_id: u32) {
-    use ipq8074_impl::{pdev_to_wmac, GROUP_KEY_SLOT_BASE, PEER_TABLE_DDR_BASE};
+const GROUP_KEY_SLOT_BASE: usize = crate::htc_wmi_htt::MAX_PEERS + 1;
+#[cfg(feature = "ipq8074")]
+const KEY_SLOTS: usize = GROUP_KEY_SLOT_BASE + 16 * ath11k_wcss_hw::peer::KEY_COUNT;
 
+// This CPU-only state holds PN and controlled-port bookkeeping. Hardware
+// follows the address search table to the separate RX peer descriptors.
+#[cfg(feature = "ipq8074")]
+static mut PEER_KEYS: [HwPeerEntry; KEY_SLOTS] = [HwPeerEntry::zeroed(); KEY_SLOTS];
+
+#[cfg(feature = "ipq8074")]
+fn group_slot(vdev_id: u8, key_id: u8) -> usize {
+    GROUP_KEY_SLOT_BASE
+        + usize::from(vdev_id) * ath11k_wcss_hw::peer::KEY_COUNT
+        + usize::from(key_id)
+}
+
+#[cfg(feature = "ipq8074")]
+pub fn clear_vdev_group_key(pdev_id: u32, vdev_id: u32) {
     if vdev_id >= 16 {
         return;
     }
-    let slot = GROUP_KEY_SLOT_BASE + vdev_id as usize;
-    let address = (PEER_TABLE_DDR_BASE + slot as u32 * 128) as *mut HwPeerEntry;
-    // SAFETY: This vdev owns one of the final 16 entries until deletion.
-    unsafe { core::ptr::write_volatile(address, HwPeerEntry::zeroed()) };
-    crate::smem::mem_barrier();
-    let _ = CryptoController::new(pdev_to_wmac(pdev_id)).flush_key_cache(&mut PhysMmio, 64);
+    for key_id in 0..ath11k_wcss_hw::peer::KEY_COUNT as u8 {
+        let slot = group_slot(vdev_id as u8, key_id);
+        let previous = read_peer_entry(slot);
+        if previous.flags & HwPeerEntry::FLAG_VALID != 0 {
+            let _ = commit_peer_entry(pdev_id, slot, previous, HwPeerEntry::zeroed());
+        }
+    }
 }
 
 #[cfg(feature = "ipq8074")]
 fn read_peer_entry(slot: usize) -> HwPeerEntry {
-    let address = ipq8074_impl::PEER_TABLE_DDR_BASE + slot as u32 * 128;
-    // SAFETY: callers select a mapped peer or a reserved vdev slot.
-    unsafe { core::ptr::read_volatile(address as *const HwPeerEntry) }
+    // SAFETY: only the single-threaded Q6 WMI worker accesses this array.
+    unsafe { PEER_KEYS[slot] }
 }
 
 #[cfg(feature = "ipq8074")]
@@ -5546,24 +5544,22 @@ fn commit_peer_entry(pdev_id: u32, slot: usize, previous: HwPeerEntry, next: HwP
     if previous == next {
         return true;
     }
-    let address = ipq8074_impl::PEER_TABLE_DDR_BASE + slot as u32 * 128;
-    let crypto = CryptoController::new(ipq8074_impl::pdev_to_wmac(pdev_id));
-    let mut io = PhysMmio;
-    // SAFETY: the single WMI worker owns updates to this aligned peer slot.
-    unsafe { core::ptr::write_volatile(address as *mut HwPeerEntry, next) };
-    crate::smem::mem_barrier();
-    if crypto.flush_key_cache(&mut io, 64) {
-        return true;
+    #[cfg(all(feature = "safe_passive_rx", not(feature = "experimental_ota_rf")))]
+    {
+        let pairwise = slot < GROUP_KEY_SLOT_BASE;
+        let has_ptk = (next.flags | previous.flags) & HwPeerEntry::FLAG_PAIRWISE != 0;
+        if (!pairwise || has_ptk) && !ipq8074_impl::publish_key(&previous, &next, pairwise) {
+            return false;
+        }
     }
-    // Roll back a failed install without reopening a revoked port.
-    let mut rollback = previous;
-    if next.flags & HwPeerEntry::FLAG_AUTHORIZED == 0 {
-        rollback.set_authorized(false);
+    if next.flags & HwPeerEntry::FLAG_VALID != 0
+        && next.key_type != ath11k_wcss_hw::umac_lmac_hw::HwCipherType::Open as u8
+    {
+        CryptoController::new(ipq8074_impl::pdev_to_wmac(pdev_id)).enable_key_cache(&mut PhysMmio);
     }
-    unsafe { core::ptr::write_volatile(address as *mut HwPeerEntry, rollback) };
-    crate::smem::mem_barrier();
-    let _ = crypto.flush_key_cache(&mut io, 64);
-    false
+    // SAFETY: the worker publishes the CPU state only after DDR readback.
+    unsafe { PEER_KEYS[slot] = next };
+    true
 }
 
 #[cfg(feature = "ipq8074")]
@@ -5573,9 +5569,8 @@ pub fn on_install_key(
     port: &mut ath11k_ipq_fw::wmi::LinuxPeerPort,
     request: ath11k_ipq_fw::wmi::LinuxKeyInstall<'_>,
 ) -> bool {
-    use ipq8074_impl::{pdev_to_wmac, GROUP_KEY_SLOT_BASE};
-
     if request.vdev_id >= 16
+        || request.key_idx > 3
         || sw_peer_id == 0
         || usize::from(sw_peer_id) > crate::htc_wmi_htt::MAX_PEERS
     {
@@ -5584,7 +5579,7 @@ pub fn on_install_key(
     let slot = if request.pairwise {
         usize::from(sw_peer_id)
     } else {
-        GROUP_KEY_SLOT_BASE + usize::from(request.vdev_id)
+        group_slot(request.vdev_id, request.key_idx)
     };
     let existing = read_peer_entry(slot);
     let mut entry = existing;
@@ -5592,16 +5587,19 @@ pub fn on_install_key(
         if request.cipher == 0 {
             return true;
         }
-        #[cfg(all(feature = "safe_passive_rx", not(feature = "experimental_ota_rf")))]
         if request.pairwise {
+            return false;
+        }
+        let owner = read_peer_entry(usize::from(sw_peer_id));
+        if !owner.matches_peer(request.vdev_id, sw_peer_id, request.mac) {
             return false;
         }
         entry = HwPeerEntry::new_open(
             request.mac,
             request.vdev_id,
             sw_peer_id,
-            slot as u16,
-            slot as u16,
+            owner.ast_idx,
+            owner.ast_hash,
         );
     }
     if !entry.apply_linux_key(
@@ -5622,8 +5620,20 @@ pub fn on_install_key(
     if !commit_peer_entry(pdev_id, slot, existing, entry) {
         return false;
     }
+    if !request.pairwise && request.cipher != 0 {
+        // The RX descriptor has a single cipher shared by all GTK slots.
+        for id in 0..ath11k_wcss_hw::peer::KEY_COUNT as u8 {
+            let group = group_slot(request.vdev_id, id);
+            let old = read_peer_entry(group);
+            if old.sw_peer_id == sw_peer_id && old.key_type != entry.key_type {
+                // SAFETY: the WMI dispatcher owns the key table during installation.
+                unsafe { PEER_KEYS[group] = HwPeerEntry::zeroed() };
+            }
+        }
+    }
+    #[cfg(all(feature = "safe_passive_rx", not(feature = "experimental_ota_rf")))]
     if request.cipher != 0 {
-        CryptoController::new(pdev_to_wmac(pdev_id)).enable_key_cache(&mut PhysMmio);
+        ipq8074_impl::record_key_install(pdev_id);
     }
     *port = staged;
     true
@@ -5639,24 +5649,40 @@ pub fn on_install_key(
     true
 }
 
-pub fn on_peer_create(pdev_id: u32, vdev_id: u8, sw_peer_id: u16, hw_peer_id: u16, mac: [u8; 6]) {
-    #[cfg(all(
-        feature = "ipq8074",
-        feature = "safe_passive_rx",
-        not(feature = "experimental_ota_rf")
-    ))]
+pub fn on_peer_create(
+    pdev_id: u32,
+    vdev_id: u8,
+    sw_peer_id: u16,
+    hw_peer_id: u16,
+    mac: [u8; 6],
+    local: bool,
+) -> bool {
+    if sw_peer_id == 0
+        || usize::from(sw_peer_id) > crate::htc_wmi_htt::MAX_PEERS
+        || hw_peer_id != sw_peer_id - 1
     {
-        ipq8074_impl::on_peer_create(pdev_id, vdev_id, sw_peer_id, hw_peer_id, mac);
+        return false;
     }
-    #[cfg(all(
-        feature = "ipq8074",
-        any(not(feature = "safe_passive_rx"), feature = "experimental_ota_rf")
-    ))]
-    let _ = (pdev_id, vdev_id, sw_peer_id, hw_peer_id, mac);
+    #[cfg(feature = "ipq8074")]
+    {
+        let peer = HwPeerEntry::new_open(
+            mac,
+            vdev_id,
+            sw_peer_id,
+            hw_peer_id,
+            ath11k_wcss_hw::peer::AST_HASH,
+        );
+        #[cfg(all(feature = "safe_passive_rx", not(feature = "experimental_ota_rf")))]
+        if !ipq8074_impl::create_peer(pdev_id, &peer, local) {
+            return false;
+        }
+        // SAFETY: WMI has reserved this one-based ID before announcing the map.
+        unsafe { PEER_KEYS[usize::from(sw_peer_id)] = peer };
+    }
     #[cfg(feature = "ipq6018")]
-    {
-        ipq6018_impl::on_peer_create(pdev_id, vdev_id, sw_peer_id, hw_peer_id, mac);
-    }
+    ipq6018_impl::on_peer_create(pdev_id, vdev_id, sw_peer_id, hw_peer_id, mac);
+    let _ = (pdev_id, local);
+    true
 }
 
 pub fn on_peer_assoc(
@@ -5664,33 +5690,39 @@ pub fn on_peer_assoc(
     vdev_id: u8,
     sw_peer_id: u16,
     mac: [u8; 6],
+    aid: u16,
     first_assoc: bool,
-    authorized: bool,
+    port: &ath11k_ipq_fw::wmi::LinuxPeerPort,
 ) -> bool {
     if sw_peer_id == 0 || usize::from(sw_peer_id) > crate::htc_wmi_htt::MAX_PEERS {
         return false;
     }
-    #[cfg(feature = "ipq8074")]
+    #[cfg(all(
+        feature = "ipq8074",
+        feature = "safe_passive_rx",
+        not(feature = "experimental_ota_rf")
+    ))]
     {
-        // TQM owns the descriptors until PEER_DELETE. Rate updates and
-        // reassociations only change the existing peer's controlled port.
-        #[cfg(all(feature = "safe_passive_rx", not(feature = "experimental_ota_rf")))]
-        if first_assoc {
-            return ipq8074_impl::on_peer_assoc(pdev_id, vdev_id, sw_peer_id, mac, authorized);
-        }
-        let _ = first_assoc;
+        ipq8074_impl::on_peer_assoc(pdev_id, vdev_id, sw_peer_id, mac, aid, first_assoc, port)
+    }
+    #[cfg(all(
+        feature = "ipq8074",
+        any(not(feature = "safe_passive_rx"), feature = "experimental_ota_rf")
+    ))]
+    {
+        let _ = (first_assoc, aid);
         on_peer_set_param(
             pdev_id,
             u32::from(vdev_id),
             mac,
             sw_peer_id,
             wmi_peer_param::AUTHORIZE,
-            u32::from(authorized),
+            u32::from(port.authorized()),
         )
     }
     #[cfg(feature = "ipq6018")]
     {
-        let _ = authorized;
+        let _ = (aid, port);
         ipq6018_impl::on_peer_assoc(pdev_id, vdev_id, sw_peer_id, mac, first_assoc);
         true
     }
@@ -5713,18 +5745,7 @@ pub fn on_peer_set_param(
         let existing = read_peer_entry(slot);
         let mut entry = existing;
         if !entry.matches_peer(vdev_id as u8, sw_peer_id, peer_mac) {
-            #[cfg(all(feature = "safe_passive_rx", not(feature = "experimental_ota_rf")))]
             return false;
-            #[cfg(any(not(feature = "safe_passive_rx"), feature = "experimental_ota_rf"))]
-            {
-                entry = HwPeerEntry::new_open(
-                    peer_mac,
-                    vdev_id as u8,
-                    sw_peer_id,
-                    sw_peer_id,
-                    sw_peer_id,
-                );
-            }
         }
         match param_id {
             wmi_peer_param::AUTHORIZE => entry.set_authorized(param_value != 0),
@@ -5753,7 +5774,7 @@ pub fn on_peer_reorder_queue_setup(
     sw_peer_id: u16,
     tid: u8,
     queue_paddr: u64,
-    ba_win: u16,
+    queue_number: u16,
 ) {
     #[cfg(feature = "ipq8074")]
     {
@@ -5763,7 +5784,7 @@ pub fn on_peer_reorder_queue_setup(
             sw_peer_id,
             tid,
             queue_paddr,
-            ba_win,
+            queue_number,
         );
     }
     #[cfg(feature = "ipq6018")]
@@ -5774,15 +5795,43 @@ pub fn on_peer_reorder_queue_setup(
             sw_peer_id,
             tid,
             queue_paddr,
-            ba_win,
+            queue_number,
         );
     }
+}
+
+pub fn on_peer_reorder_queue_remove(vdev_id: u8, mac: [u8; 6], sw_peer_id: u16, mask: u32) {
+    #[cfg(all(
+        feature = "ipq8074",
+        feature = "safe_passive_rx",
+        not(feature = "experimental_ota_rf")
+    ))]
+    ipq8074_impl::remove_queues(vdev_id, mac, sw_peer_id, mask);
+    #[cfg(any(
+        feature = "ipq6018",
+        not(feature = "safe_passive_rx"),
+        feature = "experimental_ota_rf"
+    ))]
+    let _ = (vdev_id, mac, sw_peer_id, mask);
 }
 
 pub fn on_peer_delete(pdev_id: u32, sw_peer_id: u16, was_associated: bool) {
     #[cfg(feature = "ipq8074")]
     {
+        let slot = usize::from(sw_peer_id);
+        if slot == 0 || slot > crate::htc_wmi_htt::MAX_PEERS {
+            return;
+        }
+        let peer = read_peer_entry(slot);
+        for key_id in 0..ath11k_wcss_hw::peer::KEY_COUNT as u8 {
+            let group = group_slot(peer.vdev_id, key_id);
+            if read_peer_entry(group).sw_peer_id == sw_peer_id {
+                // SAFETY: this peer owns the group slot until unmap.
+                unsafe { PEER_KEYS[group] = HwPeerEntry::zeroed() };
+            }
+        }
         ipq8074_impl::on_peer_delete(pdev_id, sw_peer_id, was_associated);
+        unsafe { PEER_KEYS[slot] = HwPeerEntry::zeroed() };
     }
     #[cfg(feature = "ipq6018")]
     {

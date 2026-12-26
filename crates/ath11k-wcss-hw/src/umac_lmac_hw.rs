@@ -153,12 +153,6 @@ pub mod reo_reg {
     pub const HOST_AGING_THRESHOLD_IX_2: u32 = 0x056c;
     pub const HOST_AGING_THRESHOLD_IX_3: u32 = 0x0570;
 
-    /// Q6-owned `RX_REO_QUEUE` LUT & misc control registers (`0x4b35dd74..0x4b35de04`).
-    pub const QDESC_LUT_BASE0: u32 = 0x067c;
-    pub const QDESC_LUT_BASE1: u32 = 0x0680;
-    pub const QDESC_LUT_BASE2: u32 = 0x0684;
-    pub const MISC_CTL: u32 = 0x0688;
-
     /// `(BASE_MSB offset, REO_GEN_ENABLE bit)` pairs scanned by Q6 at `0x4b365814..0x4b365a7c`.
     pub const RING_ENABLE_MAP: [(u32, u32); 14] = [
         (0x0038, 1 << 8),  // RXDMA2REO0 / SW2REO0
@@ -433,16 +427,6 @@ impl ReoController {
     /// Physical address of a `REO` register at `offset`.
     pub const fn reg(offset: u32) -> u32 {
         reo_reg::BASE + offset
-    }
-
-    /// Program the `RX_REO_QUEUE` descriptor lookup table base (`+0x067c..+0x0688`).
-    pub fn configure_qdesc_lut<IO: RegIo>(&self, io: &mut IO, qdesc_lut_paddr: u64, misc_ctl: u32) {
-        let lo = qdesc_lut_paddr as u32;
-        let hi = (qdesc_lut_paddr >> 32) as u32;
-        io.write32(Self::reg(reo_reg::QDESC_LUT_BASE0), lo);
-        io.write32(Self::reg(reo_reg::QDESC_LUT_BASE1), hi);
-        io.write32(Self::reg(reo_reg::MISC_CTL), misc_ctl);
-        io.barrier();
     }
 
     /// Scan all configured REO rings (`BASE_MSB[23:8] != 0`) and enable their corresponding
@@ -4816,35 +4800,24 @@ impl TxPcuController {
 }
 
 // ============================================================================
-// 6. LMAC `CRYPTO` (+0x27000) & Exact 128-Byte Hardware `HwPeerEntry`
+// 6. LMAC CRYPTO and per-peer key state
 // ============================================================================
 
 /// Hawkeye hardware cipher identifier stored in `HwPeerEntry::key_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum HwCipherType {
-    /// Open / unencrypted (hardware crypto bypass).
-    Open = 0,
-    /// WEP-40.
-    Wep40 = 1,
-    /// WEP-104.
-    Wep104 = 2,
-    /// TKIP without hardware Michael MIC.
-    TkipNoMic = 3,
-    /// WEP-128.
-    Wep128 = 4,
-    /// TKIP with hardware Michael MIC.
-    TkipWithMic = 5,
-    /// WPA2 AES-CCMP-128 (`16`-byte key, 8-byte MIC).
-    Ccmp128 = 7,
-    /// AES-CCMP-256 (`32`-byte key, 16-byte MIC).
+    Wep40 = 0,
+    Wep104 = 1,
+    TkipNoMic = 2,
+    Wep128 = 3,
+    TkipWithMic = 4,
+    Wapi = 5,
+    Ccmp128 = 6,
+    Open = 7,
     Ccmp256 = 8,
-    /// AES-GCMP-128 (`16`-byte key, 16-byte GMAC tag).
     Gcmp128 = 9,
-    /// WPA3 / Suite-B-192 AES-GCMP-256 (`32`-byte key, 16-byte GMAC tag).
     Gcmp256 = 10,
-    /// WAPI SMS4.
-    Wapi = 11,
 }
 
 impl HwCipherType {
@@ -4894,8 +4867,8 @@ impl HwCipherType {
     }
 }
 
-/// Exact 128-byte DDR hardware peer & key entry (`peer_entry` / `rx_peer_entry`)
-/// fetched by IPQ8074 `CRYPTO` (`+0x27000`) and `RXOLE` via the AST table.
+/// Q6 shadow of the current transmit key and peer state. The receive
+/// hardware consumes the independent descriptor in `crate::peer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(8))]
 pub struct HwPeerEntry {
@@ -4905,7 +4878,7 @@ pub struct HwPeerEntry {
     pub ast_idx: u16,
     /// `+0x08`: Virtual device ID (`0..15`).
     pub vdev_id: u8,
-    /// `+0x09`: Hardware cipher (`HwCipherType` as `u8`: `0=Open`, `7=CCMP-128`, `9=GCMP-128`, `10=GCMP-256`).
+    /// `+0x09`: HAL cipher code, shared with the address search and RX/TX peer descriptors.
     pub key_type: u8,
     /// `+0x0a`: Key slot index (`0` PTK, `1..2` GTK, `4..5` IGTK).
     pub key_id: u8,
@@ -4939,6 +4912,16 @@ impl HwPeerEntry {
     pub const FLAG_DECAP_ETH: u8 = 1 << 3;
     pub const FLAG_AUTHORIZED: u8 = 1 << 4;
     pub const FLAG_USE_4ADDR: u8 = 1 << 5;
+    pub const FLAG_PTK_RETIRED: u8 = 1 << 6;
+
+    /// Remove the previous association's PTK from hardware. Keep the CPU copy
+    /// until DEL_KEY or replacement so a repeated install cannot reopen the port.
+    pub fn retire_pairwise_key(&mut self) {
+        if self.flags & Self::FLAG_PAIRWISE != 0 && self.key_type != HwCipherType::Open as u8 {
+            self.flags |= Self::FLAG_PTK_RETIRED;
+            self.set_authorized(false);
+        }
+    }
 
     /// Completely zeroed invalid `HwPeerEntry` used when freeing a peer slot on delete.
     pub const fn zeroed() -> Self {
@@ -5040,6 +5023,9 @@ impl HwPeerEntry {
             && self.key[..key.len()] == *key
             && (self.flags & Self::FLAG_PAIRWISE != 0) == pairwise
         {
+            if self.flags & Self::FLAG_PTK_RETIRED != 0 {
+                return false;
+            }
             self.key_id = key_id;
             if u64::from_le_bytes(rx_pn) > u64::from_le_bytes(self.rx_pn) {
                 self.rx_pn = rx_pn;
@@ -5073,6 +5059,7 @@ impl HwPeerEntry {
 
         self.key_type = cipher as u8;
         self.key_id = key_id;
+        self.flags &= !Self::FLAG_PTK_RETIRED;
         if pairwise {
             self.flags |= Self::FLAG_PAIRWISE;
         } else {
@@ -5102,16 +5089,8 @@ pub struct CryptoController {
 
 impl CryptoController {
     pub const GLOBAL_CTRL: u32 = 0x0014;
-    pub const KEY_CACHE_CFG: u32 = 0x0018;
-    pub const KEY_CACHE_FLUSH_CMD: u32 = 0x0020;
-    pub const KEY_DATA0: u32 = 0x0044;
-    pub const KEY_DATA1: u32 = 0x0048;
-    pub const KEY_DATA2: u32 = 0x004c;
-    pub const KEY_DATA3: u32 = 0x0050;
-    pub const KEY_READBACK0: u32 = 0x0054;
-    pub const KEY_READBACK1: u32 = 0x0058;
-    pub const KEY_READBACK2: u32 = 0x005c;
-    pub const KEY_READBACK3: u32 = 0x0060;
+    pub const CLOCK_GATE_DISABLE: u32 = 0x0018;
+    pub const FIPS_CONTROL: u32 = 0x0020;
     pub const MISC_ENABLE: u32 = 0x0084;
     pub const R1_STATUS: u32 = 0x1000;
 
@@ -5134,13 +5113,13 @@ impl CryptoController {
         self.phys_base() + offset
     }
 
-    /// Stock IPQ8074 Q6 at 0x4b1a1498 selects bit 20 for an active key cache.
+    /// Stock IPQ8074 Q6 at 0x4b1a1498 selects bit 20 for management QoS.
     pub fn enable_key_cache<IO: RegIo>(&self, io: &mut IO) {
         self.configure_global(io, false, Self::GLOBAL_CTRL_ACTIVE_CFG);
     }
 
     /// Configure `CRYPTO+0x0014` (`0x4b1a14cc..0x4b1a14dc`). Pass `bypass = true` to set
-    /// `0x000f_0000` (bypass/disabled), or `bypass = false` with active key-cache `cfg`.
+    /// `0x000f_0000`, or `bypass = false` with active `cfg`.
     pub fn configure_global<IO: RegIo>(&self, io: &mut IO, bypass: bool, cfg: u32) {
         let val = if bypass {
             Self::GLOBAL_CTRL_BYPASS_CFG
@@ -5153,35 +5132,6 @@ impl CryptoController {
             val,
         );
         io.barrier();
-    }
-
-    /// Bind the 128-byte [`HwPeerEntry`] DDR table physical base (`PEER_TABLE_DDR_BASE`)
-    /// into `CRYPTO` key-cache configuration (`CRYPTO+0x0018` / `+0x0044..+0x0048`) so hardware
-    /// AES-CCMP/GCMP resolves `ast_idx -> HwPeerEntry` directly from Q6 DDR.
-    pub fn set_peer_table_base<IO: RegIo>(&self, io: &mut IO, peer_table_paddr: u64) {
-        let lo = peer_table_paddr as u32;
-        let hi = ((peer_table_paddr >> 32) as u32) & 0xff;
-        io.write32(self.reg(Self::KEY_DATA0), lo);
-        io.write32(self.reg(Self::KEY_DATA1), hi);
-        io.rmw_keep(self.reg(Self::KEY_CACHE_CFG), !0x0000_00ff, 0x0000_0001);
-        io.barrier();
-    }
-
-    /// Execute hardware key-cache flush (`CRYPTO+0x0020`: set bit 0, poll bit 0 until `0`,
-    /// bounded to `max_polls`, matching `0x4b35e2c0..0x4b35e304`). Returns `true` if flushed.
-    pub fn flush_key_cache<IO: RegIo>(&self, io: &mut IO, max_polls: u32) -> bool {
-        let cur = io.read32(self.reg(Self::KEY_CACHE_FLUSH_CMD));
-        let cmd = (cur & 0x0000_0006) | 0x0000_0001;
-        io.write32_barrier(self.reg(Self::KEY_CACHE_FLUSH_CMD), cmd);
-
-        let mut i = 0u32;
-        while i < max_polls {
-            if (io.read32(self.reg(Self::KEY_CACHE_FLUSH_CMD)) & 0x0000_0001) == 0 {
-                return true;
-            }
-            i += 1;
-        }
-        false
     }
 }
 

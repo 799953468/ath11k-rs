@@ -16,7 +16,7 @@ use ath11k_wcss_hw::rf_cal::{
     phy_regs, rfa_clk_regs, PhyId, RfMmio, TpcOlpcController, RFA_CHIP_ID_FAULT_SENTINEL,
 };
 use ath11k_wcss_hw::umac_lmac_hw::{
-    reo_reg, tcl_reg, wbm_umcmn_reg, CryptoController, HwschController, RegIo, RxPcuController,
+    reo_reg, tcl_reg, wbm_umcmn_reg, HwschController, RegIo, RxPcuController,
     RxdmaController, RxdmaRingKind, SfmController, TxPcuController,
 };
 
@@ -463,7 +463,6 @@ pub struct WcssSimBus {
     ddr_pages: BTreeMap<u32, [u8; DDR_PAGE_SIZE]>,
     m3_phys: [PcssM3Sim; 3],
     phy_states: [PhySimState; 3],
-    crypto_flushes: [u32; 3],
     /// Per-WMAC simulated MIB cycle counter (`WMAC + 0x2c528`), which remains `0` until
     /// `WMAC + 0x2c57c bit[0] == 1` (`HWSCH_R2_MIB_CONTROL`) and `WMAC + 0x2a108 bit[0] == 1`.
     mib_cycle_ticks: [Cell<u32>; 3],
@@ -510,7 +509,6 @@ impl WcssSimBus {
                 PhySimState::default(),
                 PhySimState::default(),
             ],
-            crypto_flushes: [0; 3],
             mib_cycle_ticks: [Cell::new(0), Cell::new(0), Cell::new(0)],
             write_log: Vec::new(),
             hwsch_kicks: Vec::new(),
@@ -874,10 +872,6 @@ impl WcssSimBus {
         &self.m3_phys[phy as usize]
     }
 
-    /// Number of hardware crypto key-cache flushes completed on `mac`.
-    pub fn crypto_flush_count(&self, mac: WmacId) -> u32 {
-        self.crypto_flushes[mac as usize]
-    }
 
     /// Drain recorded `HWSCH` CMD ring kick events since the last drain.
     pub fn drain_hwsch_kicks(&mut self) -> Vec<HwschKickEvent> {
@@ -1014,10 +1008,7 @@ impl WcssSimBus {
     }
 
     fn is_dma_base_lsb_reg(phys_addr: u32) -> bool {
-        if phys_addr == tcl_reg::BASE + tcl_reg::AST_BASE_ADDR_LSB
-            || phys_addr == tcl_reg::BASE + tcl_reg::VDEV_MAP_BASE_LSB
-            || phys_addr == reo_reg::BASE + reo_reg::QDESC_LUT_BASE0
-        {
+        if phys_addr == tcl_reg::BASE + tcl_reg::AST_BASE_ADDR_LSB {
             return true;
         }
         if let Some((_mac, wmac_off)) = Self::classify_wmac(phys_addr) {
@@ -1450,14 +1441,9 @@ impl WcssSimBus {
             }
         }
 
-        // 4. CRYPTO key-cache flush auto-clear (`CRYPTO + 0x0020 bit[0]`)
-        let crypto_flush = WmacSubBlock::Crypto.offset() + CryptoController::KEY_CACHE_FLUSH_CMD;
-        if wmac_off == crypto_flush && (val & 1) != 0 {
-            self.regs.insert(phys_addr, val & !1);
-            self.crypto_flushes[mac as usize] = self.crypto_flushes[mac as usize].saturating_add(1);
-        }
-
-        // 5. HWSCH CMD ring HP kick detection (`WMAC + 0x2f000 + r*4`)
+        // CRYPTO FIPS_CONTROL is outside normal peer and key setup.
+        // Leave the actual register value visible so invalid writes fail tests.
+        // HWSCH CMD ring HP kick detection (WMAC + 0x2f000 + ring * 4).
         let hwsch_hp_start = WmacSubBlock::Hwsch.offset() + HwschController::R2_CMD_RING_HP_BASE;
         let hwsch_hp_end = hwsch_hp_start + u32::from(HwschController::MAX_FES_RINGS) * 4;
         if wmac_off >= hwsch_hp_start && wmac_off < hwsch_hp_end && val != 0 {
@@ -1928,7 +1914,7 @@ impl WcssSimBus {
             return;
         }
 
-        // WMAC-specific behaviors (TXPCU/AMPI safety, NSS ring conflict, CRYPTO flush, HWSCH kick).
+        // WMAC-specific behaviors (TXPCU/AMPI safety, NSS ring conflict, HWSCH kick).
         if let Some((mac, wmac_off)) = Self::classify_wmac(phys_addr) {
             self.handle_wmac_write(mac, wmac_off, val);
         }

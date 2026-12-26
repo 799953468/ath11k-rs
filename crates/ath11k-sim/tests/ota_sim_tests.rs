@@ -25,7 +25,7 @@ use ath11k_wcss_hw::rf_cal::{
 use ath11k_wcss_hw::srng_hw::r0_field;
 use ath11k_wcss_hw::umac_lmac_hw::{
     init_umac_datapath, read_lmac_rx_xray, reo_reg, CryptoController, HttRxRingSelectionCfg,
-    HttSringSetupParams, HwCipherType, RegIo, ReoController, ReoQdescLutEntry, RxLocalPktSrcDesc,
+    HttSringSetupParams, HwCipherType, RegIo, ReoQdescLutEntry, RxLocalPktSrcDesc,
     RxPcuController, RxdmaController, RxdmaRingConfig, RxdmaRingKind, SfmController, TclAstEntry,
     TqmTxMpduQueueDesc, TqmTxMsduFlowDesc, TxPcuController,
 };
@@ -123,7 +123,7 @@ fn full_end_to_end_ipq8074_ota_simulation_passes_with_zero_safety_violations() {
     }
 
     // 7. CryptoController 128B HwPeerEntry CCMP-128 & GCMP-256 installed in DDR + cache flushed
-    assert!(report.crypto_flushes_wmac0 >= 3); // 1 in LMAC init + 2 peer keys
+    assert_eq!(report.crypto_control_wmac0 & 0x001f_0000, 0x0010_0000);
     let ccmp_ddr = sim.bus.ddr_read_bytes(SIM_PEER_TABLE_DDR_BASE + 128, 128);
     assert_eq!(ccmp_ddr[9], HwCipherType::Ccmp128 as u8);
     assert_eq!(&ccmp_ddr[32..48], &[0x11u8; 16]);
@@ -398,8 +398,7 @@ fn binary_safety_audit_passes_for_dist_ipq8074_and_ipq6018() {
     let mut bus = WcssSimBus::new();
     let crypto2 = CryptoController::new(WmacId::Wmac2);
     crypto2.enable_key_cache(&mut bus);
-    assert!(crypto2.flush_key_cache(&mut bus, 8));
-    assert_eq!(bus.crypto_flush_count(WmacId::Wmac2), 1);
+    assert_eq!(bus.peek_reg(crypto2.reg(CryptoController::FIPS_CONTROL)), 0);
     assert!(bus.verify_steady_state_safety().is_ok());
 }
 
@@ -1664,8 +1663,7 @@ fn htt_sring_setup_rx_ring_selection_cfg_wmi_mgmt_tx_rx_and_reorder_queue_integr
         5180
     );
 
-    // 4. Verify `WMI_PEER_REORDER_QUEUE_SETUP` + `TCL` AST + `TQM` flow/MPDU + `CRYPTO` base binding
-    //    strictly inside `0x4b94_8000..=0x4b97_ffff` with ZERO host-owned REO writes!
+    // Host-owned REO configuration survives peer table binding.
     let sta_mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01];
     let ast = TclAstEntry::new(sta_mac, 0, 2, 2, 2);
     let flow = TqmTxMsduFlowDesc::new(2, 0, 0x4b94_e140);
@@ -1677,12 +1675,7 @@ fn htt_sring_setup_rx_ring_selection_cfg_wmi_mgmt_tx_rx_and_reorder_queue_integr
     assert_eq!(reo_lut_entry.queue_paddr_lo, 0x4b96_0200);
     assert_eq!((reo_lut_entry.queue_paddr_hi_and_ctrl >> 8) & 1, 1);
 
-    ReoController.configure_qdesc_lut(&mut sim.bus, 0x4b94_c000, 0x0000_0001);
-    CryptoController::new(WmacId::Wmac0).set_peer_table_base(&mut sim.bus, 0x4b95_0000);
-    assert_eq!(
-        sim.bus.peek_reg(reo_reg::BASE + reo_reg::QDESC_LUT_BASE0),
-        0x4b94_c000
-    );
+    ath11k_wcss_hw::peer::configure_address_search(&mut sim.bus, WmacId::Wmac0, 0x4b94_8000);
     // Host-owned REO dest hash register MUST remain untouched!
     assert_eq!(
         sim.bus
@@ -3195,7 +3188,7 @@ fn stage_c_wmi_vdev_install_key_wpa2_wpa3_hw_key_cache_on_dual_band() {
     } in cases
     {
         let crypto = CryptoController::new(mac);
-        crypto.set_peer_table_base(&mut bus, u64::from(SIM_PEER_TABLE_DDR_BASE));
+        ath11k_wcss_hw::peer::configure_address_search(&mut bus, mac, 0x4b94_8000);
 
         let hw_cipher =
             HwCipherType::from_wmi_cipher(wmi_cipher).expect("WMI cipher must map to HW cipher");
@@ -3226,7 +3219,7 @@ fn stage_c_wmi_vdev_install_key_wpa2_wpa3_hw_key_cache_on_dual_band() {
             bus.peek_reg(crypto.reg(CryptoController::GLOBAL_CTRL)) & 0x001f_0000,
             0x0010_0000
         );
-        assert!(crypto.flush_key_cache(&mut bus, 16));
+        assert_eq!(bus.peek_reg(crypto.reg(CryptoController::FIPS_CONTROL)), 0);
 
         let readback = bus.ddr_read_bytes(entry_paddr, 128);
         assert_eq!(readback[9], expected_hw as u8);
@@ -3236,7 +3229,5 @@ fn stage_c_wmi_vdev_install_key_wpa2_wpa3_hw_key_cache_on_dual_band() {
         assert_eq!(readback[64], 1, "802.11 TX PN must start at 1");
     }
 
-    assert_eq!(bus.crypto_flush_count(WmacId::Wmac0), 2);
-    assert_eq!(bus.crypto_flush_count(WmacId::Wmac2), 2);
     assert!(bus.verify_steady_state_safety().is_ok());
 }

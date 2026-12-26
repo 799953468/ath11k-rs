@@ -56,6 +56,25 @@ impl HttT2hMsgType {
     }
 }
 
+/// Linux HTT peer map v2 puts the hardware index next to the high MAC
+/// bytes. The lower half of the next word is the search hash.
+pub fn encode_peer_map2(
+    vdev_id: u8,
+    peer_id: u16,
+    mac: [u8; 6],
+    hw_peer_id: u16,
+    ast_hash: u16,
+) -> [u8; 20] {
+    let mut event = [0u8; 20];
+    event[0] = HttT2hMsgType::PeerMap as u8;
+    event[1] = vdev_id;
+    event[2..4].copy_from_slice(&peer_id.to_le_bytes());
+    event[4..10].copy_from_slice(&mac);
+    event[10..12].copy_from_slice(&hw_peer_id.to_le_bytes());
+    event[12..14].copy_from_slice(&ast_hash.to_le_bytes());
+    event
+}
+
 /// Linux htt_t2h_peer_unmap_event, including the vdev and unicast peer address.
 pub fn encode_peer_unmap2(vdev_id: u8, peer_id: u16, mac: [u8; 6]) -> [u8; 12] {
     let mut event = [0u8; 12];

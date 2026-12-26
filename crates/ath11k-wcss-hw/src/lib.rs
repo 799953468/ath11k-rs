@@ -22,6 +22,7 @@ pub mod ce_hw;
 pub mod hwio;
 pub mod lmac;
 pub mod nss;
+pub mod peer;
 pub mod phy_rf;
 pub mod phya_5g_160_ini;
 pub mod phyb_2g_rx_ini;
