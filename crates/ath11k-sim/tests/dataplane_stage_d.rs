@@ -621,6 +621,7 @@ fn stage_d_full_htt_sring_setup_sw2tcl_reo2sw_wbm2sw_rxdma_buf_wire_contract() {
             (u32::from(ring.rid) << 8) | u32::from(ring.ent_dw)
         );
         if ring.is_dst {
+            assert_eq!(bus.peek_reg(ring.expected_r0 + 0x24), 0x0080_0010);
             assert_eq!(
                 bus.peek_reg(ring.expected_r0 + r0_field::DST_HP_ADDR_LSB),
                 ring.hp_wb as u32
@@ -630,7 +631,8 @@ fn stage_d_full_htt_sring_setup_sw2tcl_reo2sw_wbm2sw_rxdma_buf_wire_contract() {
                 bus.peek_reg(ring.expected_r0 + r0_field::SRC_TP_ADDR_LSB),
                 ring.tp_wb as u32
             );
-            assert_eq!(bus.peek_reg(ring.expected_r0 + 0x38), 64);
+            assert_eq!(bus.peek_reg(ring.expected_r0 + 0x30), 0x0080_0010);
+            assert_eq!(bus.peek_reg(ring.expected_r0 + 0x34), 64);
         }
     }
 
@@ -661,10 +663,10 @@ fn stage_d_full_htt_sring_setup_sw2tcl_reo2sw_wbm2sw_rxdma_buf_wire_contract() {
             misc_flags: 0x40,
         },
     );
-    rxdma0.setup_ring_as_src(
+    rxdma0.setup_ring(
         &mut bus,
         &RxdmaRingConfig {
-            kind: RxdmaRingKind::ReoDest,
+            kind: RxdmaRingKind::LocalLink,
             ring_id: 3,
             base_paddr: 0x4b96_0200,
             ring_size_dwords: 32,
@@ -674,12 +676,13 @@ fn stage_d_full_htt_sring_setup_sw2tcl_reo2sw_wbm2sw_rxdma_buf_wire_contract() {
         },
     );
 
-    let lmac_htt_rings: [(u8, u8, u64, RxdmaRingKind); 5] = [
+    let lmac_htt_rings: [(u8, u8, u64, RxdmaRingKind); 6] = [
         (1, 0, 0x4b97_4000, RxdmaRingKind::RemotePktBuf), // HTT_RXDMA_HOST_BUF_RING
         (1, 1, 0x4b97_5000, RxdmaRingKind::MonitorStatus), // HTT_RXDMA_MONITOR_STATUS_RING
         (1, 2, 0x4b97_6000, RxdmaRingKind::MonitorPktBuf), // HTT_RXDMA_MONITOR_BUF_RING
-        (0, 4, 0x4b97_7000, RxdmaRingKind::MonitorDest),  // HTT_RXDMA_MONITOR_DEST_RING
-        (0, 7, 0x4b97_8000, RxdmaRingKind::HostDest),     // HTT_RXDMA_NON_MONITOR_DEST_RING
+        (1, 3, 0x4b97_9000, RxdmaRingKind::MonitorDesc),
+        (0, 4, 0x4b97_7000, RxdmaRingKind::MonitorDest), // HTT_RXDMA_MONITOR_DEST_RING
+        (0, 7, 0x4b97_8000, RxdmaRingKind::HostDest),    // HTT_RXDMA_NON_MONITOR_DEST_RING
     ];
     for &(rtype, rid, base, expected_kind) in &lmac_htt_rings {
         let params = HttSringSetupParams {
@@ -722,7 +725,7 @@ fn stage_d_full_htt_sring_setup_sw2tcl_reo2sw_wbm2sw_rxdma_buf_wire_contract() {
         0x4b96_0400
     );
     assert_eq!(
-        bus.peek_reg(rxdma0.ring_r0_base_lsb(RxdmaRingKind::ReoDest)),
+        bus.peek_reg(rxdma0.ring_r0_base_lsb(RxdmaRingKind::LocalLink)),
         0x4b96_0200
     );
 

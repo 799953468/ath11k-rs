@@ -1348,7 +1348,7 @@ mod ipq8074_impl {
     fn flush_free_local_link_ring(io: &mut PhysMmio, mac_idx: usize) {
         let rxdma = RxdmaController::new(mac_idx_to_wmac(mac_idx));
         let hw_tp_entries =
-            (rxdma.read_ring_tp(io, RxdmaRingKind::ReoDest) / 2) % RXDMA_LOCAL_LINK_ENTRIES;
+            (rxdma.read_ring_tp(io, RxdmaRingKind::LocalLink) / 2) % RXDMA_LOCAL_LINK_ENTRIES;
         let link_pool_base = rxdma_local_link_buf_pool_paddr(mac_idx);
         let ring_paddr = rxdma_local_link_ring_paddr(mac_idx);
         let mut advanced = false;
@@ -1392,7 +1392,7 @@ mod ipq8074_impl {
 
         if advanced {
             smem::mem_barrier();
-            rxdma.write_ring_hp(io, RxdmaRingKind::ReoDest, new_hp * 2);
+            rxdma.write_ring_hp(io, RxdmaRingKind::LocalLink, new_hp * 2);
         }
     }
 
@@ -1523,10 +1523,10 @@ mod ipq8074_impl {
                 misc_flags: 0x0000_0040,
             },
         );
-        rxdma.setup_ring_as_src(
+        rxdma.setup_ring(
             io,
             &RxdmaRingConfig {
-                kind: RxdmaRingKind::ReoDest,
+                kind: RxdmaRingKind::LocalLink,
                 ring_id: 3,
                 base_paddr: u64::from(link_ring_paddr),
                 ring_size_dwords: RXDMA_LOCAL_LINK_ENTRIES * 2,
@@ -1626,7 +1626,7 @@ mod ipq8074_impl {
             }
         }
         rxdma.write_ring_hp(io, RxdmaRingKind::LocalDesc, status_post * 2);
-        rxdma.write_ring_hp(io, RxdmaRingKind::ReoDest, link_post * 2);
+        rxdma.write_ring_hp(io, RxdmaRingKind::LocalLink, link_post * 2);
         rxdma.write_ring_hp(io, RxdmaRingKind::LocalPkt, post_count * 2);
     }
 
@@ -3585,7 +3585,7 @@ mod ipq8074_impl {
                 // `FW_DEST`), deterministically refill `LOCAL_LINK_DESC` slots up to `hw_tp - 1`.
                 let fw_hp_after = rxdma.read_ring_hp(&io, RxdmaRingKind::FwDest);
                 if fw_hp_after == cur_tp_dw {
-                    let link_hw_tp = (rxdma.read_ring_tp(&io, RxdmaRingKind::ReoDest) / 2)
+                    let link_hw_tp = (rxdma.read_ring_tp(&io, RxdmaRingKind::LocalLink) / 2)
                         % RXDMA_LOCAL_LINK_ENTRIES;
                     // SAFETY: Single-threaded bare-metal Q6 T0 execution.
                     let need_link_reclaim = unsafe {
@@ -3843,8 +3843,8 @@ mod ipq8074_impl {
             // `(link_hp<<24 | link_tp<<16 | stat_hp<<8 | stat_tp)` (`+0x2028/+0x2018`) into
             // `+0x78` on BOTH `mac0` (5G) and `mac1` (2.4G)!
             let rxdma = RxdmaController::new(wmac);
-            let l_hp = u32::from(rxdma.read_ring_hp(&io, RxdmaRingKind::ReoDest)) & 0xff;
-            let l_tp = u32::from(rxdma.read_ring_tp(&io, RxdmaRingKind::ReoDest)) & 0xff;
+            let l_hp = u32::from(rxdma.read_ring_hp(&io, RxdmaRingKind::LocalLink)) & 0xff;
+            let l_tp = u32::from(rxdma.read_ring_tp(&io, RxdmaRingKind::LocalLink)) & 0xff;
             let s_hp = u32::from(rxdma.read_ring_hp(&io, RxdmaRingKind::LocalDesc)) & 0xff;
             let s_tp = u32::from(rxdma.read_ring_tp(&io, RxdmaRingKind::LocalDesc)) & 0xff;
             (l_hp << 24) | (l_tp << 16) | (s_hp << 8) | s_tp

@@ -577,10 +577,6 @@ impl WcssSimBus {
                 .insert(phy.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL), 1 << 14);
         }
 
-        // Seed TCL status poll register non-zero so bounded init poll succeeds immediately.
-        bus.regs
-            .insert(tcl_reg::BASE + tcl_reg::RING_STATUS_POLL, 0x0000_00ff);
-
         // Seed Linux host-owned REO registers (`ath11k_hw_ipq8074_reo_setup`).
         bus.regs.insert(
             reo_reg::BASE + reo_reg::HOST_DEST_RING_CTRL_IX_0,
@@ -1030,19 +1026,22 @@ impl WcssSimBus {
                 RxdmaRingKind::LocalPkt,
                 RxdmaRingKind::RemotePktBuf,
                 RxdmaRingKind::LocalDesc,
+                RxdmaRingKind::LocalLink,
+                RxdmaRingKind::WbmLink,
                 RxdmaRingKind::WbmDest,
                 RxdmaRingKind::ReoDest,
                 RxdmaRingKind::HostDest,
                 RxdmaRingKind::FwDest,
                 RxdmaRingKind::MonitorPktBuf,
                 RxdmaRingKind::MonitorStatus,
+                RxdmaRingKind::MonitorDesc,
                 RxdmaRingKind::MonitorDest,
             ] {
                 let ring_lsb = kind.sub_block().offset() + kind.r0_base_lsb_offset();
                 let wb_lsb = if kind.is_dst_ring() {
-                    ring_lsb + 0x1c
-                } else {
                     ring_lsb + 0x14
+                } else {
+                    ring_lsb + 0x1c
                 };
                 if wmac_off == ring_lsb || wmac_off == wb_lsb {
                     return true;

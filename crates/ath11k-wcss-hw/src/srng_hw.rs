@@ -25,33 +25,25 @@ pub const HAL_SHADOW_NUM_REGS: usize = 36;
 
 /// Standard offsets within any `0x58`-byte SRNG R0 ring configuration block.
 ///
-/// Verified against `q6_fw.elf` `whal_srng_hw_init` (`0x4b1a42f0..0x4b1a43dc`):
-/// - SRC rings (`r17 == 0`, e.g. `LOCAL_PKT`): `TP_ADDR_LSB/MSB` at `+0x14/+0x18`, clear `+0x2c = 0`.
-/// - DST rings (`r17 == 1`, e.g. `FW_DEST`): `HP_ADDR_LSB/MSB` at `+0x1c/+0x20`, clear `+0x3c = 0`.
+/// Source rings consume host or firmware descriptors and report TP. Destination
+/// rings produce descriptors for software and report HP.
 pub mod r0_field {
     pub const BASE_LSB: u32 = 0x00;
     pub const BASE_MSB: u32 = 0x04;
     pub const ID: u32 = 0x08;
     pub const MISC: u32 = 0x10;
-    /// Legacy alias for SRC `TP_ADDR_LSB` (`+0x14`).
-    pub const PTR_ADDR_LSB: u32 = 0x14;
-    /// Legacy alias for SRC `TP_ADDR_MSB` (`+0x18`).
-    pub const PTR_ADDR_MSB: u32 = 0x18;
-    /// SRC ring consumer tail-pointer writeback physical address `[31:0]` (`0x4b1a43d4`).
-    pub const SRC_TP_ADDR_LSB: u32 = 0x14;
-    /// SRC ring consumer tail-pointer writeback physical address `[39:32]` (`0x4b1a43d4`).
-    pub const SRC_TP_ADDR_MSB: u32 = 0x18;
-    /// DST ring producer head-pointer writeback physical address `[31:0]` (`0x4b1a43a0`).
-    pub const DST_HP_ADDR_LSB: u32 = 0x1c;
-    /// DST ring producer head-pointer writeback physical address `[39:32]` (`0x4b1a43a0`).
-    pub const DST_HP_ADDR_MSB: u32 = 0x20;
-    pub const CONSUMER_INT_SETUP_IX0: u32 = 0x1c;
-    pub const CONSUMER_INT_SETUP_IX1: u32 = 0x20;
-    pub const PRODUCER_INT_SETUP: u32 = 0x28;
-    /// SRC ring init clear register (`memw(r0 + 0x2c) = 0` at `0x4b1a43dc`).
-    pub const SRC_DONE_CLEAR: u32 = 0x2c;
-    /// DST ring init clear register (`memw(r0 + 0x3c) = 0` at `0x4b1a43a8`).
-    pub const DST_DONE_CLEAR: u32 = 0x3c;
+    pub const DST_HP_ADDR_LSB: u32 = 0x14;
+    pub const DST_HP_ADDR_MSB: u32 = 0x18;
+    pub const SRC_TP_ADDR_LSB: u32 = 0x1c;
+    pub const SRC_TP_ADDR_MSB: u32 = 0x20;
+    pub const PRODUCER_INT_SETUP: u32 = 0x24;
+    pub const DST_DONE_CLEAR: u32 = 0x2c;
+    pub const CONSUMER_INT_SETUP_IX0: u32 = 0x30;
+    pub const CONSUMER_INT_SETUP_IX1: u32 = 0x34;
+    pub const SRC_DONE_CLEAR: u32 = 0x3c;
+    pub const MSI_BASE_LSB: u32 = 0x48;
+    pub const MSI_BASE_MSB: u32 = 0x4c;
+    pub const MSI_DATA: u32 = 0x50;
 }
 
 /// Complete physical MMIO descriptor for a single IPQ8074 UMAC SRNG ring.
@@ -123,18 +115,18 @@ pub mod tcl {
     pub const SW2TCL1_BASE_LSB: u32 = 0x0510;
     pub const SW2TCL2_BASE_LSB: u32 = SW2TCL1_BASE_LSB + SRNG_R0_RING_STRIDE;
     pub const SW2TCL3_BASE_LSB: u32 = SW2TCL1_BASE_LSB + 2 * SRNG_R0_RING_STRIDE;
-    pub const SW2TCL4_BASE_LSB: u32 = SW2TCL1_BASE_LSB + 3 * SRNG_R0_RING_STRIDE;
-    pub const SW2TCL_CMD_BASE_LSB: u32 = 0x0670;
-    pub const FW2TCL1_BASE_LSB: u32 = 0x06c8;
+    pub const SW2TCL_CMD_BASE_LSB: u32 = 0x0618;
+    pub const FW2TCL1_BASE_LSB: u32 = 0x0670;
     pub const STATUS_BASE_LSB: u32 = 0x0720;
+    pub const TCL2FW_BASE_LSB: u32 = 0x07d0;
 
     pub const SW2TCL1_HP: u32 = 0x2000;
     pub const SW2TCL2_HP: u32 = SW2TCL1_HP + SRNG_R2_RING_STRIDE;
     pub const SW2TCL3_HP: u32 = SW2TCL1_HP + 2 * SRNG_R2_RING_STRIDE;
-    pub const SW2TCL4_HP: u32 = SW2TCL1_HP + 3 * SRNG_R2_RING_STRIDE;
-    pub const SW2TCL_CMD_HP: u32 = 0x2020;
-    pub const FW2TCL1_HP: u32 = 0x2028;
+    pub const SW2TCL_CMD_HP: u32 = 0x2018;
+    pub const FW2TCL1_HP: u32 = 0x2020;
     pub const STATUS_HP: u32 = 0x2030;
+    pub const TCL2FW_HP: u32 = 0x2040;
 
     pub const SW2TCL1: SrngRingMmio =
         SrngRingMmio::new("SW2TCL1", BASE, SW2TCL1_BASE_LSB, SW2TCL1_HP);
@@ -142,8 +134,6 @@ pub mod tcl {
         SrngRingMmio::new("SW2TCL2", BASE, SW2TCL2_BASE_LSB, SW2TCL2_HP);
     pub const SW2TCL3: SrngRingMmio =
         SrngRingMmio::new("SW2TCL3", BASE, SW2TCL3_BASE_LSB, SW2TCL3_HP);
-    pub const SW2TCL4: SrngRingMmio =
-        SrngRingMmio::new("SW2TCL4", BASE, SW2TCL4_BASE_LSB, SW2TCL4_HP);
     pub const SW2TCL_CMD: SrngRingMmio =
         SrngRingMmio::new("SW2TCL_CMD", BASE, SW2TCL_CMD_BASE_LSB, SW2TCL_CMD_HP);
     pub const FW2TCL1: SrngRingMmio =
@@ -151,13 +141,14 @@ pub mod tcl {
     pub const TCL_STATUS: SrngRingMmio =
         SrngRingMmio::new("TCL_STATUS", BASE, STATUS_BASE_LSB, STATUS_HP);
 
-    /// Return `SW2TCL(idx + 1)` for `idx` in `0..4`.
+    pub const TCL2FW: SrngRingMmio = SrngRingMmio::new("TCL2FW", BASE, TCL2FW_BASE_LSB, TCL2FW_HP);
+
+    /// Return `SW2TCL(idx + 1)` for `idx` in `0..3`.
     pub const fn sw2tcl_data_ring(idx: u8) -> Result<SrngRingMmio> {
         match idx {
             0 => Ok(SW2TCL1),
             1 => Ok(SW2TCL2),
             2 => Ok(SW2TCL3),
-            3 => Ok(SW2TCL4),
             _ => Err(HwError::InvalidRingIndex(idx)),
         }
     }
@@ -243,7 +234,8 @@ pub mod wbm {
 
     pub const IDLE_LINK_BASE_LSB: u32 = 0x0860;
     pub const IDLE_LINK_MISC: u32 = 0x0870;
-    pub const SW2WBM_RELEASE_BASE_LSB: u32 = 0x08b8;
+    pub const SW2WBM_RELEASE_BASE_LSB: u32 = 0x01d8;
+    pub const FW2WBM_RELEASE_BASE_LSB: u32 = 0x0230;
     pub const WBM2SW0_RELEASE_BASE_LSB: u32 = 0x0910;
     pub const WBM2SW1_RELEASE_BASE_LSB: u32 = WBM2SW0_RELEASE_BASE_LSB + SRNG_R0_RING_STRIDE;
     pub const WBM2SW2_RELEASE_BASE_LSB: u32 = WBM2SW0_RELEASE_BASE_LSB + 2 * SRNG_R0_RING_STRIDE;
@@ -251,7 +243,8 @@ pub mod wbm {
     pub const WBM2SW4_RELEASE_BASE_LSB: u32 = WBM2SW0_RELEASE_BASE_LSB + 4 * SRNG_R0_RING_STRIDE;
 
     pub const IDLE_LINK_HP: u32 = 0x30b0;
-    pub const SW2WBM_RELEASE_HP: u32 = 0x30b8;
+    pub const SW2WBM_RELEASE_HP: u32 = 0x3018;
+    pub const FW2WBM_RELEASE_HP: u32 = 0x3020;
     pub const WBM2SW0_RELEASE_HP: u32 = 0x30c0;
     pub const WBM2SW1_RELEASE_HP: u32 = WBM2SW0_RELEASE_HP + SRNG_R2_RING_STRIDE;
     pub const WBM2SW2_RELEASE_HP: u32 = WBM2SW0_RELEASE_HP + 2 * SRNG_R2_RING_STRIDE;
@@ -265,6 +258,12 @@ pub mod wbm {
         BASE,
         SW2WBM_RELEASE_BASE_LSB,
         SW2WBM_RELEASE_HP,
+    );
+    pub const FW2WBM_RELEASE: SrngRingMmio = SrngRingMmio::new(
+        "FW2WBM_RELEASE",
+        BASE,
+        FW2WBM_RELEASE_BASE_LSB,
+        FW2WBM_RELEASE_HP,
     );
     pub const WBM2SW0: SrngRingMmio = SrngRingMmio::new(
         "WBM2SW0",
@@ -353,15 +352,15 @@ pub mod rxdma {
     }
 }
 
-/// All primary host-visible UMAC SRNG rings on IPQ8074 (`ipq8074_regs`).
+/// IPQ8074 UMAC rings used by the host and firmware.
 pub const IPQ8074_UMAC_SRNGS: &[SrngRingMmio] = &[
     tcl::SW2TCL1,
     tcl::SW2TCL2,
     tcl::SW2TCL3,
-    tcl::SW2TCL4,
     tcl::SW2TCL_CMD,
     tcl::FW2TCL1,
     tcl::TCL_STATUS,
+    tcl::TCL2FW,
     reo::REO2SW1,
     reo::REO2SW2,
     reo::REO2SW3,
@@ -372,6 +371,7 @@ pub const IPQ8074_UMAC_SRNGS: &[SrngRingMmio] = &[
     reo::REO_STATUS,
     wbm::IDLE_LINK,
     wbm::SW2WBM_RELEASE,
+    wbm::FW2WBM_RELEASE,
     wbm::WBM2SW0,
     wbm::WBM2SW1,
     wbm::WBM2SW2,

@@ -121,11 +121,17 @@ fn srng_lmac_phy_rfa_and_m3_ipc_addresses_match_q6_elf() {
     const {
         assert!(!IPQ8074_SUPPORTS_SHADOW_REGS);
     }
-    assert_eq!(IPQ8074_UMAC_SRNGS.len(), 22);
+    assert_eq!(IPQ8074_UMAC_SRNGS.len(), 23);
 
     // TCL
     assert_eq!(tcl::SW2TCL1.r0_base_lsb_phys(), 0x0ca4_4510);
     assert_eq!(tcl::SW2TCL1.r2_hp_phys(), 0x0ca4_6000);
+    assert!(tcl::sw2tcl_data_ring(3).is_err());
+    assert_eq!(tcl::SW2TCL_CMD.r0_base_lsb_phys(), 0x0ca4_4618);
+    assert_eq!(tcl::SW2TCL_CMD.r2_hp_phys(), 0x0ca4_6018);
+    assert_eq!(tcl::FW2TCL1.r0_base_lsb_phys(), 0x0ca4_4670);
+    assert_eq!(tcl::TCL2FW.r0_base_lsb_phys(), 0x0ca4_47d0);
+    assert_eq!(tcl::TCL2FW.r2_hp_phys(), 0x0ca4_6040);
     assert_eq!(tcl::TCL_STATUS.r0_base_lsb_phys(), 0x0ca4_4720);
     assert_eq!(tcl::TCL_STATUS.r2_tp_phys(), 0x0ca4_6034);
 
@@ -140,7 +146,10 @@ fn srng_lmac_phy_rfa_and_m3_ipc_addresses_match_q6_elf() {
     // WBM (critical IPQ8074 0x0860 / 0x0910 verification — NOT QCN9074 +0x14!)
     assert_eq!(wbm::IDLE_LINK.r0_base_lsb_phys(), 0x0ca3_4860);
     assert_eq!(wbm::IDLE_LINK.r2_hp_phys(), 0x0ca3_70b0);
-    assert_eq!(wbm::SW2WBM_RELEASE.r0_base_lsb_phys(), 0x0ca3_48b8);
+    assert_eq!(wbm::SW2WBM_RELEASE.r0_base_lsb_phys(), 0x0ca3_41d8);
+    assert_eq!(wbm::SW2WBM_RELEASE.r2_hp_phys(), 0x0ca3_7018);
+    assert_eq!(wbm::FW2WBM_RELEASE.r0_base_lsb_phys(), 0x0ca3_4230);
+    assert_eq!(wbm::FW2WBM_RELEASE.r2_hp_phys(), 0x0ca3_7020);
     assert_eq!(wbm::WBM2SW0.r0_base_lsb_phys(), 0x0ca3_4910);
     assert_eq!(wbm::WBM2SW0.r2_hp_phys(), 0x0ca3_70c0);
     assert_eq!(wbm::WBM2SW3.r0_base_lsb_phys(), 0x0ca3_4a18);

@@ -359,7 +359,7 @@ fn umac_and_wmac_physical_addresses_match_re_map() {
         TclController::reg(tcl_reg::AST_HASH_ENTRY_COUNT),
         0x0ca4_486c
     );
-    assert_eq!(TclController::reg(tcl_reg::AST_HASH_SEED), 0x0ca4_4870);
+    assert_eq!(TclController::reg(tcl_reg::ASE_SEARCH_CTRL), 0x0ca4_4870);
 
     assert_eq!(ReoController::phys_base(), 0x0ca3_8000);
     assert_eq!(WbmController::phys_base(), 0x0ca3_4000);
@@ -442,10 +442,10 @@ fn init_umac_datapath_runs_exact_sequence_and_preserves_host_reo_regs() {
     io.preload(ReoController::reg(reo_reg::GEN_ENABLE), 0x0000_000c);
     io.preload(ReoController::reg(0x02a0), 0x0001_0000); // REO2SW1 non-zero size
     io.preload(ReoController::reg(0x04b0), 0x0000_8000); // REO_CMD non-zero size
-    io.preload(WbmController::reg(0x012c), 0x0001_0000); // WBM2TQM
-    io.preload(WbmController::reg(0x05a4), 0x0001_0000); // TQM2WBM
+    io.preload(WbmController::reg(0x012c), 0x0001_0000); // TQM_RELEASE
+    io.preload(WbmController::reg(0x05a4), 0x0001_0000); // WBM2TQM
     io.preload(WbmController::reg(0x0914), 0x0001_0000); // WBM2SW0
-    io.preload(TclController::reg(tcl_reg::RING_STATUS_POLL), 1);
+    io.preload(TclController::reg(tcl_reg::CONS_RING_CMN_CTRL), 0x0002_00b8);
     io.preload(TqmController::reg(tqm_reg::FLOW_QUEUE_CTRL), 1 << 17);
 
     let status_res = init_umac_datapath(&mut io, 0x0000_0000_4b94_0000, 4096);
@@ -473,6 +473,10 @@ fn init_umac_datapath_runs_exact_sequence_and_preserves_host_reo_regs() {
         io.last_write(TclController::reg(tcl_reg::MISC_CTRL)),
         Some(tcl_reg::MISC_CTRL_TQM_ROUTE_VAL)
     );
+    assert_eq!(
+        io.last_write(TclController::reg(tcl_reg::CONS_RING_CMN_CTRL)),
+        Some(0x0002_0006)
+    );
     // Verify TQM enable & aging watchdog (`0x8000_6400`).
     assert_eq!(
         io.last_write(TqmController::reg(tqm_reg::GEN_CONTROL)),
@@ -493,8 +497,8 @@ fn init_umac_datapath_runs_exact_sequence_and_preserves_host_reo_regs() {
         0x0000_000c | (1 << 0) | (1 << 12) | (1 << 18)
     );
     // Verify WBM masks.
-    assert_eq!(status.wbm_link_mask, 1 << 1);
-    assert_eq!(status.wbm_release_mask, 1 << 0);
+    assert_eq!(status.wbm_link_mask, 1 << 0);
+    assert_eq!(status.wbm_release_mask, 1 << 1);
     assert_eq!(status.wbm_sw_release_mask, 1 << 1);
     assert_eq!(
         io.last_write(WbmController::reg(wbm_umcmn_reg::WBM_IDLE_LIST_CONTROL)),
@@ -775,7 +779,7 @@ fn pdg_fes_builder_and_rxdma_htt_setup() {
 
     // Verify FW-owned aux RXDMA0 rings (`+0x0208/+0x2028` as SRC & `+0x01a8/+0x0260`).
     let link_cfg = RxdmaRingConfig {
-        kind: RxdmaRingKind::ReoDest,
+        kind: RxdmaRingKind::LocalLink,
         ring_id: 3,
         base_paddr: 0x4b96_0200,
         ring_size_dwords: 32,
@@ -783,9 +787,11 @@ fn pdg_fes_builder_and_rxdma_htt_setup() {
         ptr_writeback_paddr: 0x4b96_0110,
         misc_flags: 0x0000_0040,
     };
-    rxdma.setup_ring_as_src(&mut io, &link_cfg);
-    assert_eq!(io.last_write(0x0ca8_6208 + 0x14), Some(0x4b96_0110));
-    assert_eq!(io.last_write(0x0ca8_6208 + 0x2c), Some(0));
+    rxdma.setup_ring(&mut io, &link_cfg);
+    assert_eq!(io.last_write(0x0ca8_6208 + 0x1c), Some(0x4b96_0110));
+    assert_eq!(io.last_write(0x0ca8_6208 + 0x3c), Some(0));
+    assert_eq!(rxdma.ring_r0_base_lsb(RxdmaRingKind::ReoDest), 0x0ca8_6264);
+    assert_eq!(rxdma.ring_r0_base_lsb(RxdmaRingKind::WbmDest), 0x0ca8_636c);
     rxdma.configure_local_aux_buf_sizes(&mut io, 1024, 128);
     assert_eq!(io.last_write(0x0ca8_61a8), Some(1024));
     assert_eq!(io.last_write(0x0ca8_6260), Some(128));
@@ -1478,8 +1484,10 @@ fn stage_d_dynamic_rxole_fp_data_routing_and_full_htt_sring_decode() {
     assert_eq!(umac_io.read32(0x0ca4_4510), 0x4b95_8000);
     assert_eq!(umac_io.read32(0x0ca4_4514), 0x0010_0001);
     assert_eq!(umac_io.read32(0x0ca4_4518), 8);
-    assert_eq!(umac_io.read32(0x0ca4_4524), 0x4b96_0108); // SRC TP writeback
-    assert_eq!(umac_io.read32(0x0ca4_4548), 32); // low_threshold
+    assert_eq!(umac_io.read32(0x0ca4_452c), 0x4b96_0108); // SRC TP writeback
+    assert_eq!(umac_io.read32(0x0ca4_4540), 0x0040_0008); // timer and batch
+    assert_eq!(umac_io.read32(0x0ca4_4544), 32); // low_threshold
+    assert!(UmacSringTarget::from_hal_ring(UmacSringTarget::HAL_TCL_DATA, 3).is_none());
 
     // 4. Verify HTT_T2H_MSG_TYPE_PPDU_STATS_IND (0x1d) and thermal safety helper.
     let ppdu_hdr = HttPpduStatsIndHeader {

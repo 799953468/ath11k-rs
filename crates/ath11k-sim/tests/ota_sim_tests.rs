@@ -1054,8 +1054,7 @@ fn smoking_gun4_wmi_phy_mode_bw_decoding_rxdma_dst_hp_addr_and_local_pkt_consump
         );
     }
 
-    // 2. Verify `RxdmaController::setup_ring` uses `+0x14/+0x18` for SRC (`LocalPkt`) and
-    //    `+0x1c/+0x20` for DST (`FwDest`) matching `whal_srng_hw_init` (`0x4b1a42f0..0x4b1a43dc`).
+    // 2. Verify DMA shadow writeback locations for LocalPkt and FwDest.
     let mut sim = OtaSystemSim::new();
     let ap_mac_5g = [0x02, 0x80, 0x74, 0x52, 0x55, 0x54];
     let ap_mac_2g = [0x02, 0x80, 0x74, 0x52, 0x55, 0x55];
@@ -1069,19 +1068,19 @@ fn smoking_gun4_wmi_phy_mode_bw_decoding_rxdma_dst_hp_addr_and_local_pkt_consump
     let expected_fw_wb = expected_local_wb + 8;
 
     assert_eq!(
-        sim.bus.peek_reg(local_r0 + r0_field::SRC_TP_ADDR_LSB),
+        sim.bus.peek_reg(local_r0 + 0x1c),
         expected_local_wb,
-        "LocalPkt SRC ring must write TP_ADDR_LSB at +0x14"
+        "LocalPkt SRC ring must write TP_ADDR_LSB at +0x1c"
     );
     assert_eq!(
-        sim.bus.peek_reg(fw_dest_r0 + r0_field::DST_HP_ADDR_LSB),
+        sim.bus.peek_reg(fw_dest_r0 + 0x14),
         expected_fw_wb,
-        "FwDest DST ring must write HP_ADDR_LSB at +0x1c"
+        "FwDest DST ring must write HP_ADDR_LSB at +0x14"
     );
     assert_eq!(
-        sim.bus.peek_reg(fw_dest_r0 + r0_field::SRC_TP_ADDR_LSB),
+        sim.bus.peek_reg(fw_dest_r0 + 0x1c),
         0,
-        "FwDest DST ring must NOT clobber +0x14"
+        "FwDest DST ring must leave the source writeback register clear"
     );
 
     // 3. Verify `LOCAL_PKT HP != TP` and `TP` advances by +2 dwords per consumed OTA frame.
@@ -1537,13 +1536,12 @@ fn htt_sring_setup_rx_ring_selection_cfg_wmi_mgmt_tx_rx_and_reorder_queue_integr
     sim.init_umac_and_lmacs(ap_mac_5g, ap_mac_2g)
         .expect("UMAC + LMAC init must succeed");
 
-    // 1. Verify exact 52-byte `HTT_H2T_MSG_TYPE_SRING_SETUP (0x0b)` wire decoding (byte +0x02 = ring_type,
-    //    byte +0x03 = ring_id, +0x18..1f = tail_off32_remote_paddr, +0x20..2b = MSI, +0x2c..33 = coalescing).
+    // Linux dp.h uses bits 23:16 for the ID and 31:24 for the direction.
     let mut sring_cmd = [0u8; 52];
     sring_cmd[0] = 0x0b; // HTT_H2T_MSG_TYPE_SRING_SETUP
     sring_cmd[1] = 1; // pdev_id = 1 (WMAC0)
-    sring_cmd[2] = 1; // ring_type = 1 (HTT_SW_TO_HW_RING -> RemotePktBuf)
-    sring_cmd[3] = 0x0e; // ring_id = 0x0e (HAL_SRNG_RING_ID_RXDMA_BUF)
+    sring_cmd[2] = 0; // HTT_RXDMA_HOST_BUF_RING
+    sring_cmd[3] = 1; // HTT_SW_TO_HW_RING
     let remote_ring_base: u32 = 0x4b95_c000;
     let head_wb: u32 = 0x4b96_0180;
     let tail_wb: u32 = 0x4b96_0188;
@@ -1555,13 +1553,16 @@ fn htt_sring_setup_rx_ring_selection_cfg_wmi_mgmt_tx_rx_and_reorder_queue_integr
     sring_cmd[0x18..0x1c].copy_from_slice(&tail_wb.to_le_bytes());
     sring_cmd[0x20..0x24].copy_from_slice(&0x0040_1000u32.to_le_bytes()); // msi_paddr
     sring_cmd[0x28..0x2c].copy_from_slice(&0xdead_0001u32.to_le_bytes()); // msi_data
-    sring_cmd[0x2c..0x2e].copy_from_slice(&128u16.to_le_bytes()); // intr_timer_thres_us
-    sring_cmd[0x2e..0x30].copy_from_slice(&16u16.to_le_bytes()); // intr_batch_cntr_thres
+    sring_cmd[0x2c..0x2e].copy_from_slice(&16u16.to_le_bytes()); // intr_batch_cntr_thres
+    sring_cmd[0x2e..0x30].copy_from_slice(&128u16.to_le_bytes()); // intr_timer_thres_us
     sring_cmd[0x30..0x32].copy_from_slice(&64u16.to_le_bytes()); // low_threshold
 
     let parsed_sring = HttSringSetupParams::parse(&sring_cmd).expect("parse 52B SRING_SETUP");
     assert_eq!(parsed_sring.ring_type, 1);
-    assert_eq!(parsed_sring.ring_id, 0x0e);
+    assert_eq!(parsed_sring.ring_id, 0);
+    assert_eq!(parsed_sring.intr_timer_thres_us, 128);
+    assert_eq!(parsed_sring.intr_batch_cntr_thres, 16);
+    assert_eq!(parsed_sring.encode(), sring_cmd);
     assert_eq!(parsed_sring.tail_off32_remote_paddr, u64::from(tail_wb));
     assert_eq!(parsed_sring.msi_data, 0xdead_0001);
     assert_eq!(parsed_sring.low_threshold, 64);
@@ -1584,7 +1585,12 @@ fn htt_sring_setup_rx_ring_selection_cfg_wmi_mgmt_tx_rx_and_reorder_queue_integr
         sim.bus.peek_reg(remote_r0 + r0_field::SRC_TP_ADDR_LSB),
         tail_wb
     );
-    assert_eq!(sim.bus.peek_reg(remote_r0 + 0x38), 64);
+    assert_eq!(sim.bus.peek_reg(remote_r0 + 0x1c), tail_wb);
+    assert_eq!(sim.bus.peek_reg(remote_r0 + 0x30), 0x0080_0010);
+    assert_eq!(sim.bus.peek_reg(remote_r0 + 0x34), 64);
+    assert_eq!(sim.bus.peek_reg(remote_r0 + 0x48), 0x0040_1000);
+    assert_eq!(sim.bus.peek_reg(remote_r0 + 0x4c), 0x100);
+    assert_eq!(sim.bus.peek_reg(remote_r0 + 0x50), 0xdead_0001);
     assert_eq!(
         sim.bus
             .peek_reg(rxdma0.ring_r0_base_lsb(RxdmaRingKind::LocalPkt)),

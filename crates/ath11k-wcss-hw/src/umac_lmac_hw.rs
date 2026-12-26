@@ -109,31 +109,19 @@ pub mod tcl_reg {
 
     pub const CONS_RING_CMN_CTRL: u32 = 0x0014;
     pub const MISC_CTRL: u32 = 0x0028;
-    pub const RING_STATUS_POLL: u32 = 0x0408;
-    pub const VDEV_MAP_BASE_LSB: u32 = 0x04b0;
-    pub const VDEV_MAP_BASE_MSB: u32 = 0x04b4;
-    pub const VDEV_MAP_CTRL: u32 = 0x04b8;
-    pub const DSCP_TID_MAP_CTRL: u32 = 0x04e4;
-    pub const FW2TCL1_BASE_LSB: u32 = 0x06c8;
+    pub const CONFIG_SEARCH_QUEUE: u32 = 0x04e4;
     pub const AST_BASE_ADDR_LSB: u32 = 0x0864;
     pub const AST_BASE_ADDR_MSB: u32 = 0x0868;
     pub const AST_HASH_ENTRY_COUNT: u32 = 0x086c;
-    pub const AST_HASH_SEED: u32 = 0x0870;
-    pub const R1_QDESC_LUT_BASE0: u32 = 0x1014;
-    pub const R1_QDESC_LUT_BASE1: u32 = 0x1018;
-    pub const R1_QDESC_LUT_BASE2: u32 = 0x101c;
-    pub const R1_QDESC_LUT_BASE3: u32 = 0x1020;
+    pub const ASE_SEARCH_CTRL: u32 = 0x0870;
 
     pub const CMN_PARSER_ENABLE: u32 = 0x004c;
 
-    pub const CONS_RING_INIT_KEEP_MASK: u32 = 0x000f_fff9;
-    pub const CONS_RING_INIT_SET_VAL: u32 = 0x0000_0006;
-    pub const CONS_RING_ENABLE_BITS: [u32; 4] = [1 << 7, 1 << 3, 1 << 4, 1 << 5];
-
-    /// `TCL+0x0028` keep mask and TQM routing enable (`0x0114_0000`).
-    pub const MISC_CTRL_KEEP_MASK: u32 = 0xfeeb_f1e3;
+    pub const SW_RING_HALT_MASK: u32 = (1 << 7) | (7 << 3);
+    pub const HEADER_FORWARD: u32 = (1 << 2) | (1 << 1);
+    pub const MISC_CTRL_TO_FW: u32 = 1 << 1;
+    pub const MISC_CTRL_CCE_EN: u32 = 1 << 3;
     pub const MISC_CTRL_TQM_ROUTE_VAL: u32 = 0x0114_0000;
-    pub const MISC_CTRL_ADDRX_EN_BIT: u32 = 1 << 3;
 }
 
 /// `UMAC_REO_REG` (`0x0ca3_8000`) register offsets (Q6-owned vs host-owned clearly separated).
@@ -181,38 +169,39 @@ pub mod wbm_umcmn_reg {
 
     pub const WBM_BASE: u32 = wcss::UMAC_WBM_BASE;
     pub const WBM_IDLE_LIST_CONTROL: u32 = 0x0000;
-    pub const WBM_LINK_RING_ENABLE: u32 = 0x0004;
-    pub const WBM_RELEASE_RING_ENABLE: u32 = 0x000c;
+    pub const WBM_RELEASE_RING_ENABLE: u32 = 0x0004;
+    pub const WBM_LINK_RING_ENABLE: u32 = 0x000c;
     pub const WBM_SW_RELEASE_RING_ENABLE: u32 = 0x0010;
 
     pub const WBM_IDLE_CTRL_KEEP_MASK: u32 = 0x0000_0082;
     pub const WBM_IDLE_CTRL_SET_VAL: u32 = 0x0000_007d;
 
     /// `(BASE_MSB offset, enable bit)` for `WBM+0x0004`.
-    pub const LINK_RING_ENABLE_MAP: [(u32, u32); 8] = [
-        (0x00d4, 1 << 0), // WBM2FW_LINK
-        (0x012c, 1 << 1), // WBM2TQM
-        (0x0184, 1 << 2), // WBM2REO
-        (0x01dc, 1 << 3), // WBM2RXDMA_LINK
-        (0x0234, 1 << 4), // WBM2FW_REL
-        (0x028c, 1 << 5), // WBM2RXDMA0
-        (0x02e4, 1 << 6), // WBM2RXDMA1
-        (0x033c, 1 << 7), // WBM2RXDMA2
+    pub const RELEASE_RING_ENABLE_MAP: [(u32, u32); 8] = [
+        (0x00d4, 1 << 0), // PPE
+        (0x012c, 1 << 1), // TQM
+        (0x0184, 1 << 2), // REO
+        (0x01dc, 1 << 3), // SW
+        (0x0234, 1 << 4), // FW
+        (0x028c, 1 << 5), // RXDMA0
+        (0x02e4, 1 << 6), // RXDMA1
+        (0x033c, 1 << 7), // RXDMA2
     ];
 
     /// `(BASE_MSB offset, enable bit)` for `WBM+0x000c`.
-    pub const RELEASE_RING_ENABLE_MAP: [(u32, u32); 6] = [
-        (0x05a4, 1 << 0), // TQM2WBM
-        (0x05fc, 1 << 1), // REO2WBM
-        (0x0654, 1 << 2), // FW2WBM
-        (0x0704, 1 << 4), // RXDMA0_2WBM
-        (0x075c, 1 << 5), // RXDMA1_2WBM
-        (0x07b4, 1 << 6), // RXDMA2_2WBM
+    pub const LINK_RING_ENABLE_MAP: [(u32, u32); 7] = [
+        (0x05a4, 1 << 0), // WBM2TQM
+        (0x05fc, 1 << 1), // WBM2REO
+        (0x0654, 1 << 2), // WBM2SW
+        (0x06ac, 1 << 3), // WBM2FW
+        (0x0704, 1 << 4), // WBM2RXDMA0
+        (0x075c, 1 << 5), // WBM2RXDMA1
+        (0x07b4, 1 << 6), // WBM2RXDMA2
     ];
 
     /// `(BASE_MSB offset, enable bit)` for `WBM+0x0010`.
     pub const SW_RELEASE_RING_ENABLE_MAP: [(u32, u32); 6] = [
-        (0x08bc, 1 << 0), // SW2WBM_RELEASE
+        (0x08bc, 1 << 0), // WBM2FW_RELEASE
         (0x0914, 1 << 1), // WBM2SW0 (TX_COMP 0)
         (0x096c, 1 << 2), // WBM2SW1 (TX_COMP 1)
         (0x09c4, 1 << 3), // WBM2SW2 (TX_COMP 2)
@@ -323,13 +312,13 @@ impl TclController {
         tcl_reg::BASE + offset
     }
 
-    /// Program the DDR Address Search Table (AST) base, entry count, and hash seed (`+0x0864..+0x0870`).
+    /// Program the address search table and the maximum number of hash probes.
     pub fn configure_ast<IO: RegIo>(
         &self,
         io: &mut IO,
         ast_base_paddr: u64,
         ast_entries: u16,
-        hash_seed: u32,
+        max_search: u8,
     ) {
         let base_lo = ast_base_paddr as u32;
         let base_hi = ((ast_base_paddr >> 32) as u32) & 0x0000_00ff;
@@ -339,75 +328,42 @@ impl TclController {
             Self::reg(tcl_reg::AST_HASH_ENTRY_COUNT),
             u32::from(ast_entries),
         );
-        io.write32_barrier(Self::reg(tcl_reg::AST_HASH_SEED), hash_seed);
-    }
-
-    /// Program the VDEV metadata map base (`+0x04b0..+0x04b8`).
-    pub fn configure_vdev_map<IO: RegIo>(&self, io: &mut IO, vdev_map_paddr: u64, enable: bool) {
-        let lo = vdev_map_paddr as u32;
-        let hi = (vdev_map_paddr >> 32) as u32;
-        let _ = io.read32(Self::reg(tcl_reg::VDEV_MAP_BASE_LSB));
-        io.write32(Self::reg(tcl_reg::VDEV_MAP_BASE_LSB), lo);
-        let _ = io.read32(Self::reg(tcl_reg::VDEV_MAP_BASE_MSB));
-        io.write32(Self::reg(tcl_reg::VDEV_MAP_BASE_MSB), hi);
-        let _ = io.read32(Self::reg(tcl_reg::VDEV_MAP_CTRL));
-        let ctrl = if enable { 1 } else { 0 };
-        io.write32_barrier(Self::reg(tcl_reg::VDEV_MAP_CTRL), ctrl);
-    }
-
-    /// Execute the exact Q6 `TCL` global init, TQM routing (`+0x0028`), DSCP/TID map (`+0x04e4`),
-    /// `CMN_PARSER` enable (`+0x004c`), and sequential `SW2TCL` ring enable (`+0x0014`).
-    pub fn init<IO: RegIo>(&self, io: &mut IO, enable_addrx: bool, poll_limit: u32) {
-        // 1. Base consumer ring common control (`TCL+0x0014`).
         io.rmw_keep(
-            Self::reg(tcl_reg::CONS_RING_CMN_CTRL),
-            tcl_reg::CONS_RING_INIT_KEEP_MASK,
-            tcl_reg::CONS_RING_INIT_SET_VAL,
+            Self::reg(tcl_reg::ASE_SEARCH_CTRL),
+            !0xff,
+            u32::from(max_search),
         );
+        io.barrier();
+    }
 
-        // 2. Enable `TCL_DATA -> TQM` routing (`TCL+0x0028 = (v & 0xfeeb_f1e3) | 0x0114_0000 | ...`).
-        let addrx_bit = if enable_addrx {
-            0
+    /// Configure classification before releasing the host command and data rings.
+    pub fn init<IO: RegIo>(&self, io: &mut IO, enable_cce: bool) {
+        let cce = if enable_cce {
+            tcl_reg::MISC_CTRL_CCE_EN
         } else {
-            tcl_reg::MISC_CTRL_ADDRX_EN_BIT
+            0
         };
         io.rmw_keep(
             Self::reg(tcl_reg::MISC_CTRL),
-            tcl_reg::MISC_CTRL_KEEP_MASK,
-            tcl_reg::MISC_CTRL_TQM_ROUTE_VAL | addrx_bit,
+            0xfeeb_f1e1,
+            tcl_reg::MISC_CTRL_TQM_ROUTE_VAL | cce,
         );
-
-        // 3. Enable DSCP-to-TID mapping bits 8 & 5 (`TCL+0x04e4`).
-        io.rmw_keep(Self::reg(tcl_reg::DSCP_TID_MAP_CTRL), 0x00ff_fc3c, 1 << 8);
-        io.rmw_keep(Self::reg(tcl_reg::DSCP_TID_MAP_CTRL), 0x00ff_fdcc, 1 << 5);
-
-        // 4. Enable L2/L3/L4 header parser (`CMN_PARSER+0x004c`).
+        io.rmw_keep(Self::reg(tcl_reg::CONFIG_SEARCH_QUEUE), 0x00ff_fc3c, 1 << 8);
+        io.rmw_keep(Self::reg(tcl_reg::CONFIG_SEARCH_QUEUE), 0x00ff_fdcc, 1 << 5);
         io.rmw_keep(
             tcl_reg::CMN_PARSER_BASE + tcl_reg::CMN_PARSER_ENABLE,
             0x0000_0f00,
             0x0000_00ff,
         );
 
-        // 5. Sequentially assert `SW_RING_ENABLE` (bit 7) and `SW2TCL1..3` (bits 3,4,5)
-        //    with bounded status check on `TCL+0x0408` (`whal_tcl_init` `0x4b1a5098..0x4b1a5108`).
-        let mut idx = 0usize;
-        while idx < tcl_reg::CONS_RING_ENABLE_BITS.len() {
-            let bit = tcl_reg::CONS_RING_ENABLE_BITS[idx];
-            io.rmw_keep(
-                Self::reg(tcl_reg::CONS_RING_CMN_CTRL),
-                0x000f_ffff & !bit,
-                bit,
-            );
-            io.barrier();
-            let mut spins = 0u32;
-            while spins < poll_limit {
-                if io.read32(Self::reg(tcl_reg::RING_STATUS_POLL)) != 0 {
-                    break;
-                }
-                spins += 1;
-            }
-            idx += 1;
-        }
+        // Bits 7 and 3..5 request a halt. The corresponding status bits 12
+        // and 8..10 are read-only and share this register.
+        io.rmw_keep(
+            Self::reg(tcl_reg::CONS_RING_CMN_CTRL),
+            0x000f_ffff & !tcl_reg::SW_RING_HALT_MASK,
+            tcl_reg::HEADER_FORWARD,
+        );
+        io.barrier();
     }
 }
 
@@ -479,7 +435,7 @@ impl WbmController {
             wbm_umcmn_reg::WBM_IDLE_CTRL_SET_VAL,
         );
 
-        // 2. `WBM+0x0004`: WBM -> Consumer link rings.
+        // 2. `WBM+0x000c`: WBM -> Consumer link rings.
         let mut link_mask = 0u32;
         let mut i = 0usize;
         while i < wbm_umcmn_reg::LINK_RING_ENABLE_MAP.len() {
@@ -491,7 +447,7 @@ impl WbmController {
         }
         io.write32(Self::reg(wbm_umcmn_reg::WBM_LINK_RING_ENABLE), link_mask);
 
-        // 3. `WBM+0x000c`: Producer -> WBM release rings.
+        // 3. `WBM+0x0004`: Producer -> WBM release rings.
         let mut rel_mask = 0u32;
         let mut j = 0usize;
         while j < wbm_umcmn_reg::RELEASE_RING_ENABLE_MAP.len() {
@@ -565,8 +521,8 @@ pub fn init_umac_datapath<IO: RegIo>(
     let wbm = WbmController;
 
     // 1. TCL AST base + global TQM routing + CMN_PARSER + SW2TCL enable.
-    tcl.configure_ast(io, ast_base_paddr, ast_entries, 0x0000_0001);
-    tcl.init(io, true, 16);
+    tcl.configure_ast(io, ast_base_paddr, ast_entries, 1);
+    tcl.init(io, false);
 
     // 2. TQM global enable + TX comp routing + flow-queue cache + watchdog.
     tqm.init(io);
@@ -599,11 +555,15 @@ pub enum RxdmaRingKind {
     LocalPkt,
     /// `RXDMA0 + 0x00e0` / R2 `+0x2010` (`HAL_RXDMA_BUF`, Host/NSS data RX refill, `ring_type=0x0e`).
     RemotePktBuf,
-    /// `RXDMA0 + 0x0150` / R2 `+0x2018` (`WBM2RXDMA_LINK` descriptor replenish).
+    /// FW2RXDMA status buffers.
     LocalDesc,
-    /// `RXDMA0 + 0x01ac` / R2 `+0x2020` (`RXDMA2WBM_REL` error/flush release).
+    /// WBM2RXDMA link descriptors for host traffic.
+    WbmLink,
+    /// FW2RXDMA link descriptors for local traffic.
+    LocalLink,
+    /// RXDMA error and flush releases to WBM.
     WbmDest,
-    /// `RXDMA0 + 0x0208` / R2 `+0x2028` (`RXDMA2REO_CMD` primary data RX -> REO).
+    /// RXDMA to REO entrance ring.
     ReoDest,
     /// `RXDMA0 + 0x02bc` / R2 `+0x2038` (`RX_DEST_RING_HOST_DEST`).
     HostDest,
@@ -613,6 +573,8 @@ pub enum RxdmaRingKind {
     MonitorPktBuf,
     /// `RXDMA1 + 0x0150` / R2 `+0x2018` (`HAL_RXDMA_MONITOR_STATUS`, `ring_type=0x0f`).
     MonitorStatus,
+    /// FW2RXDMA1 monitor link descriptors.
+    MonitorDesc,
     /// `RXDMA1 + 0x02bc` / R2 `+0x2038` (`HAL_RXDMA_MONITOR_DST`, `ring_type=0x11`).
     MonitorDest,
 }
@@ -633,15 +595,7 @@ impl RxdmaRingKind {
         }
     }
 
-    /// Decode `(ring_type, ring_id)` from a 52-byte `HTT_H2T_MSG_TYPE_SRING_SETUP (0x0b)` command
-    /// (verified from `htt_tgt_sring_setup 0x4b1fbd50`, jump table `0x4b4365bc`, and Linux 7.3.10
-    /// `ath11k/dp.h` `enum htt_srng_ring_type` + `enum htt_srng_ring_id`:
-    /// byte `+0x02` = `ring_type`, byte `+0x03` = `ring_id`).
-    ///
-    /// Strictly protects FW-owned `RXDMA0` `LOCAL_PKT` (`+0x0070`), `LOCAL_DESC` (`+0x0150`), and
-    /// `FW_DEST` (`+0x0314`), and prevents Linux `RXDMA1` monitor rings (`ring_id` 1, 2, 4) or
-    /// `HTT_RXDMA_NON_MONITOR_DEST_RING` (`ring_id` 7) from clobbering `RemotePktBuf` (`+0x00e0`)
-    /// or `RXDMA0 +0x0208`.
+    /// Linux HTT packs the ring ID in byte 2 and the direction in byte 3.
     pub const fn from_htt_setup(ring_type: u8, ring_id: u8) -> Option<Self> {
         match (ring_type, ring_id) {
             // Linux `ath11k` `enum htt_srng_ring_type` (0=HW_TO_SW, 1=SW_TO_HW, 2=SW_TO_SW) +
@@ -649,11 +603,12 @@ impl RxdmaRingKind {
             // - 0: HTT_RXDMA_HOST_BUF_RING (SW_TO_HW -> RXDMA0 RemotePktBuf)
             // - 1: HTT_RXDMA_MONITOR_STATUS_RING (SW_TO_HW -> RXDMA1 MonitorStatus)
             // - 2: HTT_RXDMA_MONITOR_BUF_RING (SW_TO_HW / SW_TO_SW -> RXDMA1 MonitorPktBuf)
-            // - 3: HTT_RXDMA_MONITOR_DESC_RING (SW_TO_HW -> RXDMA1 MonitorStatus)
+            // - 3: HTT_RXDMA_MONITOR_DESC_RING (SW_TO_HW -> RXDMA1 MonitorDesc)
             // - 4: HTT_RXDMA_MONITOR_DEST_RING (HW_TO_SW -> RXDMA1 MonitorDest)
             // - 7: HTT_RXDMA_NON_MONITOR_DEST_RING (HW_TO_SW -> RXDMA0 HostDest)
             (1, 0) => Some(RxdmaRingKind::RemotePktBuf),
-            (1, 1) | (1, 3) => Some(RxdmaRingKind::MonitorStatus),
+            (1, 1) => Some(RxdmaRingKind::MonitorStatus),
+            (1, 3) => Some(RxdmaRingKind::MonitorDesc),
             (1, 2) | (2, 2) => Some(RxdmaRingKind::MonitorPktBuf),
             (0, 4) => Some(RxdmaRingKind::MonitorDest),
             (0, 7) => Some(RxdmaRingKind::HostDest),
@@ -670,9 +625,7 @@ impl RxdmaRingKind {
         }
     }
 
-    /// Returns `true` for hardware-produced DST rings (`whal_srng_hw_init` `r17 == 1`, using
-    /// `DST_HP_ADDR_LSB/MSB` at `+0x1c/+0x20` and clear `+0x3c`), or `false` for SW-produced
-    /// SRC rings (`r17 == 0`, using `SRC_TP_ADDR_LSB/MSB` at `+0x14/+0x18` and clear `+0x2c`).
+    /// A hardware producer reports HP. A hardware consumer reports TP.
     pub const fn is_dst_ring(self) -> bool {
         matches!(
             self,
@@ -680,7 +633,6 @@ impl RxdmaRingKind {
                 | RxdmaRingKind::ReoDest
                 | RxdmaRingKind::HostDest
                 | RxdmaRingKind::FwDest
-                | RxdmaRingKind::MonitorStatus
                 | RxdmaRingKind::MonitorDest
         )
     }
@@ -691,12 +643,15 @@ impl RxdmaRingKind {
             RxdmaRingKind::LocalPkt
             | RxdmaRingKind::RemotePktBuf
             | RxdmaRingKind::LocalDesc
+            | RxdmaRingKind::LocalLink
+            | RxdmaRingKind::WbmLink
             | RxdmaRingKind::WbmDest
             | RxdmaRingKind::ReoDest
             | RxdmaRingKind::HostDest
             | RxdmaRingKind::FwDest => WmacSubBlock::Rxdma0,
             RxdmaRingKind::MonitorPktBuf
             | RxdmaRingKind::MonitorStatus
+            | RxdmaRingKind::MonitorDesc
             | RxdmaRingKind::MonitorDest => WmacSubBlock::Rxdma1,
         }
     }
@@ -708,8 +663,10 @@ impl RxdmaRingKind {
             RxdmaRingKind::LocalPkt => 0x0070,
             RxdmaRingKind::RemotePktBuf => 0x00e0,
             RxdmaRingKind::LocalDesc => 0x0150,
-            RxdmaRingKind::WbmDest => 0x01ac,
-            RxdmaRingKind::ReoDest => 0x0208,
+            RxdmaRingKind::WbmLink => 0x01ac,
+            RxdmaRingKind::LocalLink | RxdmaRingKind::MonitorDesc => 0x0208,
+            RxdmaRingKind::ReoDest => 0x0264,
+            RxdmaRingKind::WbmDest => 0x036c,
             RxdmaRingKind::HostDest => 0x02bc,
             RxdmaRingKind::FwDest => 0x0314,
             RxdmaRingKind::MonitorPktBuf => 0x00e0,
@@ -725,8 +682,10 @@ impl RxdmaRingKind {
             RxdmaRingKind::LocalPkt => 0x2008,
             RxdmaRingKind::RemotePktBuf => 0x2010,
             RxdmaRingKind::LocalDesc => 0x2018,
-            RxdmaRingKind::WbmDest => 0x2020,
-            RxdmaRingKind::ReoDest => 0x2028,
+            RxdmaRingKind::WbmLink => 0x2020,
+            RxdmaRingKind::LocalLink | RxdmaRingKind::MonitorDesc => 0x2028,
+            RxdmaRingKind::ReoDest => 0x2030,
+            RxdmaRingKind::WbmDest => 0x2048,
             RxdmaRingKind::HostDest => 0x2038,
             RxdmaRingKind::FwDest => 0x2040,
             RxdmaRingKind::MonitorPktBuf => 0x2010,
@@ -798,8 +757,8 @@ impl HttSringSetupParams {
 
         Some(Self {
             pdev_id: payload[1],
-            ring_type: payload[2], // Verified `0x4b1fbe24`: byte +0x02 is ring_type!
-            ring_id: payload[3],   // Verified `0x4b1fbd50`: byte +0x03 is ring_id!
+            ring_id: payload[2],
+            ring_type: payload[3],
             base_paddr: ru64(0x04),
             ring_size_dwords: ru16(0x0c),
             entry_size_dwords: payload[0x0e],
@@ -808,8 +767,8 @@ impl HttSringSetupParams {
             tail_off32_remote_paddr: ru64(0x18),
             msi_paddr: ru64(0x20),
             msi_data: ru32(0x28),
-            intr_timer_thres_us: ru16(0x2c),
-            intr_batch_cntr_thres: ru16(0x2e),
+            intr_batch_cntr_thres: ru16(0x2c),
+            intr_timer_thres_us: ru16(0x2e),
             low_threshold: ru16(0x30),
             ring_misc_cfg_2: ru16(0x32),
         })
@@ -821,8 +780,8 @@ impl HttSringSetupParams {
         let mut out = [0u8; 52];
         out[0x00] = 0x0b;
         out[0x01] = self.pdev_id;
-        out[0x02] = self.ring_type;
-        out[0x03] = self.ring_id;
+        out[0x02] = self.ring_id;
+        out[0x03] = self.ring_type;
         let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
             let b = v.to_le_bytes();
             buf[off] = b[0];
@@ -847,26 +806,49 @@ impl HttSringSetupParams {
         write_u64(&mut out, 0x18, self.tail_off32_remote_paddr);
         write_u64(&mut out, 0x20, self.msi_paddr);
         write_u32(&mut out, 0x28, self.msi_data);
-        write_u16(&mut out, 0x2c, self.intr_timer_thres_us);
-        write_u16(&mut out, 0x2e, self.intr_batch_cntr_thres);
+        write_u16(&mut out, 0x2c, self.intr_batch_cntr_thres);
+        write_u16(&mut out, 0x2e, self.intr_timer_thres_us);
         write_u16(&mut out, 0x30, self.low_threshold);
         write_u16(&mut out, 0x32, self.ring_misc_cfg_2);
         out
     }
 
     /// Resolve whether this `HTT_H2T_MSG_TYPE_SRING_SETUP` targets a SOC-wide UMAC data ring
-    /// (`pdev_id == 0`: `SW2TCL1..4`, `REO2SW1..4`, `WBM2SW0..4`, `WBM_IDLE_LINK`) or a per-LMAC
+    /// (`pdev_id == 0`: `SW2TCL1..3`, `REO2SW1..4`, `WBM2SW0..4`, `WBM_IDLE_LINK`) or a per-LMAC
     /// `RXDMA0`/`RXDMA1` ring (`pdev_id >= 1`).
     pub const fn resolve_target(&self) -> Option<HttSringTarget> {
         if self.pdev_id == 0 {
-            if let Some(umac) = UmacSringTarget::from_hal_ring(self.ring_type, self.ring_id) {
-                return Some(HttSringTarget::Umac(umac));
-            }
+            return match UmacSringTarget::from_hal_ring(self.ring_type, self.ring_id) {
+                Some(umac) => Some(HttSringTarget::Umac(umac)),
+                None => None,
+            };
         }
         if let Some(lmac) = RxdmaRingKind::from_htt_setup(self.ring_type, self.ring_id) {
             return Some(HttSringTarget::LmacRxdma(lmac));
         }
         None
+    }
+
+    fn configure_interrupts<IO: RegIo>(&self, io: &mut IO, r0: u32, is_dst: bool) {
+        let timer_and_batch =
+            (u32::from(self.intr_timer_thres_us) << 16) | u32::from(self.intr_batch_cntr_thres);
+        if is_dst {
+            io.write32(r0 + r0_field::PRODUCER_INT_SETUP, timer_and_batch);
+        } else {
+            io.write32(r0 + r0_field::CONSUMER_INT_SETUP_IX0, timer_and_batch);
+            io.write32(
+                r0 + r0_field::CONSUMER_INT_SETUP_IX1,
+                u32::from(self.low_threshold),
+            );
+        }
+        if self.msi_paddr != 0 {
+            io.write32(r0 + r0_field::MSI_BASE_LSB, self.msi_paddr as u32);
+            io.write32(r0 + r0_field::MSI_DATA, self.msi_data);
+            io.write32(
+                r0 + r0_field::MSI_BASE_MSB,
+                ((self.msi_paddr >> 32) as u32 & 0xff) | (1 << 8),
+            );
+        }
     }
 }
 
@@ -874,7 +856,7 @@ impl HttSringSetupParams {
 /// `enum hal_ring_type` and IPQ8074 `srng_hw` register maps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UmacSringTarget {
-    /// `HAL_TCL_DATA (5)`: `SW2TCL1..4` (`idx = 0..3`, Host/NSS TX Data -> TCL -> TQM).
+    /// `HAL_TCL_DATA (5)`: `SW2TCL1..3` (`idx = 0..2`, Host/NSS TX Data -> TCL -> TQM).
     Sw2Tcl(u8),
     /// `HAL_TCL_CMD (6)`: `SW2TCL_CMD` (GSE AST commands).
     TclCmd,
@@ -927,7 +909,7 @@ impl UmacSringTarget {
             Self::HAL_REO_CMD => Some(Self::ReoCmd),
             Self::HAL_REO_STATUS => Some(Self::ReoStatus),
             Self::HAL_TCL_DATA => {
-                if ring_id < 4 {
+                if ring_id < 3 {
                     Some(Self::Sw2Tcl(ring_id))
                 } else {
                     None
@@ -948,8 +930,7 @@ impl UmacSringTarget {
         }
     }
 
-    /// Returns `true` for hardware-produced DST rings (`HP` shadow writeback at `+0x1c/+0x20`),
-    /// or `false` for Host/SW-produced SRC rings (`TP` shadow writeback at `+0x14/+0x18`).
+    /// Hardware producers update HP, hardware consumers update TP.
     pub const fn is_dst_ring(self) -> bool {
         matches!(
             self,
@@ -967,7 +948,6 @@ impl UmacSringTarget {
             Self::Sw2Tcl(0) => Some(srng_hw::tcl::SW2TCL1),
             Self::Sw2Tcl(1) => Some(srng_hw::tcl::SW2TCL2),
             Self::Sw2Tcl(2) => Some(srng_hw::tcl::SW2TCL3),
-            Self::Sw2Tcl(3) => Some(srng_hw::tcl::SW2TCL4),
             Self::TclCmd => Some(srng_hw::tcl::SW2TCL_CMD),
             Self::TclStatus => Some(srng_hw::tcl::TCL_STATUS),
             Self::Reo2Sw(0) => Some(srng_hw::reo::REO2SW1),
@@ -1038,9 +1018,7 @@ impl UmacSringController {
         };
         let wb_lo = ptr_wb as u32;
         let wb_hi = ((ptr_wb >> 32) as u32) & 0xff;
-        let misc = 0x0000_0040u32
-            | u32::from(params.ring_misc_cfg & 0x3f)
-            | (u32::from(params.ring_misc_cfg_2 & 0x03) << 6);
+        let misc = 0x40 | u32::from(params.ring_misc_cfg & 0x3f);
 
         io.write32(r0 + r0_field::BASE_LSB, base_lo);
         io.write32(r0 + r0_field::BASE_MSB, base_msb);
@@ -1054,24 +1032,7 @@ impl UmacSringController {
             io.write32(r0 + r0_field::SRC_TP_ADDR_MSB, wb_hi);
             io.write32(r0 + r0_field::SRC_DONE_CLEAR, 0);
         }
-        if params.msi_paddr != 0 {
-            io.write32(r0 + 0x24, params.msi_paddr as u32);
-            io.write32(r0 + 0x28, ((params.msi_paddr >> 32) as u32) & 0xff);
-            io.write32(r0 + 0x30, params.msi_data);
-        }
-        let coal = (u32::from(params.intr_timer_thres_us & 0x7fff) << 1)
-            | (u32::from(params.intr_batch_cntr_thres & 0x7fff) << 17)
-            | if params.intr_timer_thres_us != 0 || params.intr_batch_cntr_thres != 0 {
-                1
-            } else {
-                0
-            };
-        if coal != 0 {
-            io.write32(r0 + 0x34, coal);
-        }
-        if !is_dst && params.low_threshold != 0 {
-            io.write32(r0 + 0x38, u32::from(params.low_threshold));
-        }
+        params.configure_interrupts(io, r0, is_dst);
         io.write32_barrier(r0 + r0_field::MISC, misc);
 
         // Re-synchronize engine-level enable masks so newly wired UMAC rings are immediately live.
@@ -1273,26 +1234,19 @@ impl RxdmaController {
         (hp, hp + 4)
     }
 
-    /// Program an LMAC `RXDMA0`/`RXDMA1` SRNG matching stock `whal_srng_hw_init`
-    /// (`0x4b1a42f0..0x4b1a43dc`):
-    /// - Zeroes R2 `HP`/`TP`.
-    /// - Writes `BASE_LSB`, `BASE_MSB`, `ID`.
-    /// - Writes `ptr_writeback_paddr` to `SRC_TP_ADDR_LSB/MSB` (`+0x14/+0x18`) + clears `+0x2c = 0`
-    ///   for SRC rings, or `DST_HP_ADDR_LSB/MSB` (`+0x1c/+0x20`) + clears `+0x3c = 0` for DST rings.
+    /// Program the ring memory, reset HP/TP and set up the DMA writeback pointer.
     /// - Enables the ring via `MISC` (`+0x10`) last with a memory barrier.
     pub fn setup_ring<IO: RegIo>(&self, io: &mut IO, cfg: &RxdmaRingConfig) {
-        self.setup_ring_mode(io, cfg, cfg.kind.is_dst_ring());
+        self.setup_ring_mode(io, cfg, None);
     }
 
-    /// Program `RXDMA0 + 0x0208` / R2 `+0x2028` explicitly as a SW-produced **SRC** ring
-    /// (`r18 == 3` `LOCAL_LINK_DESC` 128-byte `RX_MSDU_LINK` ring in stock `wal_rx_setup`
-    /// `0x4b1e61cc..0x4b1e61d4` + `0x4b1e6618..0x4b1e6720`), using `SRC_TP_ADDR_LSB/MSB`
-    /// (`+0x14/+0x18`) + `SRC_DONE_CLEAR` (`+0x2c = 0`).
-    pub fn setup_ring_as_src<IO: RegIo>(&self, io: &mut IO, cfg: &RxdmaRingConfig) {
-        self.setup_ring_mode(io, cfg, false);
-    }
-
-    fn setup_ring_mode<IO: RegIo>(&self, io: &mut IO, cfg: &RxdmaRingConfig, is_dst: bool) {
+    fn setup_ring_mode<IO: RegIo>(
+        &self,
+        io: &mut IO,
+        cfg: &RxdmaRingConfig,
+        params: Option<&HttSringSetupParams>,
+    ) {
+        let is_dst = cfg.kind.is_dst_ring();
         let r0 = self.ring_r0_base_lsb(cfg.kind);
         let (hp_reg, tp_reg) = self.ring_r2_hp_tp(cfg.kind);
 
@@ -1323,6 +1277,9 @@ impl RxdmaController {
             io.write32(r0 + r0_field::SRC_TP_ADDR_MSB, wb_hi);
             io.write32(r0 + r0_field::SRC_DONE_CLEAR, 0);
         }
+        if let Some(params) = params {
+            params.configure_interrupts(io, r0, is_dst);
+        }
         io.write32_barrier(r0 + r0_field::MISC, cfg.misc_flags);
     }
 
@@ -1342,9 +1299,7 @@ impl RxdmaController {
         } else {
             params.head_off32_remote_paddr
         };
-        let misc = 0x0000_0040u32
-            | u32::from(params.ring_misc_cfg & 0x3f)
-            | (u32::from(params.ring_misc_cfg_2 & 0x03) << 6);
+        let misc = 0x40 | u32::from(params.ring_misc_cfg & 0x3f);
         let cfg = RxdmaRingConfig {
             kind,
             ring_id: params.ring_id,
@@ -1354,29 +1309,7 @@ impl RxdmaController {
             ptr_writeback_paddr: ptr_wb,
             misc_flags: misc,
         };
-        self.setup_ring(io, &cfg);
-
-        // Program MSI / coalescing / low-watermark fields into R0 extended slots if provided.
-        let r0 = self.ring_r0_base_lsb(kind);
-        if params.msi_paddr != 0 {
-            io.write32(r0 + 0x24, params.msi_paddr as u32);
-            io.write32(r0 + 0x28, ((params.msi_paddr >> 32) as u32) & 0xff);
-            io.write32(r0 + 0x30, params.msi_data);
-        }
-        let coal = (u32::from(params.intr_timer_thres_us & 0x7fff) << 1)
-            | (u32::from(params.intr_batch_cntr_thres & 0x7fff) << 17)
-            | if params.intr_timer_thres_us != 0 || params.intr_batch_cntr_thres != 0 {
-                1
-            } else {
-                0
-            };
-        if coal != 0 {
-            io.write32(r0 + 0x34, coal);
-        }
-        if !kind.is_dst_ring() && params.low_threshold != 0 {
-            io.write32(r0 + 0x38, u32::from(params.low_threshold));
-        }
-        io.barrier();
+        self.setup_ring_mode(io, &cfg, Some(params));
         Some(kind)
     }
 
