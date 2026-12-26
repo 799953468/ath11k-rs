@@ -156,6 +156,9 @@ function Invoke-RouterSsh {
         [Parameter(Mandatory = $true)][string]$Command,
         [switch]$AllowNonZero
     )
+    # Strip any Windows CR (`\r`) bytes so BusyBox `ash` on OpenWrt never sees `set -eu\r`
+    # even if git checked out the script with `core.autocrlf=true`.
+    $Command = $Command -replace "`r`n", "`n" -replace "`r", ""
     $sshArgs = Get-SshBaseArgs
     $sshArgs += @($RouterHost, $Command)
     $output = & ssh @sshArgs 2>&1
