@@ -1317,7 +1317,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     };
     let cmd = build_hwsch_cmd_type2_tx(&mut tlv_buf, &unicast).unwrap();
     let word = |off: usize| u32::from_le_bytes(tlv_buf[off..off + 4].try_into().unwrap());
-    assert_eq!((cmd.flags0 >> 25) & 15, 3);
+    assert_eq!((cmd.flags0 >> 25) & 15, 6);
     assert_eq!(cmd.flags1, 0x3fff_0000);
     assert_eq!(word(0x01c), 1 << 19);
     assert_eq!(word(0x0e4), 0x0200_0002);

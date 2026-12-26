@@ -3125,8 +3125,8 @@ pub(crate) fn build_local_tx(
     // Build 40-byte HwschSchedulerCmd pointing to `tlv_base_paddr`.
     let blocks_128b = (((HWSCH_CMD_TYPE2_TLV_STREAM_LEN + 127) >> 7) as u32) & 0x1ff;
     // PDG mode, MPDU information embedded in the scheduler TLV, no SIFS burst.
-    // Keep one schedule ID and sequence number over up to three reattempts.
-    let retries = if !params.is_5ghz && response_type != 0 { 3 } else { 0 };
+    // Keep one schedule ID and sequence number over up to six reattempts.
+    let retries = if !params.is_5ghz && response_type != 0 { 6 } else { 0 };
     let flags0 = (1u32 << 22) | (retries << 25);
     let flags1 = (0x3fffu32 << 16) | (u32::from(params.is_beacon) << 7);
     let paddr_hi_and_len =
