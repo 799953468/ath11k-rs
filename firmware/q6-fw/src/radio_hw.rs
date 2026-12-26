@@ -2157,9 +2157,9 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx41 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx43 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx109 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx110 m3=a0:");
         #[cfg(all(
             not(feature = "hk09_5g_phya1"),
             not(feature = "experimental_ota_tx_1chain")
@@ -3039,16 +3039,19 @@ mod ipq8074_impl {
         }
     }
 
-    /// Stage full `frame_len` bytes of an 802.11 Mgmt TX frame into Q6's multi-slot DDR pool
-    /// (`0x4b97_a000..=0x4b97_dfff`), copying from Host DDR `paddr_lo` whenever `frame_len > inline_bytes.len()`
-    /// so Probe Resp / Assoc Resp / EAPOL frames (> 64 B) are NEVER truncated!
+    /// Copy the complete frame before returning ownership to the host.
     fn stage_mgmt_tx_frame(
         mac_idx: usize,
         paddr_lo: u32,
         paddr_hi: u32,
         frame_len: usize,
         inline_bytes: &[u8],
-    ) -> (u32, usize, [u8; 24]) {
+    ) -> Option<(u32, [u8; 24])> {
+        use ath11k_wcss_hw::umac_lmac_hw::{mgmt_frame_source, MgmtFrameSource};
+
+        let paddr = u64::from(paddr_lo) | (u64::from(paddr_hi) << 32);
+        let capacity = MGMT_TX_SLOT_STRIDE as usize - 64;
+        let source = mgmt_frame_source(paddr, frame_len, inline_bytes, capacity)?;
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         let slot = unsafe {
             let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
@@ -3058,41 +3061,28 @@ mod ipq8074_impl {
         };
         let dst_paddr = MGMT_TX_MULTI_SLOT_DDR_BASE
             + ((mac_idx * MGMT_TX_SLOTS_PER_MAC + slot) as u32) * MGMT_TX_SLOT_STRIDE;
-        let max_len = (MGMT_TX_SLOT_STRIDE as usize) - 64;
         let mut hdr24 = [0u8; 24];
-
-        let host_ddr_valid = paddr_hi == 0
-            && paddr_lo >= 0x4000_0000
-            && paddr_lo < 0x8000_0000
-            && frame_len >= 24
-            && frame_len > inline_bytes.len();
-
-        let copy_len = if host_ddr_valid {
-            let len = frame_len.min(max_len);
-            let mut i = 0usize;
-            while i < len {
-                // SAFETY: `paddr_lo` is Linux `ath11k` DMA-mapped Host DDR (`0x4000_0000..0x8000_0000`),
-                // and `dst_paddr + i` is strictly inside `0x4b97_a000..=0x4b97_dfff`.
-                let b = unsafe { ptr::read_volatile((paddr_lo as usize + i) as *const u8) };
-                unsafe {
-                    ptr::write_volatile((dst_paddr as usize + i) as *mut u8, b);
-                }
-                if i < 24 {
-                    hdr24[i] = b;
-                }
-                i += 1;
+        match source {
+            MgmtFrameSource::Inline(frame) => {
+                hdr24.copy_from_slice(&frame[..24]);
+                copy_to_ddr(dst_paddr, frame);
             }
-            smem::mem_barrier();
-            len
-        } else {
-            let len = inline_bytes.len().min(max_len);
-            copy_to_ddr(dst_paddr, &inline_bytes[..len]);
-            let hlen = len.min(24);
-            hdr24[..hlen].copy_from_slice(&inline_bytes[..hlen]);
-            len
-        };
-
-        (dst_paddr, copy_len, hdr24)
+            MgmtFrameSource::HostDdr(address) => {
+                for offset in 0..frame_len {
+                    // SAFETY: Both complete ranges were checked before reserving the slot.
+                    let byte =
+                        unsafe { ptr::read_volatile((address as usize + offset) as *const u8) };
+                    unsafe {
+                        ptr::write_volatile((dst_paddr as usize + offset) as *mut u8, byte);
+                    }
+                    if offset < hdr24.len() {
+                        hdr24[offset] = byte;
+                    }
+                }
+                smem::mem_barrier();
+            }
+        }
+        Some((dst_paddr, hdr24))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3120,13 +3110,13 @@ mod ipq8074_impl {
                 return false;
             }
         }
-        let (frame_paddr, copy_len, hdr24) =
-            stage_mgmt_tx_frame(mac_idx, paddr_lo, paddr_hi, frame_len, inline_bytes);
+        let Some((frame_paddr, hdr24)) =
+            stage_mgmt_tx_frame(mac_idx, paddr_lo, paddr_hi, frame_len, inline_bytes)
+        else {
+            return false;
+        };
         #[cfg(feature = "experimental_ota_tx_1chain")]
         {
-            if copy_len < 24 {
-                return false;
-            }
             let frame_ctl = u16::from_le_bytes([hdr24[0], hdr24[1]]);
             let mut ra_mac = [0u8; 6];
             let mut ta_mac = [0u8; 6];
@@ -3143,7 +3133,7 @@ mod ipq8074_impl {
                 HWSCH_RING_MGMT,
                 mgmt_tlv_paddr(mac_idx),
                 frame_paddr,
-                copy_len as u16,
+                frame_len as u16,
                 (vdev_id & 0x0f) as u8,
                 false,
                 no_ack,
@@ -3168,7 +3158,7 @@ mod ipq8074_impl {
         }
         #[cfg(not(feature = "experimental_ota_tx_1chain"))]
         {
-            let _ = (vdev_id, desc_id, reply_eid, frame_paddr, copy_len, hdr24);
+            let _ = (vdev_id, desc_id, reply_eid, frame_paddr, hdr24);
             false
         }
     }

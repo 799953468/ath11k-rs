@@ -1754,28 +1754,26 @@ impl HtcWmiHttEngine {
                 };
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
 
+                let fixed_len = if tlv_stream.len() >= 4 {
+                    (read_u32_le(tlv_stream, 0) & 0xffff) as usize
+                } else {
+                    0
+                };
                 let mut inline_bytes: &[u8] = &[];
-                if tlv_stream.len() >= 4 {
-                    let tlv1_len = (read_u32_le(tlv_stream, 0) & 0xffff) as usize;
-                    let tlv2_off = 4usize.saturating_add((tlv1_len + 3) & !3);
-                    if tlv2_off + 4 <= tlv_stream.len() {
-                        let t2 = read_u32_le(tlv_stream, tlv2_off);
-                        let t2_tag = ((t2 >> 16) & 0xffff) as u16;
-                        let t2_len = (t2 & 0xffff) as usize;
-                        if t2_tag == WMI_TAG_ARRAY_BYTE {
-                            let body = tlv2_off + 4;
-                            let avail = tlv_stream.len().saturating_sub(body);
-                            let copy_len = if hdr_buf_len > 0 {
-                                hdr_buf_len.min(t2_len).min(avail)
-                            } else {
-                                t2_len.min(avail)
-                            };
-                            inline_bytes = &tlv_stream[body..body + copy_len];
-                        }
+                let array_offset = 4 + ((fixed_len + 3) & !3);
+                if array_offset + 4 <= tlv_stream.len() {
+                    let header = read_u32_le(tlv_stream, array_offset);
+                    let len = (header & 0xffff) as usize;
+                    let body = array_offset + 4;
+                    if (header >> 16) as u16 == WMI_TAG_ARRAY_BYTE
+                        && hdr_buf_len <= len
+                        && body + len <= tlv_stream.len()
+                    {
+                        inline_bytes = &tlv_stream[body..body + hdr_buf_len];
                     }
                 }
                 let mut deferred_hw_comp = false;
-                if frame_len >= 24 || inline_bytes.len() >= 24 {
+                if fixed_len >= 28 && fixed_len + 4 <= tlv_stream.len() && frame_len >= 24 {
                     deferred_hw_comp = radio_hw::on_mgmt_tx(
                         pdev_id,
                         vdev_id,

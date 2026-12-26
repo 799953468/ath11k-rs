@@ -724,6 +724,27 @@ fn pdg_fes_builder_and_rxdma_htt_setup() {
 }
 
 #[test]
+fn mgmt_tx_requires_the_entire_frame_and_excludes_padding() {
+    use ath11k_wcss_hw::umac_lmac_hw::{mgmt_frame_source, MgmtFrameSource};
+
+    let preview = [0x50; 64];
+    assert_eq!(
+        mgmt_frame_source(0, 61, &preview, 1984),
+        Some(MgmtFrameSource::Inline(&preview[..61]))
+    );
+    assert_eq!(
+        mgmt_frame_source(0x7fff_ff00, 256, &preview, 1984),
+        Some(MgmtFrameSource::HostDdr(0x7fff_ff00))
+    );
+    for address in [0, 0x3fff_ffff, 0x7fff_ff01, 0x1_4000_0000, u64::MAX] {
+        assert_eq!(mgmt_frame_source(address, 256, &preview, 1984), None);
+    }
+    for len in [0, 23, 1985, usize::MAX] {
+        assert_eq!(mgmt_frame_source(0x4000_0000, len, &preview, 1984), None);
+    }
+}
+
+#[test]
 fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(core::mem::size_of::<HwschSchedulerCmd>(), 40);
     assert_eq!(core::mem::size_of::<RxLocalPktSrcDesc>(), 8);

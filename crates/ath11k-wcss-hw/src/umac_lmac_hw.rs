@@ -2663,6 +2663,33 @@ pub struct HwschSchedulerCmd {
 
 const _: () = assert!(core::mem::size_of::<HwschSchedulerCmd>() == 40);
 
+/// Complete source of an IPQ8074 management frame. Long WMI commands carry
+/// only the first bytes inline, with the full frame in host DMA memory.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MgmtFrameSource<'a> {
+    Inline(&'a [u8]),
+    HostDdr(u32),
+}
+
+pub fn mgmt_frame_source(
+    paddr: u64,
+    frame_len: usize,
+    inline: &[u8],
+    slot_capacity: usize,
+) -> Option<MgmtFrameSource<'_>> {
+    if !(24..=slot_capacity).contains(&frame_len) {
+        return None;
+    }
+    if let Some(frame) = inline.get(..frame_len) {
+        return Some(MgmtFrameSource::Inline(frame));
+    }
+    let end = paddr.checked_add(frame_len as u64)?;
+    if paddr < 0x4000_0000 || end > 0x8000_0000 {
+        return None;
+    }
+    Some(MgmtFrameSource::HostDdr(paddr as u32))
+}
+
 /// Parameters for building a `cmd_type = 2` (Beacon or Management) TX TLV chain & `HwschSchedulerCmd`.
 #[derive(Debug, Clone, Copy)]
 pub struct HwschTxFrameParams {
