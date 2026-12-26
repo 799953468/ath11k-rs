@@ -737,6 +737,7 @@ done
     $sUnreclaimKb = 0L
     $skbuffActive = 0L
     $maxTempMilliC = 0L
+    $heapFields = @{}
     $q6HeapFound = $false
     $q6HeapFreeBytes = 0L
     $q6HeapPeakBytes = 0L
@@ -764,24 +765,22 @@ done
                 $maxTempMilliC = $val
             }
         }
-        elseif ($line -match '^\s*HTT MSDUs\s*:\s*(-?\d+)') {
-            $raw = [int64]$Matches[1]
-            $q6HeapFreeBytes = ($raw -band 0xffffffffL)
-            $q6HeapFound = $true
+        # A single Q6 heap is mirrored on both radios. Keep fields from one
+        # pdev together, including when the other debugfs read is truncated.
+        elseif ($line -match '^\s*(?:ath11k PDEV stats|--- .*/pdev_stats ---)\s*$') {
+            $heapFields.Clear()
         }
-        elseif ($line -match '^\s*HTT MPDUs\s*:\s*(-?\d+)') {
-            $raw = [int64]$Matches[1]
-            $q6HeapPeakBytes = ($raw -band 0xffffffffL)
+        elseif ($line -match '^\s*(?:HTT MSDUs|MSDUs delivered to HTT)(?:\s*:\s*|\s+)(-?\d+)\s*$') {
+            $heapFields.Free = ([int64]$Matches[1]) -band 0xffffffffL
         }
-        elseif ($line -match '^\s*Oversize AMSDU\s*:\s*(-?\d+)') {
-            $raw = [int64]$Matches[1]
-            $q6HeapUsedBytes = ($raw -band 0xffffffffL)
-            $q6HeapFound = $true
+        elseif ($line -match '^\s*(?:HTT MPDUs|MPDUs delivered to HTT)(?:\s*:\s*|\s+)(-?\d+)\s*$') {
+            $heapFields.Peak = ([int64]$Matches[1]) -band 0xffffffffL
         }
-        elseif ($line -match '^\s*PHY errors drop\s*:\s*(-?\d+)') {
-            $raw = ([int64]$Matches[1]) -band 0xffffffffL
-            $q6HeapFreeBlocks = ($raw -shr 16) -band 0xffffL
-            $q6HeapOomCount = $raw -band 0xffffL
+        elseif ($line -match '^\s*Oversize(?:d)? (?:AMSDUs?|AMSUs)(?:\s*:\s*|\s+)(-?\d+)\s*$') {
+            $heapFields.Used = ([int64]$Matches[1]) -band 0xffffffffL
+        }
+        elseif ($line -match '^\s*PHY errors drops?(?:\s*:\s*|\s+)(-?\d+)\s*$') {
+            $heapFields.BlocksAndOom = ([int64]$Matches[1]) -band 0xffffffffL
         }
         elseif ($line -match '^SOAK_LINK:([^=]+)=(.+)$') {
             $iface = $Matches[1]
@@ -789,6 +788,16 @@ done
             if (($RequiredLinks -contains $iface) -and ($status -ne "UP_LOWER_UP")) {
                 $degradedLinks.Add("${iface}=${status}")
             }
+        }
+
+        if ($heapFields.Count -eq 4) {
+            $q6HeapFreeBytes = $heapFields.Free
+            $q6HeapPeakBytes = $heapFields.Peak
+            $q6HeapUsedBytes = $heapFields.Used
+            $q6HeapFreeBlocks = ($heapFields.BlocksAndOom -shr 16) -band 0xffffL
+            $q6HeapOomCount = $heapFields.BlocksAndOom -band 0xffffL
+            $q6HeapFound = $true
+            $heapFields.Clear()
         }
     }
 
@@ -873,7 +882,8 @@ function Invoke-MemoryLeakSoak {
     Write-Host ("  Slab delta         : {0:+#;-#;0} kB  (T0={1}, Tmid={2}, Tend={3})" -f $slabDelta, $sample0.SlabKb, $sampleMid.SlabKb, $sampleEnd.SlabKb)
     Write-Host ("  SUnreclaim delta   : {0:+#;-#;0} kB  (T0={1}, Tmid={2}, Tend={3})" -f $sunrecDelta, $sample0.SUnreclaimKb, $sampleMid.SUnreclaimKb, $sampleEnd.SUnreclaimKb)
     Write-Host ("  skbuff_head delta  : {0:+#;-#;0} objs (T0={1}, Tmid={2}, Tend={3})" -f $skbDelta, $sample0.SkbuffActive, $sampleMid.SkbuffActive, $sampleEnd.SkbuffActive)
-    if ($sample0.Q6HeapFound -and $sampleEnd.Q6HeapFound) {
+    $q6SamplesComplete = $sample0.Q6HeapFound -and $sampleMid.Q6HeapFound -and $sampleEnd.Q6HeapFound
+    if ($q6SamplesComplete) {
         Write-Host ("  Q6 heap used delta : {0:+#;-#;0} B   (T0={1}, Tmid={2}, Tend={3}, oom={4})" -f $q6UsedDelta, $sample0.Q6HeapUsedBytes, $sampleMid.Q6HeapUsedBytes, $sampleEnd.Q6HeapUsedBytes, $sampleEnd.Q6HeapOomCount)
         Write-Host ("  Q6 heap free delta : {0:+#;-#;0} B   (T0={1}, Tmid={2}, Tend={3})" -f $q6FreeDelta, $sample0.Q6HeapFreeBytes, $sampleMid.Q6HeapFreeBytes, $sampleEnd.Q6HeapFreeBytes)
     }
@@ -881,13 +891,16 @@ function Invoke-MemoryLeakSoak {
 
     $soakFailures = New-Object System.Collections.Generic.List[string]
 
-    if ($sample0.Q6HeapFound -and $sampleEnd.Q6HeapFound) {
+    if ($q6SamplesComplete) {
         if (($q6UsedDelta -ne 0) -or ($q6FreeDelta -ne 0) -or ($sampleEnd.Q6HeapOomCount -ne 0)) {
             $soakFailures.Add("Q6 heap drift detected (used_delta=${q6UsedDelta} B, free_delta=${q6FreeDelta} B, oom=$($sampleEnd.Q6HeapOomCount))")
         }
         else {
             Write-Ok "Q6 heap zero-leak gate PASSED (delta == 0 B, oom == 0)."
         }
+    }
+    elseif ($sample0.Q6HeapFound -or $sampleMid.Q6HeapFound -or $sampleEnd.Q6HeapFound) {
+        $soakFailures.Add("Incomplete Q6 heap telemetry during soak")
     }
 
     $monotonicSunrecLeak = ($sampleMid.SUnreclaimKb -gt $sample0.SUnreclaimKb) -and ($sampleEnd.SUnreclaimKb -gt $sampleMid.SUnreclaimKb) -and ($sunrecDelta -gt 4096)
