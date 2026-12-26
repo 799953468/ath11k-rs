@@ -361,10 +361,10 @@ pub const ROBE_AMPI_ENABLE_138: u32 = ROBE_BASE + 0x0138;
 /// `ROBE + 0x140`: CCK payload word strobe register (`[7:0]=1, [15:8]=0`, `m3_fw.elf 0x1F002`).
 #[allow(dead_code)]
 pub const ROBE_CCK_DATA_STROBE: u32 = ROBE_BASE + 0x0140;
-/// `ROBE + 0x180`: CCK PSDU byte length register (`m3_fw.elf 0x1F1CA`).
+/// `ROBE + 0x180`: PSDU byte length for the legacy CRC checker.
 #[allow(dead_code)]
 pub const ROBE_CCK_PSDU_LEN: u32 = ROBE_BASE + 0x0180;
-/// `ROBE + 0x184`: CCK PSDU length latch control (`clear [23:16]/[7:0], write +0x180, set [23:16]=1`, `0x1F1AA`).
+/// `ROBE + 0x184`: PSDU length latch shared by CCK and OFDM.
 #[allow(dead_code)]
 pub const ROBE_CCK_PSDU_LEN_CTRL: u32 = ROBE_BASE + 0x0184;
 /// `ROBE + 0x2018`: ROBE2 IRQ status.
@@ -2599,6 +2599,17 @@ unsafe fn bump_ofdm_irq_and_check_storm(ofdm: *mut OfdmRxEngine) -> bool {
     false
 }
 
+/// Latch the length before ROBE accepts payload bytes (0x1f1aa, 0x3e7d0).
+#[cfg(feature = "cck_rx")]
+#[inline]
+unsafe fn latch_legacy_psdu_length(length: u32) {
+    let ctrl = read_mmio(ROBE_CCK_PSDU_LEN_CTRL);
+    write_mmio(ROBE_CCK_PSDU_LEN_CTRL, ctrl & !0x00ff_00ff);
+    write_mmio(ROBE_CCK_PSDU_LEN, length);
+    let ctrl = read_mmio(ROBE_CCK_PSDU_LEN_CTRL);
+    write_mmio(ROBE_CCK_PSDU_LEN_CTRL, (ctrl & !0x00ff_0000) | 0x0001_0000);
+}
+
 /// Hand off the decoder when both IRQs have arrived (0x30258, 0x481d8).
 #[cfg(feature = "cck_rx")]
 unsafe fn start_robe_payload(ofdm: *mut OfdmRxEngine) {
@@ -2672,6 +2683,7 @@ unsafe fn handle_ofdm_sig_decoded() {
         (psdu_len << 3) + 16,
     );
     write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[5]), 0x0018_0000);
+    latch_legacy_psdu_length(psdu_len);
     let coupled =
         read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0 && crate::pcss_ipc::is_coupled_secondary();
     let agc0 = read_volatile(addr_of_mut!((*ofdm).saved_rxtd_agc0));
@@ -2683,6 +2695,10 @@ unsafe fn handle_ofdm_sig_decoded() {
         write_mmio(RXTD_AGC_SNAP0 + COUPLED_PHY_STRIDE, agc0);
         write_mmio(RXTD_AGC_SNAP1 + COUPLED_PHY_STRIDE, agc1);
     }
+    // Release the initial RXTD window once SIGNAL has completed. Channel 1
+    // would otherwise reassert it on every following symbol (0x486ea).
+    let fft_gate = addr_of_mut!((*ofdm).rxtd_schedule[20]);
+    write_volatile(fft_gate, read_volatile(fft_gate) & !0x0001_0000);
     write_mmio(ROBE2_IRQ_STATUS, 8);
     write_demf_sym_cfg_mmio(ofdm, coupled, 3);
     write_volatile(addr_of_mut!((*ofdm).payload_queued), 1);
@@ -3513,9 +3529,10 @@ unsafe fn handle_cck_irq32() -> bool {
     let streak = read_volatile(addr_of_mut!((*eng).storm_streak)).saturating_add(1);
     write_volatile(addr_of_mut!((*eng).storm_streak), streak);
     if streak >= CCK_IRQ32_STORM_STREAK_LIMIT {
-        disarm_cck_rx_irq32();
-        write_volatile(addr_of_mut!((*eng).reason), 3);
-        publish_cck_xray(false);
+        // Quiesce the offending line until the main loop gets a timeslice.
+        // Preserve a partial MPDU so the idle timeout can close it on RXPCU.
+        Nvic::disable_irq(NVIC_IRQ_RXTD_CCK);
+        Nvic::clear_pending_irq(NVIC_IRQ_RXTD_CCK);
         return true;
     }
 
@@ -3608,15 +3625,7 @@ unsafe fn handle_cck_irq32() -> bool {
         dmac1_trigger_channel(4);
         dmac1_wait_channel_idle(4);
 
-        // 2. Program `ROBE_CCK_PSDU_LEN` (`0x0012_0180`) via `0x0012_0184` handshake (`0x1F1AA..0x1F1D6`).
-        let c184 = read_mmio(ROBE_CCK_PSDU_LEN_CTRL);
-        write_mmio(ROBE_CCK_PSDU_LEN_CTRL, c184 & !0x00FF_00FFu32);
-        write_mmio(ROBE_CCK_PSDU_LEN, psdu_len);
-        let c184_b = read_mmio(ROBE_CCK_PSDU_LEN_CTRL);
-        write_mmio(
-            ROBE_CCK_PSDU_LEN_CTRL,
-            (c184_b & !0x00FF_0000u32) | 0x0001_0000u32,
-        );
+        latch_legacy_psdu_length(psdu_len);
 
         // 3. Push `0x54 L_SIG_B` + `0x66` + `0x4E COMMON_USER_INFO` via `PCSS_DMAC1 ch 5` (`0x1F20C`).
         dmac1_trigger_channel(5);
@@ -4674,13 +4683,40 @@ pub fn note_main_loop_progress() {
         #[cfg(feature = "cck_rx")]
         {
             let eng = CCK_RX_ENGINE.as_ptr();
-            write_volatile(addr_of_mut!((*eng).storm_streak), 0);
-            write_volatile(addr_of_mut!((*eng).irq35_storm_streak), 0);
-            write_volatile(addr_of_mut!((*eng).irq25_storm_streak), 0);
+            systick::disable_irqs();
+            let cck_armed = read_volatile(addr_of_mut!((*eng).armed)) != 0;
+            for (counter, limit, irq, mask) in [
+                (
+                    addr_of_mut!((*eng).storm_streak),
+                    CCK_IRQ32_STORM_STREAK_LIMIT,
+                    NVIC_IRQ_RXTD_CCK,
+                    0x0100,
+                ),
+                (
+                    addr_of_mut!((*eng).irq35_storm_streak),
+                    CCK_SYNC_IRQ_STORM_LIMIT,
+                    NVIC_IRQ_RXTD_PKT_START,
+                    0x0800,
+                ),
+                (
+                    addr_of_mut!((*eng).irq25_storm_streak),
+                    CCK_SYNC_IRQ_STORM_LIMIT,
+                    NVIC_IRQ_RXTD_ABORT,
+                    0x0002,
+                ),
+            ] {
+                let tripped = read_volatile(counter) >= limit;
+                write_volatile(counter, 0);
+                if cck_armed && tripped {
+                    write_mmio(RXTD_IRQ_STATUS, mask);
+                    systick::dsb();
+                    Nvic::clear_pending_irq(irq);
+                    Nvic::enable_irq(irq);
+                }
+            }
             let ofdm = OFDM_RX_ENGINE.as_ptr();
             write_volatile(addr_of_mut!((*ofdm).ofdm_storm_streak), 0);
             // Any IRQ can wake WFI. Only SysTick advances the PPDU timeout.
-            systick::disable_irqs();
             let armed = read_volatile(addr_of_mut!((*ofdm).armed)) != 0;
             let active = read_volatile(addr_of_mut!((*ofdm).ofdm_active)) != 0;
             let is_5g = read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0;
