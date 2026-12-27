@@ -739,10 +739,25 @@ mod ipq8074_impl {
     #[derive(Clone, Copy)]
     struct PendingMgmtTxEntry {
         tx: PendingHwschTx,
-        desc_id: u32,
-        pdev_id: u32,
-        reply_eid: u8,
+        completion: OtaMgmtTxCompletion,
+        frame_paddr: u32,
         age_ticks: u32,
+    }
+
+    /// One slot belongs to the in-flight command. The other slots hold
+    /// unprotected AP responses until Ring 9 and its TLV chain are free.
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    #[derive(Clone, Copy)]
+    struct StagedMgmtTx {
+        completion: OtaMgmtTxCompletion,
+        frame_paddr: u32,
+        frame_len: u16,
+        vdev_id: u8,
+        frame_ctl: u16,
+        seq_num: u16,
+        ra_mac: [u8; 6],
+        ta_mac: [u8; 6],
+        expires: u32,
     }
 
     const DEFAULT_BDF_DDR_BASE: u32 = 0x4b0c_0000;
@@ -888,6 +903,8 @@ mod ipq8074_impl {
         hwsch_last_cmd_status: u8,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         pending_mgmt: Option<PendingMgmtTxEntry>,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        queued_mgmt: [Option<StagedMgmtTx>; MGMT_TX_SLOTS_PER_MAC - 1],
     }
 
     impl MacSafeState {
@@ -1007,6 +1024,8 @@ mod ipq8074_impl {
                 hwsch_last_cmd_status: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 pending_mgmt: None,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                queued_mgmt: [None; MGMT_TX_SLOTS_PER_MAC - 1],
             }
         }
     }
@@ -1680,7 +1699,12 @@ mod ipq8074_impl {
 
     #[cfg(feature = "experimental_ota_tx_1chain")]
     impl GlobalRadioState {
-        fn complete_mgmt(&mut self, mac_idx: usize, entry: PendingMgmtTxEntry, status: u8) {
+        fn complete_mgmt(
+            &mut self,
+            mac_idx: usize,
+            mut completion: OtaMgmtTxCompletion,
+            status: u8,
+        ) {
             let st = &mut self.macs[mac_idx];
             if status == 0 {
                 st.mgmt_tx_ok = st.mgmt_tx_ok.saturating_add(1);
@@ -1690,14 +1714,8 @@ mod ipq8074_impl {
 
             let next_tail = (self.mgmt_comp_tail + 1) % MGMT_TX_COMP_QUEUE_SLOTS;
             if next_tail != self.mgmt_comp_head {
-                self.mgmt_comp_q[self.mgmt_comp_tail] = OtaMgmtTxCompletion {
-                    desc_id: entry.desc_id,
-                    pdev_id: entry.pdev_id,
-                    reply_eid: entry.reply_eid,
-                    status: u32::from(status != 0),
-                    ppdu_id: entry.tx.schedule_id & 0xff,
-                    ack_rssi: 0,
-                };
+                completion.status = u32::from(status != 0);
+                self.mgmt_comp_q[self.mgmt_comp_tail] = completion;
                 self.mgmt_comp_tail = next_tail;
             }
         }
@@ -1741,7 +1759,7 @@ mod ipq8074_impl {
                 let completed = *entry;
                 st.pending_mgmt = None;
                 zero_ddr(mgmt_tlv_paddr(mac_idx), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
-                self.complete_mgmt(mac_idx, completed, status);
+                self.complete_mgmt(mac_idx, completed.completion, status);
                 status
             } else {
                 let Some(status) = self.data_tx.observe(mac_idx, event) else {
@@ -2092,8 +2110,15 @@ mod ipq8074_impl {
             if let Some(entry) = st.pending_mgmt.take() {
                 zero_ddr(mgmt_tlv_paddr(mac_idx), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
                 if entry.age_ticks < MGMT_TX_TIMEOUT_TICKS {
-                    g.complete_mgmt(mac_idx, entry, 1);
+                    g.complete_mgmt(mac_idx, entry.completion, 1);
                 }
+            }
+            let waiting = core::mem::replace(
+                &mut g.macs[mac_idx].queued_mgmt,
+                [None; MGMT_TX_SLOTS_PER_MAC - 1],
+            );
+            for frame in waiting.into_iter().flatten() {
+                g.complete_mgmt(mac_idx, frame.completion, 1);
             }
         }
     }
@@ -3026,15 +3051,28 @@ mod ipq8074_impl {
         let paddr = u64::from(paddr_lo) | (u64::from(paddr_hi) << 32);
         let capacity = MGMT_TX_SLOT_STRIDE as usize - 64;
         let source = mgmt_frame_source(paddr, frame_len, inline_bytes, capacity)?;
-        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-        let slot = unsafe {
-            let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
-            let s = usize::from(st.mgmt_tx_slot_next) % MGMT_TX_SLOTS_PER_MAC;
-            st.mgmt_tx_slot_next = ((s + 1) % MGMT_TX_SLOTS_PER_MAC) as u8;
-            s
-        };
-        let dst_paddr = MGMT_TX_MULTI_SLOT_DDR_BASE
-            + ((mac_idx * MGMT_TX_SLOTS_PER_MAC + slot) as u32) * MGMT_TX_SLOT_STRIDE;
+        // An expired command can keep its DMA slot after its host cookie
+        // has been returned. Never reuse that slot until HWSCH retires it.
+        let base = MGMT_TX_MULTI_SLOT_DDR_BASE
+            + (mac_idx * MGMT_TX_SLOTS_PER_MAC) as u32 * MGMT_TX_SLOT_STRIDE;
+        // SAFETY: only the Q6 WMI worker stages management traffic.
+        let st = unsafe { &mut (*RADIO_STATE.0.get()).macs[mac_idx] };
+        let slot = usize::from(st.mgmt_tx_slot_next);
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        let slot = (slot..slot + MGMT_TX_SLOTS_PER_MAC)
+            .map(|index| index % MGMT_TX_SLOTS_PER_MAC)
+            .find(|&index| {
+                let addr = base + index as u32 * MGMT_TX_SLOT_STRIDE;
+                let pending = st.pending_mgmt.is_some_and(|tx| tx.frame_paddr == addr);
+                let queued = st
+                    .queued_mgmt
+                    .iter()
+                    .flatten()
+                    .any(|tx| tx.frame_paddr == addr);
+                !pending && !queued
+            })?;
+        st.mgmt_tx_slot_next = ((slot + 1) % MGMT_TX_SLOTS_PER_MAC) as u8;
+        let dst_paddr = base + slot as u32 * MGMT_TX_SLOT_STRIDE;
         let mut prefix = [0u8; 36];
         let prefix_len = prefix.len().min(frame_len);
         match source {
@@ -3060,6 +3098,81 @@ mod ipq8074_impl {
         Some((dst_paddr, prefix))
     }
 
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    fn mgmt_busy(state: &GlobalRadioState, mac_idx: usize, hwsch: &HwschController) -> bool {
+        let st = &state.macs[mac_idx];
+        st.pending_mgmt.is_some()
+            || st.pending_bcn.is_some()
+            || state.data_tx.scheduled(mac_idx)
+            || hwsch.read_cmd_ring_tp(&PhysMmio, HWSCH_RING_MGMT).ok() != Some(st.hwsch_mgmt_hp)
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    fn submit_staged_mgmt(
+        mac_idx: usize,
+        frame: StagedMgmtTx,
+        protection: Option<(u16, [u8; 8])>,
+    ) -> bool {
+        let no_ack = frame.ra_mac[0] & 1 != 0;
+        let Some(schedule_id) = submit_1chain_cmd_type2_frame(
+            &mut PhysMmio,
+            mac_idx,
+            HWSCH_RING_MGMT,
+            mgmt_tlv_paddr(mac_idx),
+            frame.frame_paddr,
+            frame.frame_len,
+            frame.vdev_id,
+            false,
+            no_ack,
+            frame.frame_ctl,
+            frame.seq_num,
+            frame.ra_mac,
+            frame.ta_mac,
+            protection,
+        ) else {
+            return false;
+        };
+        let mut completion = frame.completion;
+        completion.ppdu_id = schedule_id & 0xff;
+        // SAFETY: the status ring is drained by this same Q6 worker.
+        unsafe {
+            (*RADIO_STATE.0.get()).macs[mac_idx].pending_mgmt = Some(PendingMgmtTxEntry {
+                completion,
+                frame_paddr: frame.frame_paddr,
+                tx: PendingHwschTx::new(schedule_id, !no_ack),
+                age_ticks: 0,
+            });
+        }
+        true
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    fn poll_queued_mgmt(mac_idx: usize, hwsch: &HwschController) {
+        // SAFETY: no reference to radio state escapes across submission.
+        let (frame, expired) = unsafe {
+            let state = &mut *RADIO_STATE.0.get();
+            let st = &state.macs[mac_idx];
+            let Some(frame) = st.queued_mgmt[0] else {
+                return;
+            };
+            let expired = hwsch.read_tsf1_lo(&PhysMmio).wrapping_sub(frame.expires) < 0x8000_0000
+                || (st.bcn_active && frame.vdev_id != st.bcn_vdev_id);
+            if !expired && mgmt_busy(state, mac_idx, hwsch) {
+                return;
+            }
+            let queue = &mut state.macs[mac_idx].queued_mgmt;
+            queue.rotate_left(1);
+            queue[MGMT_TX_SLOTS_PER_MAC - 2] = None;
+            (frame, expired)
+        };
+        if expired || !submit_staged_mgmt(mac_idx, frame, None) {
+            // SAFETY: the frame has been removed and has no HWSCH owner.
+            unsafe {
+                (*RADIO_STATE.0.get()).complete_mgmt(mac_idx, frame.completion, 1);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn on_mgmt_tx(
         pdev_id: u32,
@@ -3074,22 +3187,30 @@ mod ipq8074_impl {
     ) -> bool {
         let mac_idx = pdev_to_mac_idx(pdev_id);
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        {
-            // Ring 9 has one TLV chain per MAC. Keep it intact until the consumer advances.
+        let deferred = {
+            // SAFETY: command dispatch and TX polling are serialized on T0.
             let state = unsafe { &*RADIO_STATE.0.get() };
             let st = &state.macs[mac_idx];
-            let hwsch = HwschController::new(mac_idx_to_wmac(mac_idx));
-            if !st.tx_armed
-                || !m3_tx_ready(&PhysMmio, mac_idx)
-                || !st.vdev_up
-                || st.pending_mgmt.is_some()
-                || st.pending_bcn.is_some()
-                || state.data_tx.scheduled(mac_idx)
-                || hwsch.read_cmd_ring_tp(&PhysMmio, HWSCH_RING_MGMT).ok() != Some(st.hwsch_mgmt_hp)
-            {
+            if !st.tx_armed || !st.vdev_up || !m3_tx_ready(&PhysMmio, mac_idx) {
                 return false;
             }
-        }
+            let hwsch = HwschController::new(mac_idx_to_wmac(mac_idx));
+            if st.queued_mgmt[0].is_some() || mgmt_busy(state, mac_idx, &hwsch) {
+                // Reserve protected frames and their packet numbers only at submission.
+                if _pmf_peer.is_some() {
+                    return false;
+                }
+                let Some(slot) = st.queued_mgmt.iter().position(Option::is_none) else {
+                    return false;
+                };
+                let deadline = hwsch
+                    .read_tsf1_lo(&PhysMmio)
+                    .wrapping_add(beacon_period_us(st.bcn_intval_tu));
+                Some((slot, deadline))
+            } else {
+                None
+            }
+        };
         let Some((frame_paddr, prefix)) =
             stage_mgmt_tx_frame(mac_idx, paddr_lo, paddr_hi, frame_len, inline_bytes)
         else {
@@ -3104,7 +3225,6 @@ mod ipq8074_impl {
             ta_mac.copy_from_slice(&prefix[10..16]);
             let seq_ctl = u16::from_le_bytes([prefix[22], prefix[23]]);
             let seq_num = (seq_ctl >> 4) & 0x0fff;
-            let no_ack = (ra_mac[0] & 0x01) != 0;
 
             let protection = if frame_ctl & 0x4000 != 0 {
                 let Some(peer_id) = _pmf_peer else {
@@ -3124,36 +3244,35 @@ mod ipq8074_impl {
             } else {
                 None
             };
-            let mut io = PhysMmio;
-            if let Some(schedule_id) = submit_1chain_cmd_type2_frame(
-                &mut io,
-                mac_idx,
-                HWSCH_RING_MGMT,
-                mgmt_tlv_paddr(mac_idx),
+            let frame = StagedMgmtTx {
+                completion: OtaMgmtTxCompletion {
+                    desc_id,
+                    pdev_id,
+                    reply_eid,
+                    status: 0,
+                    ppdu_id: 0,
+                    ack_rssi: 0,
+                },
                 frame_paddr,
-                frame_len as u16,
-                (vdev_id & 0x0f) as u8,
-                false,
-                no_ack,
+                frame_len: frame_len as u16,
+                vdev_id: (vdev_id & 0x0f) as u8,
                 frame_ctl,
                 seq_num,
                 ra_mac,
                 ta_mac,
-                protection,
-            ) {
-                // SAFETY: Only one Ring 9 TLV chain is available per MAC on Q6 T0.
-                unsafe {
-                    (*RADIO_STATE.0.get()).macs[mac_idx].pending_mgmt = Some(PendingMgmtTxEntry {
-                        desc_id,
-                        pdev_id,
-                        reply_eid,
-                        tx: PendingHwschTx::new(schedule_id, !no_ack),
-                        age_ticks: 0,
-                    });
+                expires: deferred.map_or(0, |(_, deadline)| deadline),
+            };
+            if let Some((slot, _)) = deferred {
+                // Queue only association, reassociation, probe and authentication responses.
+                if !matches!(frame_ctl & 0x00fc, 0x10 | 0x30 | 0x50 | 0xb0) {
+                    return false;
                 }
+                // SAFETY: the WMI worker also owns queue consumption.
+                let st = unsafe { &mut (*RADIO_STATE.0.get()).macs[mac_idx] };
+                st.queued_mgmt[slot] = Some(frame);
                 return true;
             }
-            false
+            submit_staged_mgmt(mac_idx, frame, protection)
         }
         #[cfg(not(feature = "experimental_ota_tx_1chain"))]
         {
@@ -3383,7 +3502,7 @@ mod ipq8074_impl {
                                     g.macs[mac_idx].pending_mgmt = None;
                                     zero_ddr(mgmt_tlv_paddr(mac_idx), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
                                 }
-                                g.complete_mgmt(mac_idx, expired, 1);
+                                g.complete_mgmt(mac_idx, expired.completion, 1);
                             }
                         }
                     }
@@ -3428,6 +3547,7 @@ mod ipq8074_impl {
                             );
                         }
                     }
+                    poll_queued_mgmt(mac_idx, &hwsch);
                 }
 
                 mac_idx += 1;
