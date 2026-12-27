@@ -860,7 +860,9 @@ fn pdg_fes_builder_and_rxdma_htt_setup() {
 
 #[test]
 fn protected_management_tx_uses_the_client_ptk_and_mac80211_extiv() {
-    use ath11k_wcss_hw::umac_lmac_hw::build_hwsch_protected_mgmt_tx;
+    use ath11k_wcss_hw::umac_lmac_hw::{
+        build_hwsch_offloaded_mgmt_tx, build_hwsch_protected_mgmt_tx,
+    };
 
     let mut buf = [0; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
     let mut params = HwschTxFrameParams {
@@ -910,6 +912,37 @@ fn protected_management_tx_uses_the_client_ptk_and_mac80211_extiv() {
         assert_eq!(word(0x3c8) >> 31, 0);
         assert_eq!(u64::from_le_bytes(peer.tx_pn), 0x0605_0403_0202);
         assert!(build_hwsch_protected_mgmt_tx(&mut buf, &params, &mut peer, iv).is_err());
+
+        // The next management frame from mac80211 can follow many
+        // firmware-encapsulated data frames under the same PTK.
+        let mut peer = HwPeerEntry::new_open(params.ra_mac, 1, 17, 16, 0);
+        assert!(peer.apply_linux_key(cipher, 1, true, &key[..len], [0; 8]));
+        peer.tx_pn = 0x0605_0403_0202u64.to_le_bytes();
+        let first_host_iv = [1, 0, 0, 0x60, 0, 0, 0, 0];
+        let (_, staged) =
+            build_hwsch_offloaded_mgmt_tx(&mut buf, &params, &mut peer, first_host_iv).unwrap();
+        assert_eq!(staged, [2, 2, 0, 0x60, 3, 4, 5, 6]);
+        assert_eq!(&buf[0x3cc..0x3d0], &[2, 2, 3, 4]);
+        assert_eq!(&buf[0x3d0..0x3d2], &[5, 6]);
+        assert_eq!(u64::from_le_bytes(peer.tx_pn), 0x0605_0403_0203);
+        assert!(peer.apply_linux_key(cipher, 1, true, &key[..len], [0; 8]));
+        assert!(
+            build_hwsch_offloaded_mgmt_tx(&mut buf, &params, &mut peer, first_host_iv).is_err()
+        );
+
+        let next_host_iv = [2, 0, 0, 0x60, 0, 0, 0, 0];
+        let mut bad_key_id = next_host_iv;
+        bad_key_id[3] = 0x20;
+        assert!(build_hwsch_offloaded_mgmt_tx(&mut buf, &params, &mut peer, bad_key_id).is_err());
+        assert_eq!(peer.last_mgmt_host_pn, 1);
+        assert_eq!(u64::from_le_bytes(peer.tx_pn), 0x0605_0403_0203);
+        peer.tx_pn = (1u64 << 48).to_le_bytes();
+        assert!(build_hwsch_offloaded_mgmt_tx(&mut buf, &params, &mut peer, next_host_iv).is_err());
+        assert_eq!(peer.last_mgmt_host_pn, 1);
+        assert!(peer.apply_linux_key(cipher, 1, true, &[0x36; 32][..len], [0; 8]));
+        let (_, staged) =
+            build_hwsch_offloaded_mgmt_tx(&mut buf, &params, &mut peer, first_host_iv).unwrap();
+        assert_eq!(staged, first_host_iv);
     }
 
     let mut peer = HwPeerEntry::new_open(params.ra_mac, 1, 17, 16, 0);

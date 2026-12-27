@@ -2814,6 +2814,31 @@ pub fn build_hwsch_cmd_type2_tx(
     build_local_tx(out, params)
 }
 
+/// mac80211 increments its own key counter for protected management frames.
+/// Ethernet encapsulation advances the device counter without involving
+/// mac80211. Check host ordering separately, then use a fresh on-air PN
+/// for both the staged ExtIV and TXCRYPTO.
+pub fn build_hwsch_offloaded_mgmt_tx(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+    peer: &mut HwPeerEntry,
+    mut iv: [u8; 8],
+) -> Result<(HwschSchedulerCmd, [u8; 8])> {
+    let host_pn = mgmt_iv_pn(&iv);
+    let next = u64::from_le_bytes(peer.tx_pn);
+    if host_pn <= peer.last_mgmt_host_pn || next == 0 || next >= 1 << 48 {
+        return Err(HwError::InvalidTxProtection);
+    }
+    if host_pn < next {
+        let bytes = next.to_le_bytes();
+        iv[..2].copy_from_slice(&bytes[..2]);
+        iv[4..].copy_from_slice(&bytes[2..6]);
+    }
+    let cmd = build_hwsch_protected_mgmt_tx(out, params, peer, iv)?;
+    peer.last_mgmt_host_pn = host_pn;
+    Ok((cmd, iv))
+}
+
 /// mac80211 supplies the ExtIV and ath11k reserves the MIC at the end of the
 /// RAW frame. TXOLE must preserve the IV while TXCRYPTO encrypts the payload.
 pub fn build_hwsch_protected_mgmt_tx(
@@ -5199,8 +5224,10 @@ pub struct HwPeerEntry {
     pub rx_pn: [u8; 8],
     /// `+0x50..+0x57`: 64-bit RX replay detection window bitmap.
     pub rx_replay_bitmap: u64,
-    /// `+0x58..+0x7f`: Reserved hardware scratch / per-TID PN extension (padded to exact 128 bytes).
-    pub reserved: [u32; 10],
+    /// Last accepted mac80211 management ExtIV PN for this key.
+    pub last_mgmt_host_pn: u64,
+    /// Reserved hardware scratch at +0x60..+0x7f.
+    pub reserved: [u32; 8],
 }
 
 const _: () = assert!(core::mem::size_of::<HwPeerEntry>() == 128);
@@ -5241,7 +5268,8 @@ impl HwPeerEntry {
             tx_pn: [0; 8],
             rx_pn: [0; 8],
             rx_replay_bitmap: 0,
-            reserved: [0; 10],
+            last_mgmt_host_pn: 0,
+            reserved: [0; 8],
         }
     }
 
@@ -5267,7 +5295,8 @@ impl HwPeerEntry {
             tx_pn: [0; 8],
             rx_pn: [0; 8],
             rx_replay_bitmap: 0,
-            reserved: [0; 10],
+            last_mgmt_host_pn: 0,
+            reserved: [0; 8],
         }
     }
 
@@ -5379,6 +5408,7 @@ impl HwPeerEntry {
         self.tx_pn = [1, 0, 0, 0, 0, 0, 0, 0];
         self.rx_pn = [0; 8];
         self.rx_replay_bitmap = 0;
+        self.last_mgmt_host_pn = 0;
         Ok(())
     }
 }

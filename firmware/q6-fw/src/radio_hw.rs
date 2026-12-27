@@ -588,7 +588,7 @@ mod ipq8074_impl {
     };
     #[cfg(feature = "experimental_ota_tx_1chain")]
     use ath11k_wcss_hw::umac_lmac_hw::{
-        build_hwsch_cmd_type2_tx, build_hwsch_protected_mgmt_tx, drain_hwsch_aux_status_srng,
+        build_hwsch_cmd_type2_tx, build_hwsch_offloaded_mgmt_tx, drain_hwsch_aux_status_srng,
         drain_hwsch_tx_events, HwschAuxStatusEntry, HwschController, HwschSchedulerCmd,
         HwschTxEvent, HwschTxFrameParams, PendingHwschTx, TsfTimerId, TxPcuController,
         HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
@@ -1859,7 +1859,14 @@ mod ipq8074_impl {
             // SAFETY: the WMI worker owns the peer table. No other command
             // can delete this key or reserve its next PN during construction.
             let peer = unsafe { &mut super::PEER_KEYS[slot] };
-            build_hwsch_protected_mgmt_tx(&mut local_tlv, &params, peer, iv).ok()?
+            let (cmd, wire_iv) =
+                build_hwsch_offloaded_mgmt_tx(&mut local_tlv, &params, peer, iv).ok()?;
+            if wire_iv != iv {
+                // Only the private DMA slot is writable after WMI staging.
+                let offset = if frame_ctl & 0x8000 != 0 { 28 } else { 24 };
+                copy_to_ddr(frame_paddr + offset, &wire_iv);
+            }
+            cmd
         } else {
             build_hwsch_cmd_type2_tx(&mut local_tlv, &params).ok()?
         };
