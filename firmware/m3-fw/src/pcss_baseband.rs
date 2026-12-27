@@ -888,6 +888,8 @@ struct OfdmRxEngine {
     max_sym_seen: u32,
     demf_stage_irqs: u32,
     robe_sig_irqs: u32,
+    #[cfg(feature = "ota_tx_1chain")]
+    detector_sample: Option<DetectorSample>,
 }
 
 #[cfg(feature = "cck_rx")]
@@ -951,6 +953,8 @@ impl OfdmRxEngine {
             max_sym_seen: 0,
             demf_stage_irqs: 0,
             robe_sig_irqs: 0,
+            #[cfg(feature = "ota_tx_1chain")]
+            detector_sample: None,
         }
     }
 }
@@ -2597,6 +2601,8 @@ unsafe fn arm_ofdm_rx_dmac2_dmac3(chan_num: u32, is_5g: bool) {
     write_volatile(addr_of_mut!((*ofdm).sig_parsed), 0);
     write_volatile(addr_of_mut!((*ofdm).pkt_end_sent), 0);
     write_volatile(addr_of_mut!((*ofdm).ofdm_storm_streak), 0);
+    #[cfg(feature = "ota_tx_1chain")]
+    write_volatile(addr_of_mut!((*ofdm).detector_sample), None);
     write_volatile(addr_of_mut!((*ofdm).armed), 1);
 }
 
@@ -4873,6 +4879,10 @@ pub fn note_main_loop_progress() {
                     finish_ofdm_ppdu(true);
                 }
             }
+            #[cfg(feature = "ota_tx_1chain")]
+            if cck_armed && armed && !is_5g {
+                check_detector_progress(now, active || cck_streaming);
+            }
             systick::enable_irqs();
         }
         #[cfg(feature = "ota_tx_1chain")]
@@ -4880,6 +4890,58 @@ pub fn note_main_loop_progress() {
             let tx = OTA_TX_ENGINE.as_ptr();
             write_volatile(addr_of_mut!((*tx).tx_storm_streak), 0);
         }
+    }
+}
+
+#[cfg(all(feature = "cck_rx", feature = "ota_tx_1chain"))]
+#[derive(Clone, Copy)]
+struct DetectorSample {
+    tick: u32,
+    received: u32,
+    starts: u32,
+}
+
+/// DEMFRONT can leave bits 7 and 8 latched after an aborted 2.4 GHz
+/// reception. Only pulse RXTD when both demodulators have stopped making
+/// progress across multiple transmissions and the FFT window is closed.
+#[cfg(all(feature = "cck_rx", feature = "ota_tx_1chain"))]
+unsafe fn check_detector_progress(now: u32, active: bool) {
+    const SAMPLE_TICKS: u32 = 5;
+    let ofdm = OFDM_RX_ENGINE.as_ptr();
+    let tx = OTA_TX_ENGINE.as_ptr();
+    let sample = addr_of_mut!((*ofdm).detector_sample);
+    let previous = read_volatile(sample);
+    if previous.is_some_and(|last| now.wrapping_sub(last.tick) < SAMPLE_TICKS) {
+        return;
+    }
+
+    let cck_words = read_volatile(addr_of_mut!((*CCK_RX_ENGINE.as_ptr()).irq32_cnt));
+    let symbols = read_volatile(addr_of_mut!((*ofdm).demf_stage_irqs));
+    let received = cck_words.wrapping_add(symbols);
+    let starts = read_volatile(addr_of_mut!((*tx).tx_start_cnt));
+    write_volatile(
+        sample,
+        Some(DetectorSample {
+            tick: now,
+            received,
+            starts,
+        }),
+    );
+    let Some(last) = previous else {
+        return;
+    };
+    if active || received != last.received || starts.wrapping_sub(last.starts) < 2 {
+        return;
+    }
+    if read_volatile(addr_of_mut!((*tx).tx_in_flight)) == 0
+        && read_mmio(DEMFRONT_IRQ_STATUS) & 0x180 == 0x180
+        && read_mmio(RXTD_OFDM_CTRL_420) == 0
+        && read_mmio(RXTD_IRQ_STATUS) & 0x090a == 0
+    {
+        write_mmio(RXTD_SW_RST_CTRL, 1);
+        systick::dsb();
+        write_mmio(RXTD_SW_RST_CTRL, 0);
+        systick::dsb();
     }
 }
 
