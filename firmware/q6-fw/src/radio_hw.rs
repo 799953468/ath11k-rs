@@ -3407,9 +3407,45 @@ mod ipq8074_impl {
                 if armed {
                     let hwsch = HwschController::new(mac_idx_to_wmac(mac_idx));
 
+                    // Snapshot command completions first, then collect all available
+                    // exchange results before retiring those commands. A hardware
+                    // retry may have received an ACK after an earlier timeout.
+                    let (aux_hp_dw, _) = hwsch.read_aux_srng_hp_tp(&io);
+                    let hp_dw = hwsch.read_status_ring_hp(&io);
+                    if hp_dw != cur_tp && usize::from(hp_dw) < (HWSCH_STATUS_RING_DWORDS as usize) {
+                        smem::mem_barrier();
+                        // SAFETY: Status ring lives in uncached DDR `0x4b95_e000..=0x4b95_ffff`.
+                        let ring_slice = unsafe {
+                            slice::from_raw_parts(
+                                status_ring_paddr(mac_idx) as usize as *const u32,
+                                HWSCH_STATUS_RING_DWORDS as usize,
+                            )
+                        };
+                        // SAFETY: Only Q6 T0 consumes this MAC's status rings.
+                        let g = unsafe { &mut *RADIO_STATE.0.get() };
+                        let mut current_fes = g.macs[mac_idx].current_fes;
+                        let (new_tp, summary) = drain_hwsch_tx_events(
+                            ring_slice,
+                            cur_tp,
+                            hp_dw,
+                            &mut current_fes,
+                            |event| {
+                                g.process_tx_event(mac_idx, event);
+                                true
+                            },
+                        );
+                        if new_tp != cur_tp {
+                            hwsch.write_status_ring_tp(&mut io, new_tp);
+                            let st = &mut g.macs[mac_idx];
+                            st.current_fes = current_fes;
+                            st.hwsch_status_tp = new_tp;
+                            st.hwsch_fes_end =
+                                st.hwsch_fes_end.saturating_add(summary.fes_end_count);
+                        }
+                    }
+
                     // Reap primary 12-dword `HWSCH` Aux SRC SRNG (`WMAC + 0x2a3c4`, `HP=+0x2f088`,
                     // `TP=+0x2f08c`) completion entries (`WIFISCH_CMD_STATUS_E`, tag `0x0f9`).
-                    let (aux_hp_dw, _) = hwsch.read_aux_srng_hp_tp(&io);
                     if aux_hp_dw != cur_aux_tp
                         && u32::from(aux_hp_dw) < HwschController::AUX_SRNG_SIZE_DWORDS
                     {
@@ -3458,39 +3494,6 @@ mod ipq8074_impl {
                                     }
                                 }
                             }
-                        }
-                    }
-
-                    let hp_dw = hwsch.read_status_ring_hp(&io);
-                    if hp_dw != cur_tp && usize::from(hp_dw) < (HWSCH_STATUS_RING_DWORDS as usize) {
-                        smem::mem_barrier();
-                        // SAFETY: Status ring lives in uncached DDR `0x4b95_e000..=0x4b95_ffff`.
-                        let ring_slice = unsafe {
-                            slice::from_raw_parts(
-                                status_ring_paddr(mac_idx) as usize as *const u32,
-                                HWSCH_STATUS_RING_DWORDS as usize,
-                            )
-                        };
-                        // SAFETY: Only Q6 T0 consumes this MAC's status rings.
-                        let g = unsafe { &mut *RADIO_STATE.0.get() };
-                        let mut current_fes = g.macs[mac_idx].current_fes;
-                        let (new_tp, summary) = drain_hwsch_tx_events(
-                            ring_slice,
-                            cur_tp,
-                            hp_dw,
-                            &mut current_fes,
-                            |event| {
-                                g.process_tx_event(mac_idx, event);
-                                true
-                            },
-                        );
-                        if new_tp != cur_tp {
-                            hwsch.write_status_ring_tp(&mut io, new_tp);
-                            let st = &mut g.macs[mac_idx];
-                            st.current_fes = current_fes;
-                            st.hwsch_status_tp = new_tp;
-                            st.hwsch_fes_end =
-                                st.hwsch_fes_end.saturating_add(summary.fes_end_count);
                         }
                     }
 
