@@ -9,8 +9,8 @@
       1. ZERO Flash writes:
          - Stages firmware exclusively in tmpfs `/tmp/ath11k-rust-fw` and uses
            `mount --bind /tmp/ath11k-rust-fw /lib/firmware/IPQ8074`.
-         - Optional `-Set5g160MHz` modifies only `/tmp/wireless.ram` and bind-mounts it
-           over `/etc/config/wireless`. NEVER calls `uci commit`.
+         - The optional `-Set2gLegacyRates` and `-Set5g160MHz` switches bind-mount
+           a temporary wireless configuration from `/tmp/wireless.ram`.
          - Verifies `/rom/lib/firmware/IPQ8074/q6_fw.mdt` and `/overlay/upper/etc/config/wireless`
            are completely untouched before and after the run.
       2. Dual Watchdog Protection armed BEFORE any `ath11k_ahb` unbind/bind:
@@ -54,6 +54,8 @@ param(
     [int]$WatchdogTimeoutSec = 90,
 
     [switch]$Set5g160MHz,
+
+    [switch]$Set2gLegacyRates,
 
     [switch]$StageOnly,
 
@@ -448,7 +450,7 @@ cat '${RemoteWdLogFile}' 2>/dev/null || true
 }
 
 # ==============================================================================
-# RAM-Only Firmware Staging & Optional 5 GHz 160 MHz RAM Wireless Overlay
+# RAM-Only Firmware Staging and Wireless Configuration
 # ==============================================================================
 function Stage-FirmwareToTmpfs {
     Write-Step "Staging packed firmware from $LocalDistDir -> $RemoteFwStageDir (tmpfs ONLY)"
@@ -499,44 +501,57 @@ ls -la '${RemoteFwStageDir}'
     Write-Host $vRes.Output.Trim() -ForegroundColor DarkGray
 }
 
-function Enable-RamOnly5g160MHzConfig {
-    Write-Step "Applying RAM-only 5 GHz 160 MHz wireless config via $RemoteWirelessRam (NO uci commit)"
+function Enable-RamOnlyWirelessConfig {
+    Write-Step "Applying RAM wireless settings (2.4 GHz legacy rates=$Set2gLegacyRates, 5 GHz HE160=$Set5g160MHz)"
     $cmd = @"
 set -eu
 if mount | grep -q " on ${RemoteWirelessTarget} "; then
     umount '${RemoteWirelessTarget}'
 fi
-cp -a '${RemoteWirelessTarget}' '${RemoteWirelessRam}'
-# Update ONLY /tmp/wireless.ram in place (never invoke uci commit against /etc/config)
-awk '
-    /^config wifi-device / {
-        in_radio = 1
-        is_5g = 0
+tmp=`$(mktemp '${RemoteWirelessRam}.XXXXXX')
+trap 'rm -f "`$tmp"' EXIT
+# Locate each radio before editing it. UCI options may precede the band.
+awk -v legacy=$([int]$Set2gLegacyRates.IsPresent) -v wide=$([int]$Set5g160MHz.IsPresent) '
+    `$1 == "config" {
+        section = FNR
+        radio = (`$2 == "wifi-device")
     }
-    in_radio && /option band.*5g/ {
-        is_5g = 1
+    NR == FNR {
+        if (radio && `$1 == "option" && `$2 == "band") {
+            gsub(/[\047"]/, "", `$3)
+            band[section] = `$3
+        }
+        next
     }
-    in_radio && is_5g && /option htmode/ {
-        sub(/option htmode.*/, "option htmode '\''HE160'\''")
+    legacy && band[section] == "2g" {
+        if (`$1 == "option" && `$2 == "legacy_rates") {
+            next
+        }
+        if (`$1 == "option" && `$2 == "band") {
+            print
+            print "    option legacy_rates 1"
+            enabled = 1
+            next
+        }
     }
-    in_radio && is_5g && /option channel/ {
-        sub(/option channel.*/, "option channel '\''36'\''")
-    }
-    in_radio && is_5g && /option disabled/ {
-        sub(/option disabled.*/, "option disabled '\''0'\''")
-    }
-    /^config / && !/^config wifi-device / {
-        in_radio = 0
-        is_5g = 0
+    wide && band[section] == "5g" && `$1 == "option" {
+        if (`$2 == "htmode") {
+            sub(/option[[:space:]]+htmode.*/, "option htmode HE160")
+        } else if (`$2 == "channel") {
+            sub(/option[[:space:]]+channel.*/, "option channel 36")
+        } else if (`$2 == "disabled") {
+            sub(/option[[:space:]]+disabled.*/, "option disabled 0")
+        }
     }
     { print }
-' '${RemoteWirelessRam}' > '${RemoteWirelessRam}.new'
-mv '${RemoteWirelessRam}.new' '${RemoteWirelessRam}'
+    END { if (legacy && !enabled) { exit 1 } }
+' '${RemoteWirelessTarget}' '${RemoteWirelessTarget}' > "`$tmp"
+mv "`$tmp" '${RemoteWirelessRam}'
 mount --bind '${RemoteWirelessRam}' '${RemoteWirelessTarget}'
 mount | grep " on ${RemoteWirelessTarget} "
 "@
     $res = Invoke-RouterSsh -Command $cmd
-    Write-Ok "RAM-only 5 GHz HE160 bind-mount active: $($res.Output.Trim())"
+    Write-Ok "RAM wireless bind-mount active $($res.Output.Trim())"
 }
 
 # ==============================================================================
@@ -1010,8 +1025,8 @@ if (-not $BindOnly) {
 }
 
 if ($StageOnly) {
-    if ($Set5g160MHz) {
-        Enable-RamOnly5g160MHzConfig
+    if ($Set2gLegacyRates -or $Set5g160MHz) {
+        Enable-RamOnlyWirelessConfig
     }
     $flashAfterStage = Get-FlashIntegritySnapshot
     Assert-FlashUntouched -Before $flashBefore -After $flashAfterStage
@@ -1024,9 +1039,9 @@ Test-OpenWrtHardwareWatchdog
 Start-DeadMansWatchdog -TimeoutSec $WatchdogTimeoutSec
 Invoke-PetWatchdog -StageLabel "pre-stage-A"
 
-if ($Set5g160MHz) {
-    Enable-RamOnly5g160MHzConfig
-    Invoke-PetWatchdog -StageLabel "post-5g160-ram-mount"
+if ($Set2gLegacyRates -or $Set5g160MHz) {
+    Enable-RamOnlyWirelessConfig
+    Invoke-PetWatchdog -StageLabel "post-wireless-ram-mount"
 }
 
 # Stage A: Unbind + Bind-Mount + Bind
