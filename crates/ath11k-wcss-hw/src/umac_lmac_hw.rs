@@ -1663,6 +1663,8 @@ pub struct ParsedRxMgmtFrame {
     pub rssi_dbm: i32,
     /// SNR above -96 dBm noise floor (`rssi_dbm + 96`, matching `0x4b135e88`).
     pub snr_db: i32,
+    /// Legacy PHY rate from the tagged IPQ8074 RX_MSDU_START descriptor.
+    pub legacy_rate_kbps: Option<u32>,
     /// Lower 32 bits of the PPDU timestamp.
     pub tsf_l32: u32,
     /// 802.11 Frame Control field (first 2 bytes of payload).
@@ -1773,6 +1775,20 @@ pub fn parse_rxdma_local_pkt_buffer(buf: &[u8], msdu_len_hint: u16) -> Option<Pa
     parse_local_mgmt(buf, msdu_len_hint).ok()
 }
 
+fn legacy_rx_rate_kbps(info3: u32) -> Option<u32> {
+    // The hardware indexes rates by modulation and coding. CCK codes
+    // 4 through 6 carry the short-preamble variants of rates 0 through 2.
+    const OFDM: [u32; 8] = [48_000, 24_000, 12_000, 6_000, 54_000, 36_000, 18_000, 9_000];
+    const CCK: [u32; 7] = [11_000, 5_500, 2_000, 1_000, 11_000, 5_500, 2_000];
+
+    let rate = ((info3 >> 15) & 0xf) as usize;
+    match (info3 >> 8) & 0xf {
+        0 => OFDM.get(rate).copied(),
+        1 => CCK.get(rate).copied(),
+        _ => None,
+    }
+}
+
 fn parse_local_mgmt(buf: &[u8], msdu_len_hint: u16) -> core::result::Result<ParsedRxMgmtFrame, u32> {
     use rx_local_pkt_off as off;
 
@@ -1787,7 +1803,7 @@ fn parse_local_mgmt(buf: &[u8], msdu_len_hint: u16) -> core::result::Result<Pars
     let read = |offset| read_u32_le_slice(buf, offset);
     let (tag, len, _) = decode_hw_tlv_header(read(off::RX_ATTENTION));
     let tagged = tag == 0xd3;
-    let (raw_len, tsf_l32, rssi_raw) = if tagged {
+    let (raw_len, tsf_l32, rssi_raw, legacy_rate_kbps) = if tagged {
         // LOCAL_PKT on IPQ8074 carries a 4-byte tag before each descriptor.
         // The PPDU ID occupies the high half of +0x0c, including bit 31.
         if len != 12
@@ -1809,7 +1825,13 @@ fn parse_local_mgmt(buf: &[u8], msdu_len_hint: u16) -> core::result::Result<Pars
         if msdu_len < 28 || (hint != 0 && hint != msdu_len) {
             return Err(reject(3, msdu_len));
         }
-        (msdu_len, read(0x98), read(0x94) as i8)
+        let info3 = read(0x94);
+        (
+            msdu_len,
+            read(0x98),
+            info3 as i8,
+            legacy_rx_rate_kbps(info3),
+        )
     } else {
         if read(off::RX_ATTENTION_INFO1) & off::FCS_ERR_BIT != 0 {
             return Err(reject(2, hint));
@@ -1818,7 +1840,12 @@ fn parse_local_mgmt(buf: &[u8], msdu_len_hint: u16) -> core::result::Result<Pars
         if length < 24 {
             return Err(reject(3, length));
         }
-        (length, read(off::RX_MSDU_END_TSF), read(off::RX_MSDU_END_PHY_META) as i8)
+        (
+            length,
+            read(off::RX_MSDU_END_TSF),
+            read(off::RX_MSDU_END_PHY_META) as i8,
+            None,
+        )
     };
     let payload_offset = find_rxdma_mgmt_payload_offset(buf, tagged)
         .ok_or_else(|| reject(4, raw_len))?;
@@ -1854,6 +1881,7 @@ fn parse_local_mgmt(buf: &[u8], msdu_len_hint: u16) -> core::result::Result<Pars
         frame_len_no_fcs,
         rssi_dbm,
         snr_db,
+        legacy_rate_kbps,
         tsf_l32,
         frame_ctl,
         protection,

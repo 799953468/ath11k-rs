@@ -3806,7 +3806,11 @@ mod ipq8074_impl {
                                         freq_mhz: u32::from(chan_freq),
                                         rssi_dbm: info.rssi_dbm,
                                         snr_db: info.snr_db,
-                                        rate_kbps: if is_5g { 6000 } else { 1000 },
+                                        rate_kbps: info.legacy_rate_kbps.unwrap_or(if is_5g {
+                                            6000
+                                        } else {
+                                            1000
+                                        }),
                                         phy_mode: if is_5g { 0 } else { 2 },
                                         tsf_l32: info.tsf_l32,
                                         tsf_u32: 0,
@@ -5549,7 +5553,11 @@ mod ipq8074_impl {
                                     freq_mhz: u32::from(chan_freq),
                                     rssi_dbm: info.rssi_dbm,
                                     snr_db: info.snr_db,
-                                    rate_kbps: if is_5g { 6000 } else { 1000 },
+                                    rate_kbps: info.legacy_rate_kbps.unwrap_or(if is_5g {
+                                        6000
+                                    } else {
+                                        1000
+                                    }),
                                     phy_mode: if is_5g { 0 } else { 2 },
                                     tsf_l32: info.tsf_l32,
                                     tsf_u32: 0,

@@ -1584,6 +1584,30 @@ fn ipq8074_tagged_management_rx_checks_completion_and_uses_msdu_start() {
 }
 
 #[test]
+fn tagged_rx_decodes_legacy_rates_without_interpreting_ht_as_ofdm() {
+    let mut buf = tagged_mgmt_rx_buffer();
+    for (packet_type, code, kbps) in [
+        (0u32, 0u32, Some(48_000)),
+        (0, 1, Some(24_000)),
+        (0, 3, Some(6_000)),
+        (0, 4, Some(54_000)),
+        (0, 8, None),
+        (1, 0, Some(11_000)),
+        (1, 3, Some(1_000)),
+        (1, 5, Some(5_500)),
+        (1, 6, Some(2_000)),
+        (1, 7, None),
+        (2, 3, None),
+    ] {
+        let info3 = (code << 15) | (packet_type << 8) | 40;
+        buf[0x94..0x98].copy_from_slice(&info3.to_le_bytes());
+        let frame = parse_rxdma_local_pkt_buffer(&buf, 112).unwrap();
+        assert_eq!(frame.legacy_rate_kbps, kbps);
+        assert_eq!(frame.rssi_dbm, -56);
+    }
+}
+
+#[test]
 fn protected_management_rx_requires_hardware_authentication_and_the_current_ptk() {
     let sender = [2, 0, 0, 0, 0, 1];
     let mut buf = tagged_mgmt_rx_buffer();
