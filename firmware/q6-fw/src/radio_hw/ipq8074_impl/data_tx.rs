@@ -16,6 +16,8 @@ use ath11k_wcss_hw::rf_cal::SINGLE_CHAIN_0_MASK;
 use ath11k_wcss_hw::umac_lmac_hw::{HwschTxEvent, PendingHwschTx};
 use core::slice;
 
+const PM_POLL_US: u32 = 500;
+
 const _: () = assert!(super::RX_PEER_DDR_BASE + MAX_PEERS as u32 * 448 <= TCL_EXIT_BASE);
 const _: () = assert!(DATA_FRAME_BASE + FRAME_CAPACITY as u32 <= super::BCN_TMPL_DDR_BASE);
 
@@ -111,9 +113,9 @@ impl State {
 
     pub(super) fn beacon_complete(&mut self, index: usize, sent: bool) {
         if sent && self.rings.has_buffered(index as u8 + 1) {
-            // Allow a station to exit doze and clear the scheduler's PM bit.
             let hw = HwschController::new(mac_idx_to_wmac(index));
-            self.wake_at[index] = Some(hw.read_tsf1_lo(&PhysMmio).wrapping_add(3_000));
+            let delay = if index == 1 { PM_POLL_US } else { 3_000 };
+            self.wake_at[index] = Some(hw.read_tsf1_lo(&PhysMmio).wrapping_add(delay));
         }
     }
 
@@ -168,6 +170,10 @@ impl State {
                 .rings
                 .defer_filtered(&mut PhysMmio, *peer_id, (aid & 0x1fff) as u16)
             {
+                if index == 1 && self.wake_at[index].is_none() {
+                    let hw = HwschController::new(mac_idx_to_wmac(index));
+                    self.wake_at[index] = Some(hw.read_tsf1_lo(&PhysMmio).wrapping_add(PM_POLL_US));
+                }
                 self.transfer = Transfer::Idle;
                 return None;
             }
@@ -237,12 +243,24 @@ impl State {
             Transfer::Idle => {}
         }
         for (index, wake) in self.wake_at.iter_mut().enumerate() {
-            if let Some(due) = *wake {
-                let hw = HwschController::new(mac_idx_to_wmac(index));
-                if hw.read_tsf1_lo(io).wrapping_sub(due) < 0x8000_0000 {
-                    self.rings.after_beacon(index as u8 + 1);
-                    *wake = None;
-                }
+            let Some(due) = *wake else {
+                continue;
+            };
+            let hw = HwschController::new(mac_idx_to_wmac(index));
+            let now = hw.read_tsf1_lo(io);
+            if now.wrapping_sub(due) >= 0x8000_0000 {
+                continue;
+            }
+            let pdev = index as u8 + 1;
+            *wake = None;
+            if !self.rings.has_buffered(pdev) {
+                continue;
+            }
+            if index == 1 {
+                self.rings.wake_buffered(pdev, &hw.sleeping_peers(io));
+                *wake = Some(now.wrapping_add(PM_POLL_US));
+            } else {
+                self.rings.after_beacon(pdev);
             }
         }
         let Some(exit) = self.rings.front(io).copied() else {

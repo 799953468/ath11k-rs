@@ -723,8 +723,14 @@ impl ApTxRings {
 
     /// Give the scheduler another chance after the station sees its TIM bit.
     pub fn after_beacon(&mut self, pdev: u8) {
+        self.wake_buffered(pdev, &[]);
+    }
+
+    /// A filtered frame keeps its TIM bit and place in the queue while its
+    /// peer sleeps. Expired descriptors must still reach the release ring.
+    pub fn wake_buffered(&mut self, pdev: u8, sleeping: &[u16]) {
         for item in &mut self.buffered[..self.used] {
-            if item.exit.pdev_id() == pdev {
+            if item.exit.pdev_id() == pdev && !sleeping.contains(&item.peer) {
                 item.ready = true;
             }
         }

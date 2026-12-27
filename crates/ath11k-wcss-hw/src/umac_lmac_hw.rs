@@ -2066,6 +2066,7 @@ impl HwschController {
     pub const STATUS_RING_DEFAULT_DWORDS: u32 = 0x0000_0800;
     pub const STATUS_RING_DEFAULT_WATERMARK: u32 = 0x0029_0014;
     pub const SCHEDULER_CMD_BYTES: u32 = 0x0000_0028;
+    pub const PM_CACHE_ENTRIES: usize = 18;
 
     /// Create an `HwschController` for `mac`.
     pub const fn new(mac: WmacId) -> Self {
@@ -2080,6 +2081,22 @@ impl HwschController {
     /// Physical address of an `HWSCH` register at `offset`.
     pub const fn reg(&self, offset: u32) -> u32 {
         self.phys_base() + offset
+    }
+
+    /// Snapshot the power-save entries used by HWSCH for QCU filtering.
+    /// A station can leave the table entirely when it exits doze.
+    pub fn sleeping_peers(&self, io: &impl RegIo) -> [u16; Self::PM_CACHE_ENTRIES] {
+        const SW_RD_RX_PM_INFO: u32 = 0x241c;
+        const VALID: u32 = 1 << 23;
+        const PM_SETTING: u32 = 1 << 16;
+        let mut peers = [0; Self::PM_CACHE_ENTRIES];
+        for (index, peer) in peers.iter_mut().enumerate() {
+            let info = io.read32(self.reg(SW_RD_RX_PM_INFO + 4 * index as u32));
+            if info & (VALID | PM_SETTING) == (VALID | PM_SETTING) {
+                *peer = info as u16;
+            }
+        }
+        peers
     }
 
     /// Physical address pair `(word0_addr, word1_addr)` for FES command ring `ring_idx` (`0..16`).

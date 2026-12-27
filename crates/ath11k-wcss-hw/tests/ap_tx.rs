@@ -2,9 +2,10 @@ use ath11k_wcss_hw::ap_tx::{
     ApBss, ApTxPacket, ApTxRings, ApTxSchedule, TclExit, DATA_FRAME_BASE, DATA_TLV_BASE,
     FRAME_CAPACITY, FW_RELEASE_BASE, TCL_EXIT_BASE, TCL_EXIT_DWORDS,
 };
+use ath11k_wcss_hw::lmac::WmacId;
 use ath11k_wcss_hw::srng_hw::{tcl, wbm};
 use ath11k_wcss_hw::umac_lmac_hw::{
-    HwCipherType, HwPeerEntry, RegIo, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+    HwCipherType, HwPeerEntry, HwschController, RegIo, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
 };
 use std::collections::BTreeMap;
 
@@ -324,6 +325,35 @@ fn queue_sleeping_frame(bus: &mut Bus, rings: &mut ApTxRings, slot: u32, peer: u
     assert!(rings.defer_filtered(bus, peer, aid));
     assert_eq!(bus.read32(tcl::TCL2FW.r2_tp_phys()), next);
     assert_eq!(bus.read32(wbm::FW2WBM_RELEASE.r2_hp_phys()), release);
+}
+
+#[test]
+fn scheduler_power_save_snapshot_releases_only_awake_peers() {
+    let mut bus = Bus::default();
+    let mut rings = ApTxRings::new();
+    rings.init(&mut bus);
+    let hw = HwschController::new(WmacId::Wmac2);
+    queue_sleeping_frame(&mut bus, &mut rings, 0, 7, 25);
+    queue_sleeping_frame(&mut bus, &mut rings, 1, 8, 26);
+
+    // Check both ends of the cache, including a stale and an awake entry.
+    bus.write32(hw.reg(0x241c), 0x0001_0008);
+    bus.write32(hw.reg(0x2420), 0x0080_0008);
+    bus.write32(hw.reg(0x2460), 0x0185_0007);
+    rings.wake_buffered(2, &hw.sleeping_peers(&bus));
+    assert_eq!(rings.front(&bus).unwrap().words[1], 2 << 11 | 4 << 8);
+    assert!(rings.finish(&mut bus, true, 8));
+    assert!(rings.front(&bus).is_none());
+    assert!(rings.has_buffered(2));
+
+    bus.write32(hw.reg(0x2460), 0);
+    rings.wake_buffered(1, &hw.sleeping_peers(&bus));
+    assert!(rings.front(&bus).is_none());
+    rings.wake_buffered(2, &hw.sleeping_peers(&bus));
+    assert_eq!(rings.front(&bus).unwrap().words[1], 1 << 11 | 4 << 8);
+    assert!(rings.finish(&mut bus, true, 7));
+    assert!(!rings.has_buffered(2));
+    assert!(rings.front(&bus).is_none());
 }
 
 #[test]
