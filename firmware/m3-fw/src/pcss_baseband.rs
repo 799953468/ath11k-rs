@@ -346,9 +346,12 @@ pub const ROBE_MU_CFG_58: u32 = ROBE_BASE + 0x0058;
 pub const ROBE_CFG_0: u32 = ROBE_BASE + 0x00B8;
 /// `ROBE + 0x0BC`: ROBE global active configuration 1 (`0x0000_0000` on PHYON, `0x2DAD6`).
 pub const ROBE_CFG_1: u32 = ROBE_BASE + 0x00BC;
-/// `ROBE + 0x0C0`: ROBE hardware PPDU completion status (`[31:16]` = HW PPDU counter, `m3_fw.elf 0x1EE50`).
+/// CRC monitor. The upper half counts MPDUs passing FCS, bit 0 indicates an active MPDU.
 #[allow(dead_code)]
 pub const ROBE_PPDU_CNT_STAT: u32 = ROBE_BASE + 0x00C0;
+/// The upper half counts all completed MPDU checks, including FCS failures.
+#[cfg(feature = "cck_rx")]
+const ROBE_MPDU_CHK_STAT: u32 = ROBE_BASE + 0x00C4;
 /// `ROBE + 0x0F8`: PHY -> MAC AMPI RX TLV FIFO port (`m3_fw.elf 0x1DEC0`, `0x2DE2C`).
 #[allow(dead_code)]
 pub const ROBE_AMPI_TLV_FIFO: u32 = ROBE_BASE + 0x00F8;
@@ -790,17 +793,19 @@ struct OfdmRxEngine {
     // RXTD DMA channels 0/1 are independent of the CCK channels 4..7.
     d1_capture: [PcssDmacDesc; 4],
     d1_schedule: [PcssDmacDesc; 3],
+    last_data_symbol: u32,
+    crc_checked_at_signal: u32,
     rxtd_measurement: [u32; 16],
     rxtd_schedule: [u32; 22],
     /// DEMFRONT preamble capture, selected by the descriptor index at +0x4614.
     /// Coupled mode drains PHYA1 before PHYA0 and raises one completion per pair.
     d2_desc_ch1: [PcssDmacDesc; 2],
     /// Each channel 2 burst delivers one bank and its W1C writes. The next
-    /// software trigger selects the next bank, then repeats the L-SIG bank.
+    /// software trigger selects the next bank, then repeats the third bank for data.
     d2_banks: [[PcssDmacDesc; 4]; 3],
     demf_tones: [[u32; 46]; 3],
-    d2_ctrl: [[PcssDmacDesc; 3]; 3],
-    demf_ctrl: [[u32; 54]; 3],
+    d2_ctrl: [[PcssDmacDesc; 3]; 5],
+    demf_ctrl: [[u32; 54]; 5],
     demf_secondary_ctrl: [u32; 2],
     /// DMAC3 ch 0 loads the L-SIG decoder, then acknowledges ROBE2 bit 5.
     d3_desc_ch0: [PcssDmacDesc; 2],
@@ -891,13 +896,15 @@ impl OfdmRxEngine {
         Self {
             d1_capture: [PcssDmacDesc::zeroed(); 4],
             d1_schedule: [PcssDmacDesc::zeroed(); 3],
+            last_data_symbol: 0,
+            crc_checked_at_signal: 0,
             rxtd_measurement: [0; 16],
             rxtd_schedule: [0; 22],
             d2_desc_ch1: [PcssDmacDesc::zeroed(); 2],
             d2_banks: [[PcssDmacDesc::zeroed(); 4]; 3],
             demf_tones: [[0; 46]; 3],
-            d2_ctrl: [[PcssDmacDesc::zeroed(); 3]; 3],
-            demf_ctrl: [[0; 54]; 3],
+            d2_ctrl: [[PcssDmacDesc::zeroed(); 3]; 5],
+            demf_ctrl: [[0; 54]; 5],
             demf_secondary_ctrl: [0; 2],
             d3_desc_ch0: [PcssDmacDesc::zeroed(); 2],
             d3_desc_ch1: [PcssDmacDesc::zeroed(); 2],
@@ -1806,12 +1813,49 @@ fn prepare_demf_control(words: &mut [u32; 54], is_5g: bool, sym_stage: usize, ch
         patch(0x248, 0xFFFF_0000, 0x0003_0000);
     }
 }
+/// Select the first payload tone map while the first data symbol is still
+/// in flight. DMAC3 has already copied SIGNAL by the second FFT interrupt.
+#[cfg(feature = "cck_rx")]
+unsafe fn prepare_legacy_data(ofdm: *mut OfdmRxEngine) {
+    let rate = read_volatile(addr_of_mut!((*ofdm).lsig_capture[0])) & 0xf;
+    let modulation = 3 - (rate & 3);
+    let bpsk = rate == 11;
+    let tones = addr_of_mut!((*ofdm).demf_tones[2]);
+    write_volatile(addr_of_mut!((*tones)[1]), 1);
+    write_volatile(
+        addr_of_mut!((*tones)[10]),
+        if bpsk { 0x000b_0302 } else { 0x0302 },
+    );
+    write_volatile(addr_of_mut!((*tones)[16]), modulation << 8);
+    let ctrl = addr_of_mut!((*ofdm).demf_ctrl[3]);
+    // M3 0x3e644 stages BPSK separately while checking for a mixed preamble.
+    write_volatile(
+        addr_of_mut!((*ctrl)[(0x188 - 0x178) / 4]),
+        if bpsk { 0x0001_0100 } else { 0x100 },
+    );
+    write_volatile(
+        addr_of_mut!((*ctrl)[(0x238 - 0x178) / 4]),
+        if bpsk { 0x0604_0100 } else { 0x0604_0000 },
+    );
+    write_volatile(
+        addr_of_mut!((*ctrl)[(0x23c - 0x178) / 4]),
+        if bpsk { 7 } else { 6 },
+    );
+    write_volatile(
+        addr_of_mut!((*ctrl)[(0x240 - 0x178) / 4]),
+        if bpsk { 0x101 } else { 0x100 },
+    );
+    write_volatile(
+        addr_of_mut!((*ctrl)[(0x244 - 0x178) / 4]),
+        if bpsk { 0x0130_0100 } else { 0x0030_0000 },
+    );
+}
 
-/// Stage 0 resets the channel cursors. A software trigger advances both
-/// channels together. Keep the L-SIG image available for the FFT callback.
+/// Coupled PHYs mirror the payload controls directly. The 2.4 GHz DMA
+/// chain includes distinct images for the first and subsequent data symbols.
 #[cfg(feature = "cck_rx")]
 unsafe fn write_demf_sym_cfg_mmio(ofdm: *mut OfdmRxEngine, coupled: bool, sym_stage: u32) {
-    if sym_stage == 3 {
+    if sym_stage == 3 && read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0 {
         let write_data = |offset: u32, clear_mask: u32, set_val: u32| {
             let idx = ((offset - 0x178) / 4) as usize;
             let word = read_volatile(addr_of_mut!((*ofdm).demf_ctrl[2][idx]));
@@ -1847,8 +1891,8 @@ unsafe fn write_demf_sym_cfg_mmio(ofdm: *mut OfdmRxEngine, coupled: bool, sym_st
 }
 
 /// Arm the RXTD hardware trigger (stock 0x1dbf6..0x1dd36, 0x49c78).
-/// Channel 0 captures the timing and gain samples, then acknowledges RXTD.
-/// Channel 1 advances the timing block after its initial window transfer.
+/// In 2.4 GHz mode only channel 1 can acknowledge SYM_EVENT. Clearing
+/// it on capture lets RXTD request a new FFT before the schedule is ready.
 #[cfg(feature = "cck_rx")]
 unsafe fn arm_ofdm_timing(ofdm: *mut OfdmRxEngine, is_5g: bool) {
     let capture = addr_of_mut!((*ofdm).d1_capture);
@@ -1857,7 +1901,7 @@ unsafe fn arm_ofdm_timing(ofdm: *mut OfdmRxEngine, is_5g: bool) {
         (0x0041_020b, RXTD_OFDM_DET_CFO_450, samples),
         (0x0030_0209, RXTD_BASE + 0x438, samples + 32),
         (0x0010_0209, PHYRF_TS_5C10, samples + 56),
-        (0x0010_061d, 0x10, RXTD_IRQ_STATUS),
+        (0x0010_061d, if is_5g { 0x10 } else { 0 }, RXTD_IRQ_STATUS),
     ];
     for (index, (ctrl, src_lo, dst_lo)) in script.into_iter().enumerate() {
         write_volatile(
@@ -2450,12 +2494,25 @@ unsafe fn arm_ofdm_rx_dmac2_dmac3(chan_num: u32, is_5g: bool) {
     for (index, word) in initial.iter_mut().enumerate() {
         *word = read_mmio(DEMFRONT_SYM_CTRL_178 + (index as u32) * 4);
     }
-    for stage in 0..3 {
+    // 2.4 GHz advances LTF1 -> LTF2 -> SIGNAL -> first data -> data.
+    let last = if is_5g { 2 } else { 4 };
+    for stage in 0..=last {
         let mut words = initial;
-        prepare_demf_control(&mut words, is_5g, stage, profile);
+        prepare_demf_control(&mut words, is_5g, stage.min(2), profile);
+        if stage >= 3 {
+            words[(0x188 - 0x178) / 4] = 0x100;
+            words[(0x18c - 0x178) / 4] = 0;
+            words[(0x1b0 - 0x178) / 4] |= 0x0001_0000;
+            words[(0x220 - 0x178) / 4] &= !0xff;
+            words[(0x238 - 0x178) / 4] = 0x0604_0000;
+            words[(0x23c - 0x178) / 4] = 6;
+            words[(0x240 - 0x178) / 4] = 0;
+            words[(0x244 - 0x178) / 4] = 0x0030_0000;
+            words[(0x248 - 0x178) / 4] &= !0xff00;
+        }
         write_volatile(addr_of_mut!((*ofdm).demf_ctrl[stage]), words);
         let links = addr_of_mut!((*ofdm).d2_ctrl[stage]);
-        let next = addr_of_mut!((*ofdm).d2_ctrl[(stage + 1).min(2)][0]) as u32;
+        let next = addr_of_mut!((*ofdm).d2_ctrl[(stage + 1).min(last)][0]) as u32;
         let copy = PcssDmacDesc {
             ctrl: 0x01B0_0A09,
             src_lo: addr_of_mut!((*ofdm).demf_ctrl[stage]) as u32,
@@ -2676,6 +2733,26 @@ unsafe fn handle_ofdm_sig_decoded() {
     write_volatile(addr_of_mut!((*ofdm).last_lsig), lsig);
     write_volatile(addr_of_mut!((*ofdm).last_psdu_len), psdu_len);
 
+    // Stock M3 0x1aad4 and 0x43570 use the low three RATE bits to
+    // select the coded bits per subcarrier and the BCC rate.
+    let is_5g = read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0;
+    if !is_5g {
+        write_volatile(addr_of_mut!((*ofdm).last_data_symbol), num_syms + 2);
+        write_volatile(
+            addr_of_mut!((*ofdm).crc_checked_at_signal),
+            read_mmio(ROBE_MPDU_CHK_STAT) >> 16,
+        );
+        let bits = [6u32, 4, 2, 1][lut_idx & 3];
+        let code = [1u32, 0, 0, 0, 2, 2, 2, 2][lut_idx];
+        write_volatile(
+            addr_of_mut!((*ofdm).robe4_cfg_words[1]),
+            0x1001_0100 | (lsig & 15),
+        );
+        write_volatile(
+            addr_of_mut!((*ofdm).robe4_cfg_words[2]),
+            (bits << 16) | (code << 8) | 3,
+        );
+    }
     // 0x4851c writes the local DMA source. The read-side descriptor may
     // still be active when the SIGNAL completion is dispatched.
     write_volatile(
@@ -2686,21 +2763,25 @@ unsafe fn handle_ofdm_sig_decoded() {
     latch_legacy_psdu_length(psdu_len);
     let coupled =
         read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0 && crate::pcss_ipc::is_coupled_secondary();
-    let agc0 = read_volatile(addr_of_mut!((*ofdm).saved_rxtd_agc0));
-    let agc1 = read_volatile(addr_of_mut!((*ofdm).saved_rxtd_agc1));
-    write_mmio(RXTD_FFT_COMMIT_38, 0);
-    write_mmio(RXTD_AGC_SNAP0, agc0);
-    write_mmio(RXTD_AGC_SNAP1, agc1);
-    if coupled {
-        write_mmio(RXTD_AGC_SNAP0 + COUPLED_PHY_STRIDE, agc0);
-        write_mmio(RXTD_AGC_SNAP1 + COUPLED_PHY_STRIDE, agc1);
+    if is_5g {
+        let agc0 = read_volatile(addr_of_mut!((*ofdm).saved_rxtd_agc0));
+        let agc1 = read_volatile(addr_of_mut!((*ofdm).saved_rxtd_agc1));
+        write_mmio(RXTD_FFT_COMMIT_38, 0);
+        write_mmio(RXTD_AGC_SNAP0, agc0);
+        write_mmio(RXTD_AGC_SNAP1, agc1);
+        if coupled {
+            write_mmio(RXTD_AGC_SNAP0 + COUPLED_PHY_STRIDE, agc0);
+            write_mmio(RXTD_AGC_SNAP1 + COUPLED_PHY_STRIDE, agc1);
+        }
+        // Release the initial RXTD window once SIGNAL has completed. Channel 1
+        // would otherwise reassert it on every following symbol (0x486ea).
+        let fft_gate = addr_of_mut!((*ofdm).rxtd_schedule[20]);
+        write_volatile(fft_gate, read_volatile(fft_gate) & !0x0001_0000);
     }
-    // Release the initial RXTD window once SIGNAL has completed. Channel 1
-    // would otherwise reassert it on every following symbol (0x486ea).
-    let fft_gate = addr_of_mut!((*ofdm).rxtd_schedule[20]);
-    write_volatile(fft_gate, read_volatile(fft_gate) & !0x0001_0000);
     write_mmio(ROBE2_IRQ_STATUS, 8);
-    write_demf_sym_cfg_mmio(ofdm, coupled, 3);
+    if is_5g {
+        write_demf_sym_cfg_mmio(ofdm, coupled, 3);
+    }
     write_volatile(addr_of_mut!((*ofdm).payload_queued), 1);
     start_robe_payload(ofdm);
 
@@ -2730,7 +2811,29 @@ unsafe fn handle_ofdm_sig_decoded() {
         let robe_c0_hi16 = (read_mmio(ROBE_PPDU_CNT_STAT) >> 16) & 0xFFFF;
         crate::pcss_ipc::update_cck_detail_xray_pdmem(lsig, robe_c0_hi16, psdu_len);
     }
-    publish_cck_xray(true);
+    if is_5g {
+        publish_cck_xray(true);
+    }
+}
+
+/// RXTD can stop at the last FFT without generating a separate ROBE EOP.
+/// Accept only a single completed CRC check for the active legacy payload.
+#[cfg(feature = "cck_rx")]
+unsafe fn legacy_data_done(ofdm: *mut OfdmRxEngine) -> bool {
+    let before = read_volatile(addr_of_mut!((*ofdm).crc_checked_at_signal));
+    let start = read_mmio(PHYRF_TS_5C10);
+    // Bound the drain below one OFDM symbol even if the PHY clock stalls.
+    const CRC_DRAIN_TICKS: u32 = 0x400;
+    for _ in 0..80 {
+        let checked = read_mmio(ROBE_MPDU_CHK_STAT) >> 16;
+        if (checked.wrapping_sub(before) & 0xffff) == 1 && read_mmio(ROBE_PPDU_CNT_STAT) & 1 == 0 {
+            return true;
+        }
+        if read_mmio(PHYRF_TS_5C10).wrapping_sub(start) >= CRC_DRAIN_TICKS {
+            break;
+        }
+    }
+    false
 }
 
 /// A fresh RXTD detection can preempt the previous ROBE end interrupt.
@@ -3395,8 +3498,12 @@ pub fn arm_cck_rx_after_vdev_up(chan_num: u32) {
     ];
     let mut idx: usize = 0;
     while idx < ofdm_irqs.len() {
-        Nvic::clear_pending_irq(ofdm_irqs[idx]);
-        Nvic::enable_irq(ofdm_irqs[idx]);
+        let irq = ofdm_irqs[idx];
+        // Only the coupled path uses DEMFRONT's manual window advance.
+        if !is_2g || !matches!(irq, NVIC_IRQ_DEMF_SYM4 | NVIC_IRQ_DEMF_SYM5) {
+            Nvic::clear_pending_irq(irq);
+            Nvic::enable_irq(irq);
+        }
         idx += 1;
     }
     publish_cck_xray(true);
@@ -4787,6 +4894,14 @@ unsafe fn prepare_ofdm_training(ofdm: *mut OfdmRxEngine, coupled: bool) {
     write_volatile(addr_of_mut!((*ofdm).ofdm_active), 1);
     write_volatile(addr_of_mut!((*ofdm).sym_cnt), 0);
     write_volatile(addr_of_mut!((*ofdm).sig_parsed), 0);
+    if read_volatile(addr_of_mut!((*ofdm).is_5g)) == 0 {
+        // Restore SIGNAL's BPSK settings before either DMA engine runs.
+        write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[1]), 0x1001_010b);
+        write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[2]), 0x0001_0003);
+        write_volatile(addr_of_mut!((*ofdm).demf_tones[2][1]), 0);
+        write_volatile(addr_of_mut!((*ofdm).demf_tones[2][10]), 0x000b_0302);
+        write_volatile(addr_of_mut!((*ofdm).demf_tones[2][16]), 0);
+    }
     write_volatile(addr_of_mut!((*ofdm).pkt_end_sent), 0);
     write_volatile(addr_of_mut!((*ofdm).lsig_capture[0]), 0);
     write_volatile(addr_of_mut!((*ofdm).lsig_capture[1]), 0);
@@ -5120,6 +5235,9 @@ pub fn handle_rxtd_dfs_irq(irq_num: u32) {
                     (bw_hi16 << 16) | (ts_raw.wrapping_add(0x1c80) & 0xffff),
                 );
                 write_volatile(addr_of_mut!((*timing)[2]), sched);
+                if !is_5g {
+                    write_volatile(addr_of_mut!((*timing)[13]), 0);
+                }
                 write_volatile(addr_of_mut!((*timing)[15]), sfo as u32);
                 write_volatile(addr_of_mut!((*timing)[18]), (t418 & 0xffff_0000) | 0x28);
                 write_volatile(addr_of_mut!((*timing)[20]), 0x0001_0000 | fft_start);
@@ -5154,7 +5272,9 @@ pub fn handle_rxtd_dfs_irq(irq_num: u32) {
                     crate::pcss_ipc::update_cck_detail_xray_pdmem(w50, demf_mask, w54_lo);
                 }
                 let _tripped = bump_ofdm_irq_and_check_storm(ofdm);
-                publish_cck_xray(true);
+                if is_5g {
+                    publish_cck_xray(true);
+                }
             } else {
                 write_mmio(RXTD_IRQ_STATUS, 0x0000_0008);
             }
@@ -5175,7 +5295,7 @@ pub fn handle_rxtd_dfs_irq(irq_num: u32) {
 
     #[cfg(feature = "cck_rx")]
     if irq_num == NVIC_IRQ_RXTD_OFDM_SYM {
-        // The first timing capture advances the next symbol by 0x600 (0x4b9f8).
+        // DMAC1 advances the FFT window once per symbol.
         let (rxtd_cnt, demf_cnt, robe_cnt) = unsafe {
             let raw_demf = read_mmio(DEMFRONT_IRQ_STATUS);
             let raw_robe2 = read_mmio(ROBE2_IRQ_STATUS);
@@ -5190,18 +5310,29 @@ pub fn handle_rxtd_dfs_irq(irq_num: u32) {
                 write_volatile(addr_of_mut!((*ofdm).irq_seen_mask), seen);
                 let timing = addr_of_mut!((*ofdm).rxtd_schedule[0]);
                 let current = read_volatile(timing);
-                let step = if read_volatile(addr_of_mut!((*ofdm).sym_cnt)) < 2 {
+                let is_5g = read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0;
+                let step = if is_5g && read_volatile(addr_of_mut!((*ofdm).sym_cnt)) < 2 {
                     0x600
                 } else {
                     0x780
                 };
+                if !is_5g {
+                    // The initial window spans the first data symbol (M3 0x486ea).
+                    let start = read_volatile(addr_of_mut!((*ofdm).fft_start_ts));
+                    if (current & 0xffff) != (start.wrapping_sub(0x600) & 0xffff) {
+                        write_volatile(addr_of_mut!((*ofdm).rxtd_schedule[13]), 0x100);
+                        write_volatile(addr_of_mut!((*ofdm).rxtd_schedule[20]), start);
+                    }
+                }
                 write_volatile(
                     timing,
                     (current & 0xffff_0000) | (current.wrapping_add(step) & 0xffff),
                 );
                 dmac1_trigger_channel(1);
                 let _tripped = bump_ofdm_irq_and_check_storm(ofdm);
-                publish_cck_xray(true);
+                if is_5g {
+                    publish_cck_xray(true);
+                }
             }
             let cnt = read_volatile(addr_of_mut!((*st).rxtd_irqs)).wrapping_add(1);
             write_volatile(addr_of_mut!((*st).rxtd_irqs), cnt);
@@ -5245,7 +5376,10 @@ pub fn handle_rxtd_dfs_irq(irq_num: u32) {
                     protect_mask |= 0x0000_090Au32;
                 }
                 if ofdm_armed {
-                    protect_mask |= 0x0000_080Au32;
+                    protect_mask |= 0x0000_080A;
+                    if read_volatile(addr_of_mut!((*OFDM_RX_ENGINE.as_ptr()).is_5g)) == 0 {
+                        protect_mask |= 0x10;
+                    }
                 }
                 raw & !protect_mask
             };
@@ -5500,6 +5634,13 @@ pub fn handle_demfront_irq(irq_num: u32) {
                             write_mmio(ROBE2_CFG_2298, r2 | 0x0000_007Fu32);
                             write_mmio(ROBE4_SIG_CTRL_4020, 1);
                             dmac_trigger_channel(PCSS_DMAC3_BASE, 0);
+                        } else if !is_5g {
+                            if sym == 2 {
+                                prepare_legacy_data(ofdm);
+                            } else if sym == 3 {
+                                write_volatile(addr_of_mut!((*ofdm).demf_tones[2][1]), 0);
+                                write_volatile(addr_of_mut!((*ofdm).demf_tones[2][10]), 0x0302);
+                            }
                         }
                         // The first completion schedules L-SIG. Leave any new completion
                         // pending while the handler programs the next bank.
@@ -5510,6 +5651,14 @@ pub fn handle_demfront_irq(irq_num: u32) {
                         let post_robe2 = read_mmio(ROBE2_IRQ_STATUS);
                         if post_robe2 != 0 {
                             crate::pcss_ipc::update_ofdm_raw_status_xray_pdmem(0, post_robe2);
+                        }
+                        if !is_5g
+                            && sig_parsed != 0
+                            && sym > 4
+                            && sym == read_volatile(addr_of_mut!((*ofdm).last_data_symbol))
+                            && legacy_data_done(ofdm)
+                        {
+                            finish_ofdm_ppdu(false);
                         }
                     }
                 } else if is_irq60_61 {
@@ -5535,7 +5684,9 @@ pub fn handle_demfront_irq(irq_num: u32) {
                     systick::dsb();
                     Nvic::clear_pending_irq(irq_num);
                 }
-                publish_cck_xray(true);
+                if is_5g {
+                    publish_cck_xray(true);
+                }
             } else {
                 if coupled {
                     write_mmio(DEMFRONT_IRQ_CLEAR, u32::MAX);
@@ -5732,7 +5883,9 @@ pub fn handle_robe_irq(irq_num: u32) {
                     let seen = read_volatile(addr_of_mut!((*ofdm).irq_seen_mask)) | 0x40;
                     write_volatile(addr_of_mut!((*ofdm).irq_seen_mask), seen);
                     let _tripped = bump_ofdm_irq_and_check_storm(ofdm);
-                    publish_cck_xray(true);
+                    if read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0 {
+                        publish_cck_xray(true);
+                    }
                 }
                 0x0000_0020u32
             } else {
