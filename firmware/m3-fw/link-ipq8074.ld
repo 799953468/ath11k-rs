@@ -72,7 +72,9 @@ SECTIONS
         __erodata = .;
     } > SRAM
 
-    .data : ALIGN(4)
+    ASSERT(. <= 0x0000B220, "IPQ8074 .text + .rodata exceeds pinned .data base 0xB220")
+
+    .data 0x0000B220 : ALIGN(8)
     {
         __sdata = .;
         *(.data .data.*)

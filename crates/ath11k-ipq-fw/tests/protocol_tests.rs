@@ -973,3 +973,636 @@ fn qmi_ftm_mode_and_out_of_order_bdf_rejection() {
     fw.process_qmi_request(&off_req).expect("exit ftm");
     assert_eq!(fw.boot_stage(), BootStage::QmiReady);
 }
+
+#[test]
+fn linux_key_install_accepts_pmf_igtk_slots_4_and_5_only_for_bip_group() {
+    use ath11k_ipq_fw::wmi::parse_linux_key_install;
+
+    let mut cmd = [0u8; 124];
+    cmd[..4].copy_from_slice(&0x0060_0064u32.to_le_bytes());
+    cmd[4] = 1; // vdev_id
+    cmd[8..14].copy_from_slice(&[2, 0x80, 0x74, 0x52, 0x55, 0x55]);
+    cmd[16] = 4; // key_idx = 4 (IGTK)
+    cmd[20] = 1; // group
+    cmd[24] = 7; // WMI_CIPHER_AES_CMAC
+    cmd[84] = 16; // key_len
+    cmd[104..108].copy_from_slice(&0x0011_0010u32.to_le_bytes());
+    cmd[108..].fill(0x5a);
+
+    let igtk4 = parse_linux_key_install(&cmd).expect("IGTK slot 4 BIP-CMAC");
+    assert!(!igtk4.pairwise);
+    assert_eq!(igtk4.key_idx, 4);
+    assert_eq!(igtk4.cipher, 7);
+    assert_eq!(igtk4.key, &[0x5a; 16]);
+
+    // Slot 5 with BIP-GMAC (10)
+    cmd[16] = 5;
+    cmd[24] = 10;
+    assert_eq!(parse_linux_key_install(&cmd).unwrap().key_idx, 5);
+
+    // Slot 4/5 delete (cipher=0) is allowed for group
+    cmd[24] = 0;
+    assert!(parse_linux_key_install(&cmd).unwrap().key.is_empty());
+
+    // Pairwise on slot 4/5 must be rejected
+    cmd[20] = 0;
+    cmd[24] = 7;
+    assert!(parse_linux_key_install(&cmd).is_none());
+
+    // Non-BIP cipher (CCMP=4) on slot 4/5 must be rejected
+    cmd[20] = 1;
+    cmd[24] = 4;
+    assert!(parse_linux_key_install(&cmd).is_none());
+
+    // Slot 6 must always be rejected
+    cmd[16] = 6;
+    cmd[24] = 7;
+    assert!(parse_linux_key_install(&cmd).is_none());
+}
+
+#[test]
+fn linux_peer_assoc_full_parses_rates_ht_vht_he_and_capabilities() {
+    use ath11k_ipq_fw::wmi::{
+        linux_peer_flags, parse_linux_peer_assoc_full, LEGACY_2G_RATE_ALL_MASK,
+        LEGACY_2G_RATE_OFDM_MASK,
+    };
+
+    // Build a full 160-byte fixed struct + legacy rates + HT MCS + VHT rate set + HE rate set.
+    let mut tlvs = Vec::new();
+    tlvs.extend_from_slice(&((0x0065u32 << 16) | 160).to_le_bytes());
+    let mut fixed = [0u8; 160];
+    fixed[0..6].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+    fixed[8..12].copy_from_slice(&1u32.to_le_bytes()); // vdev_id = 1
+    fixed[12..16].copy_from_slice(&1u32.to_le_bytes()); // new_assoc = 1
+    fixed[16..20].copy_from_slice(&7u32.to_le_bytes()); // aid = 7
+    let flags = linux_peer_flags::QOS
+        | linux_peer_flags::NEED_PTK_4_WAY
+        | linux_peer_flags::HT
+        | linux_peer_flags::BW_40MHZ
+        | linux_peer_flags::HE
+        | linux_peer_flags::PMF;
+    fixed[20..24].copy_from_slice(&flags.to_le_bytes());
+    fixed[24..28].copy_from_slice(&0x0421u32.to_le_bytes()); // peer_caps (short preamble + short slot)
+    fixed[28..32].copy_from_slice(&10u32.to_le_bytes()); // listen_intval
+    fixed[32..36].copy_from_slice(&0x01efu32.to_le_bytes()); // ht_caps
+    fixed[36..40].copy_from_slice(&65535u32.to_le_bytes()); // max_mpdu
+    fixed[40..44].copy_from_slice(&5u32.to_le_bytes()); // mpdu_density
+    fixed[48..52].copy_from_slice(&2u32.to_le_bytes()); // nss = 2
+    fixed[56..60].copy_from_slice(&17u32.to_le_bytes()); // phymode = 11AX_HE40
+    fixed[68..72].copy_from_slice(&12u32.to_le_bytes()); // num_legacy_rates
+    fixed[72..76].copy_from_slice(&8u32.to_le_bytes()); // num_ht_rates
+    fixed[120..124].copy_from_slice(&0x1234_5678u32.to_le_bytes()); // he_cap_info
+    fixed[124..128].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // he_ops
+    fixed[128..132].copy_from_slice(&0x0000_2002u32.to_le_bytes()); // he_cap_phy[0]
+    fixed[144..148].copy_from_slice(&0xabcd_0001u32.to_le_bytes()); // he_cap_info_ext
+    fixed[152..156].copy_from_slice(&6000u32.to_le_bytes()); // min_data_rate
+    tlvs.extend_from_slice(&fixed);
+
+    // TLV 2: legacy rates (all 12 11b/11g rates in 500 kbps units, with basic-rate bit 0x80 on 1/6/12/24M)
+    let legacy = [
+        2u8 | 0x80,
+        4,
+        11,
+        22,
+        12 | 0x80,
+        18,
+        24 | 0x80,
+        36,
+        48 | 0x80,
+        72,
+        96,
+        108,
+    ];
+    tlvs.extend_from_slice(&((0x0011u32 << 16) | 12).to_le_bytes());
+    tlvs.extend_from_slice(&legacy);
+
+    // TLV 3: HT MCS 0..7
+    tlvs.extend_from_slice(&((0x0011u32 << 16) | 8).to_le_bytes());
+    tlvs.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
+
+    // TLV 4: VHT_RATE_SET (0x0066, len=20)
+    tlvs.extend_from_slice(&((0x0066u32 << 16) | 20).to_le_bytes());
+    tlvs.extend_from_slice(&0u32.to_le_bytes());
+    tlvs.extend_from_slice(&0xfffau32.to_le_bytes()); // rx_mcs_set
+    tlvs.extend_from_slice(&0u32.to_le_bytes());
+    tlvs.extend_from_slice(&0xfffau32.to_le_bytes()); // tx_mcs_set
+    tlvs.extend_from_slice(&0u32.to_le_bytes());
+
+    // TLV 5: ARRAY_STRUCT (0x0012) containing 1x HE_RATE_SET (0x0285, len=8)
+    tlvs.extend_from_slice(&((0x0012u32 << 16) | 12).to_le_bytes());
+    tlvs.extend_from_slice(&((0x0285u32 << 16) | 8).to_le_bytes());
+    tlvs.extend_from_slice(&0xffaau32.to_le_bytes()); // rx_mcs_80
+    tlvs.extend_from_slice(&0xffaau32.to_le_bytes()); // tx_mcs_80
+
+    let full = parse_linux_peer_assoc_full(&tlvs).expect("full peer assoc");
+    assert_eq!(full.assoc.vdev_id, 1);
+    assert_eq!(full.assoc.aid, 7);
+    assert!(full.assoc.pmf && full.assoc.needs_ptk);
+    assert_eq!(full.caps.nss, 2);
+    assert_eq!(full.caps.bw_mhz, 40);
+    assert_eq!(full.caps.listen_intval, 10);
+    assert_eq!(full.caps.ht_caps, 0x01ef);
+    assert_eq!(full.caps.max_mpdu, 65535);
+    assert_eq!(full.caps.mpdu_density, 5);
+    assert_eq!(full.caps.legacy_rates_mask, LEGACY_2G_RATE_ALL_MASK);
+    assert_eq!(full.caps.ht_mcs_mask, 0x00ff);
+    assert_eq!(full.caps.vht_rx_mcs_set, 0xfffa);
+    assert_eq!(full.caps.he_cap_info, 0x1234_5678);
+    assert_eq!(full.caps.he_cap_phy[0], 0x0000_2002);
+    assert_eq!(full.caps.he_rx_mcs_80, 0xffaa);
+    assert_eq!(full.caps.he_tx_mcs_80, 0xffaa);
+    assert!(full.caps.supports_ofdm_2g() && full.caps.supports_ht() && full.caps.supports_he());
+
+    // Verify OFDM-only peer (OpenWrt default `legacy_rates=0` -> 6..54 Mbps only)
+    let mut ofdm_tlvs = Vec::new();
+    ofdm_tlvs.extend_from_slice(&((0x0065u32 << 16) | 76).to_le_bytes());
+    fixed[68..72].copy_from_slice(&8u32.to_le_bytes());
+    fixed[72..76].copy_from_slice(&0u32.to_le_bytes());
+    ofdm_tlvs.extend_from_slice(&fixed[..76]);
+    ofdm_tlvs.extend_from_slice(&((0x0011u32 << 16) | 8).to_le_bytes());
+    ofdm_tlvs.extend_from_slice(&[12 | 0x80, 18, 24 | 0x80, 36, 48 | 0x80, 72, 96, 108]);
+    let ofdm_peer = parse_linux_peer_assoc_full(&ofdm_tlvs).expect("ofdm peer");
+    assert_eq!(ofdm_peer.caps.legacy_rates_mask, LEGACY_2G_RATE_OFDM_MASK);
+}
+
+#[test]
+fn linux_vdev_pdev_peer_param_and_wmm_parsers_match_wire_layouts() {
+    use ath11k_ipq_fw::wmi::{
+        linux_pdev_param, linux_peer_param, linux_vdev_param, parse_linux_pdev_set_param,
+        parse_linux_pdev_wmm_params, parse_linux_peer_set_param, parse_linux_vdev_down,
+        parse_linux_vdev_set_param, parse_linux_vdev_wmm_params,
+    };
+
+    // WMI_VDEV_DOWN_CMDID (tag 0x005e)
+    let mut down = [0u8; 8];
+    down[..4].copy_from_slice(&((0x005eu32 << 16) | 4).to_le_bytes());
+    down[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(parse_linux_vdev_down(&down), Some(2));
+    assert_eq!(parse_linux_vdev_down(&down[..7]), None);
+
+    // WMI_VDEV_SET_PARAM_CMDID (tag 0x005f)
+    let mut vp = [0u8; 16];
+    vp[..4].copy_from_slice(&((0x005fu32 << 16) | 12).to_le_bytes());
+    vp[4..8].copy_from_slice(&1u32.to_le_bytes());
+    vp[8..12].copy_from_slice(&linux_vdev_param::DTIM_PERIOD.to_le_bytes());
+    vp[12..16].copy_from_slice(&2u32.to_le_bytes());
+    let parsed_vp = parse_linux_vdev_set_param(&vp).unwrap();
+    assert_eq!(parsed_vp.vdev_id, 1);
+    assert_eq!(parsed_vp.param_id, linux_vdev_param::DTIM_PERIOD);
+    assert_eq!(parsed_vp.param_value, 2);
+
+    // WMI_PDEV_SET_PARAM_CMDID (tag 0x0052)
+    let mut pp = [0u8; 16];
+    pp[..4].copy_from_slice(&((0x0052u32 << 16) | 12).to_le_bytes());
+    pp[4..8].copy_from_slice(&2u32.to_le_bytes());
+    pp[8..12].copy_from_slice(&linux_pdev_param::TXPOWER_LIMIT2G.to_le_bytes());
+    pp[12..16].copy_from_slice(&20u32.to_le_bytes());
+    let parsed_pp = parse_linux_pdev_set_param(&pp).unwrap();
+    assert_eq!(parsed_pp.pdev_id, 2);
+    assert_eq!(parsed_pp.param_id, linux_pdev_param::TXPOWER_LIMIT2G);
+    assert_eq!(parsed_pp.param_value, 20);
+
+    // WMI_PEER_SET_PARAM_CMDID (tag 0x0064)
+    let mut prp = [0u8; 24];
+    prp[..4].copy_from_slice(&((0x0064u32 << 16) | 20).to_le_bytes());
+    prp[4..8].copy_from_slice(&1u32.to_le_bytes());
+    prp[8..14].copy_from_slice(&[0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
+    prp[16..20].copy_from_slice(&linux_peer_param::CHWIDTH.to_le_bytes());
+    prp[20..24].copy_from_slice(&linux_peer_param::CHWIDTH_40MHZ.to_le_bytes());
+    let parsed_prp = parse_linux_peer_set_param(&prp).unwrap();
+    assert_eq!(parsed_prp.vdev_id, 1);
+    assert_eq!(parsed_prp.mac, [0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
+    assert_eq!(parsed_prp.param_id, linux_peer_param::CHWIDTH);
+    assert_eq!(parsed_prp.param_value, 1);
+
+    // WMI_VDEV_SET_WMM_PARAMS_CMDID (tag 0x00c7, 120B body)
+    let mut vwmm = Vec::new();
+    vwmm.extend_from_slice(&((0x00c7u32 << 16) | 120).to_le_bytes());
+    vwmm.extend_from_slice(&1u32.to_le_bytes()); // vdev_id = 1
+    for ac in 0..4u32 {
+        vwmm.extend_from_slice(&((0x00c7u32 << 16) | 24).to_le_bytes());
+        vwmm.extend_from_slice(&(15 + ac).to_le_bytes()); // cwmin
+        vwmm.extend_from_slice(&(63 + ac).to_le_bytes()); // cwmax
+        vwmm.extend_from_slice(&(2 + ac).to_le_bytes()); // aifs
+        vwmm.extend_from_slice(&(ac * 32).to_le_bytes()); // txop
+        vwmm.extend_from_slice(&0u32.to_le_bytes()); // acm
+        vwmm.extend_from_slice(&0u32.to_le_bytes()); // no_ack
+    }
+    vwmm.extend_from_slice(&0u32.to_le_bytes()); // wmm_param_type = LEGACY
+    let parsed_vwmm = parse_linux_vdev_wmm_params(&vwmm).unwrap();
+    assert_eq!(parsed_vwmm.vdev_id, 1);
+    assert_eq!(parsed_vwmm.ac[0].cwmin, 15);
+    assert_eq!(parsed_vwmm.ac[3].aifs, 5);
+    assert_eq!(parsed_vwmm.ac[3].txoplimit, 96);
+
+    // WMI_PDEV_SET_WMM_PARAMS_CMDID (tag 0x0053 + 4x 0x0054)
+    let mut pwmm = Vec::new();
+    pwmm.extend_from_slice(&((0x0053u32 << 16) | 4).to_le_bytes());
+    pwmm.extend_from_slice(&2u32.to_le_bytes()); // pdev_id = 2
+    for ac in 0..4u32 {
+        pwmm.extend_from_slice(&((0x0054u32 << 16) | 24).to_le_bytes());
+        pwmm.extend_from_slice(&(7 + ac).to_le_bytes());
+        pwmm.extend_from_slice(&(31 + ac).to_le_bytes());
+        pwmm.extend_from_slice(&(1 + ac).to_le_bytes());
+        pwmm.extend_from_slice(&(ac * 47).to_le_bytes());
+        pwmm.extend_from_slice(&0u32.to_le_bytes());
+        pwmm.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let parsed_pwmm = parse_linux_pdev_wmm_params(&pwmm).unwrap();
+    assert_eq!(parsed_pwmm.pdev_id, 2);
+    assert_eq!(parsed_pwmm.ac[2].txoplimit, 94);
+}
+
+#[test]
+fn legacy_2g_adaptive_rate_control_and_beacon_helpers() {
+    use ath11k_ipq_fw::wmi::{
+        beacon_legacy_rates_mask, beacon_tim_dtim_info, mark_beacon_tim_group_buffered,
+        Legacy2gRateControl, LinuxPeerCapabilities, LEGACY_2G_RATE_CCK_MASK,
+        LEGACY_2G_RATE_OFDM_MASK,
+    };
+
+    // OFDM-only peer (OpenWrt legacy_rates=0): never drops to CCK!
+    let mut caps = LinuxPeerCapabilities::empty();
+    caps.legacy_rates_mask = LEGACY_2G_RATE_OFDM_MASK;
+    let mut rc = Legacy2gRateControl::from_capabilities(&caps);
+    assert_eq!(rc.select_rate(false, false).rate_kbps, 24_000);
+    assert_eq!(rc.select_rate(true, false).rate_kbps, 6_000); // EAPOL -> 6M OFDM
+    assert_eq!(rc.select_rate(false, true).rate_kbps, 6_000); // group -> 6M OFDM
+
+    // Clean ACKs ramp up 24 -> 36 -> 48 -> 54 Mbps
+    for _ in 0..24 {
+        rc.on_tx_result(true);
+    }
+    assert_eq!(rc.select_rate(false, false).rate_kbps, 54_000);
+    let series = rc.select_series(false, false);
+    assert_eq!(series[0].rate_kbps, 54_000);
+    assert!(series[1].rate_kbps < series[0].rate_kbps);
+    assert!(series[3].pkt_type == 0); // strictly OFDM
+
+    // Consecutive failures step down to 6 Mbps OFDM floor (never CCK!)
+    for _ in 0..30 {
+        rc.on_tx_result(false);
+    }
+    assert_eq!(rc.select_rate(false, false).rate_kbps, 6_000);
+    assert_eq!(rc.select_rate(false, false).pkt_type, 0);
+
+    // Pure 11b CCK peer with short preamble
+    let mut b_caps = LinuxPeerCapabilities::empty();
+    b_caps.legacy_rates_mask = LEGACY_2G_RATE_CCK_MASK;
+    b_caps.caps = 0x0020; // short preamble
+    let b_rc = Legacy2gRateControl::from_capabilities(&b_caps);
+    let b_rate = b_rc.select_rate(false, false);
+    assert_eq!(b_rate.rate_kbps, 11_000);
+    assert_eq!(b_rate.pkt_type, 1);
+    assert_eq!(b_rate.hw_rate_code, 4); // 11M short preamble
+
+    // Beacon IE helpers: OFDM-only supported rates + DTIM group bit marking
+    let mut bcn = vec![0u8; 36];
+    bcn[0] = 0x80;
+    // Supported Rates IE (ID=1): 6, 9, 12, 18, 24, 36, 48, 54 Mbps (OFDM only)
+    bcn.extend_from_slice(&[1, 8, 12 | 0x80, 18, 24 | 0x80, 36, 48 | 0x80, 72, 96, 108]);
+    // TIM IE (ID=5): dtim_count=0, dtim_period=2, bitmap_ctrl=0, partial=0
+    bcn.extend_from_slice(&[5, 4, 0, 2, 0, 0]);
+    assert_eq!(beacon_legacy_rates_mask(&bcn), LEGACY_2G_RATE_OFDM_MASK);
+    assert_eq!(beacon_tim_dtim_info(&bcn), Some((0, 2)));
+    assert!(mark_beacon_tim_group_buffered(&mut bcn));
+    assert_eq!(bcn[36 + 10 + 4] & 1, 1);
+    // Non-DTIM beacon (dtim_count=1) must NOT set bitmap_ctrl bit 0
+    bcn[36 + 10 + 2] = 1;
+    bcn[36 + 10 + 4] = 0;
+    assert!(!mark_beacon_tim_group_buffered(&mut bcn));
+    assert_eq!(bcn[36 + 10 + 4] & 1, 0);
+}
+
+#[test]
+fn htt_ppdu_stats_ind_matches_linux_dp_rx_wire_layout() {
+    use ath11k_ipq_fw::htt::{
+        encode_ppdu_stats_heartbeat, encode_ppdu_stats_ind, HttPpduStatsSample,
+        HTT_PPDU_STATS_BW_20MHZ, HTT_PPDU_STATS_IND_PAYLOAD_LEN, HTT_PPDU_STATS_IND_TOTAL_LEN,
+        HTT_PPDU_STATS_PREAMBLE_HT, HTT_PPDU_STATS_TAG_COMMON,
+        HTT_PPDU_STATS_TAG_USR_COMPLTN_ACK_BA_STATUS, HTT_PPDU_STATS_TAG_USR_COMPLTN_COMMON,
+        HTT_PPDU_STATS_TAG_USR_RATE, HTT_PPDU_STATS_USER_STATUS_OK,
+    };
+
+    // Heartbeat must place pdev_id in bits [11:10], mac_id in [9:8], payload_size = 0 in [31:16].
+    let hb = encode_ppdu_stats_heartbeat(2, 1, 0x1234_5678, 0xabcd_ef01);
+    let hb_info = u32::from_le_bytes(hb[0..4].try_into().unwrap());
+    assert_eq!(hb_info & 0xff, 0x1d);
+    assert_eq!((hb_info >> 8) & 0x3, 1);
+    assert_eq!((hb_info >> 10) & 0x3, 2);
+    assert_eq!(hb_info >> 16, 0);
+    assert_eq!(
+        u32::from_le_bytes(hb[4..8].try_into().unwrap()),
+        0x1234_5678
+    );
+    assert_eq!(
+        u32::from_le_bytes(hb[8..12].try_into().unwrap()),
+        0xabcd_ef01
+    );
+    assert_eq!(u32::from_le_bytes(hb[12..16].try_into().unwrap()), 0);
+
+    // Full 4-TLV HT20 MCS 7 SGI completion sample.
+    let sample = HttPpduStatsSample {
+        pdev_id: 2,
+        mac_id: 1,
+        ppdu_id: 42,
+        sched_cmdid: 0x0555,
+        ring_id: 9,
+        tsf_l32: 1_000_500,
+        sw_peer_id: 3,
+        tid: 0,
+        preamble: HTT_PPDU_STATS_PREAMBLE_HT,
+        mcs_or_rate_code: 7,
+        nss: 1,
+        bw_mhz: 20,
+        gi: 1, // SGI 0.4 us
+        status: HTT_PPDU_STATS_USER_STATUS_OK,
+        ack_rssi_db: 38,
+        mpdu_tried: 1,
+        mpdu_success: 1,
+        long_retries: 2,
+        short_retries: 1,
+        msdu_success: 1,
+        success_bytes: 1460,
+        fes_duration_us: 320,
+        seq_num: 123,
+        is_ampdu: false,
+    };
+
+    let mut small = [0u8; 64];
+    assert!(encode_ppdu_stats_ind(&sample, &mut small).is_none());
+
+    let mut buf = [0xffu8; HTT_PPDU_STATS_IND_TOTAL_LEN];
+    let len = encode_ppdu_stats_ind(&sample, &mut buf).expect("encode");
+    assert_eq!(len, 136);
+
+    // Header checks matching `ath11k_htt_pull_ppdu_stats`.
+    let info = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    assert_eq!(info & 0xff, 0x1d);
+    assert_eq!((info >> 8) & 0x3, 1); // mac_id = 1 (2.4 GHz)
+    assert_eq!((info >> 10) & 0x3, 2); // pdev_id = 2 (2.4 GHz)
+    assert_eq!((info >> 16) as usize, HTT_PPDU_STATS_IND_PAYLOAD_LEN);
+    assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 42);
+    assert_eq!(
+        u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+        1_000_500
+    );
+
+    // Walk all 4 TLVs exactly like `ath11k_dp_htt_tlv_iter`.
+    let mut off = 16usize;
+    let mut tags = Vec::new();
+    while off < len {
+        let hdr = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let tag = (hdr & 0x0fff) as u16;
+        let tlv_len = ((hdr >> 12) & 0x0fff) as usize;
+        off += 4;
+        let body = &buf[off..off + tlv_len];
+        tags.push((tag, tlv_len));
+        match tag {
+            HTT_PPDU_STATS_TAG_COMMON => {
+                assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 42);
+                assert_eq!(u16::from_le_bytes(body[4..6].try_into().unwrap()), 0x0555);
+                assert_eq!(body[6], 9);
+                assert_eq!(body[7], 1); // num_users
+                assert_eq!(u32::from_le_bytes(body[16..20].try_into().unwrap()), 320); // fes_duration_us
+                assert_eq!(u16::from_le_bytes(body[34..36].try_into().unwrap()), 20);
+                // bw_mhz
+            }
+            HTT_PPDU_STATS_TAG_USR_RATE => {
+                assert_eq!(body[0], 0); // tid
+                assert_eq!(u16::from_le_bytes(body[2..4].try_into().unwrap()), 3); // sw_peer_id
+                let rate_flags = u32::from_le_bytes(body[20..24].try_into().unwrap());
+                assert_eq!((rate_flags >> 8) & 0xf, u32::from(HTT_PPDU_STATS_BW_20MHZ));
+                assert_eq!(((rate_flags >> 12) & 0xf) + 1, 1); // nss = 1
+                assert_eq!((rate_flags >> 16) & 0xf, 7); // MCS 7
+                assert_eq!((rate_flags >> 20) & 0xf, 2); // HT preamble
+                assert_eq!((rate_flags >> 24) & 0xf, 1); // SGI
+            }
+            HTT_PPDU_STATS_TAG_USR_COMPLTN_COMMON => {
+                assert_eq!(body[0], HTT_PPDU_STATS_USER_STATUS_OK);
+                assert_eq!(u16::from_le_bytes(body[2..4].try_into().unwrap()), 3);
+                assert_eq!(u32::from_le_bytes(body[4..8].try_into().unwrap()), 38); // ack_rssi
+                assert_eq!(u16::from_le_bytes(body[8..10].try_into().unwrap()), 1); // tried
+                assert_eq!(u16::from_le_bytes(body[10..12].try_into().unwrap()), 1); // success
+                let flags = u32::from_le_bytes(body[12..16].try_into().unwrap());
+                assert_eq!(flags & 0xf, 2); // long_retry
+                assert_eq!((flags >> 4) & 0xf, 1); // short_retry
+                assert_eq!((flags >> 8) & 1, 0); // is_ampdu
+            }
+            HTT_PPDU_STATS_TAG_USR_COMPLTN_ACK_BA_STATUS => {
+                assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 42);
+                assert_eq!(u16::from_le_bytes(body[4..6].try_into().unwrap()), 3);
+                let ack_info = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                assert_eq!(ack_info & 0x1ff, 1); // num_mpdu
+                assert_eq!((ack_info >> 9) & 0xffff, 1); // num_msdu
+                assert_eq!(ack_info >> 25, 0); // tid
+                assert_eq!(u16::from_le_bytes(body[12..14].try_into().unwrap()), 123);
+                assert_eq!(u32::from_le_bytes(body[16..20].try_into().unwrap()), 1460);
+            }
+            other => panic!("unexpected TLV tag {other}"),
+        }
+        off += tlv_len;
+    }
+    assert_eq!(off, len);
+    assert_eq!(
+        tags,
+        vec![
+            (HTT_PPDU_STATS_TAG_COMMON, 40),
+            (HTT_PPDU_STATS_TAG_USR_RATE, 28),
+            (HTT_PPDU_STATS_TAG_USR_COMPLTN_COMMON, 16),
+            (HTT_PPDU_STATS_TAG_USR_COMPLTN_ACK_BA_STATUS, 20),
+        ]
+    );
+}
+
+#[test]
+fn linux_wmi_stats_encoders_match_ath11k_struct_layouts() {
+    use ath11k_ipq_fw::wmi::{
+        linux_stats_id, LinuxWmiBcnStats, LinuxWmiPeerStats, LinuxWmiVdevStats,
+        LINUX_WMI_BCN_STATS_SIZE, LINUX_WMI_PEER_STATS_SIZE, LINUX_WMI_VDEV_STATS_SIZE,
+    };
+
+    assert_eq!(linux_stats_id::PEER_STAT, 0x0001);
+    assert_eq!(linux_stats_id::PDEV_STAT, 0x0004);
+    assert_eq!(linux_stats_id::VDEV_STAT, 0x0008);
+    assert_eq!(linux_stats_id::BCN_STAT, 0x0800);
+
+    let mut vdev = LinuxWmiVdevStats::empty(2);
+    vdev.beacon_snr = 35;
+    vdev.data_snr = 41;
+    vdev.num_tx_frames = [10, 20, 30, 40];
+    vdev.num_rx_frames = 99;
+    vdev.num_tx_frames_retries = [1, 2, 3, 4];
+    vdev.num_tx_frames_failures = [0, 1, 0, 2];
+    vdev.num_tx_not_acked = 3;
+    vdev.tx_rate_history[0] = 72_200;
+    vdev.beacon_rssi_history[0] = 35;
+
+    let mut vbuf = [0u8; LINUX_WMI_VDEV_STATS_SIZE];
+    assert_eq!(vdev.encode(&mut vbuf), Some(164));
+    assert_eq!(u32::from_le_bytes(vbuf[0x00..0x04].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(vbuf[0x04..0x08].try_into().unwrap()), 35);
+    assert_eq!(u32::from_le_bytes(vbuf[0x08..0x0c].try_into().unwrap()), 41);
+    assert_eq!(u32::from_le_bytes(vbuf[0x18..0x1c].try_into().unwrap()), 40);
+    assert_eq!(u32::from_le_bytes(vbuf[0x1c..0x20].try_into().unwrap()), 99);
+    assert_eq!(u32::from_le_bytes(vbuf[0x50..0x54].try_into().unwrap()), 3);
+    assert_eq!(
+        u32::from_le_bytes(vbuf[0x54..0x58].try_into().unwrap()),
+        72_200
+    );
+    assert_eq!(u32::from_le_bytes(vbuf[0x7c..0x80].try_into().unwrap()), 35);
+
+    let bcn = LinuxWmiBcnStats {
+        vdev_id: 1,
+        tx_bcn_succ_cnt: 500,
+        tx_bcn_outage_cnt: 2,
+    };
+    let mut bbuf = [0u8; LINUX_WMI_BCN_STATS_SIZE];
+    assert_eq!(bcn.encode(&mut bbuf), Some(12));
+    assert_eq!(u32::from_le_bytes(bbuf[0..4].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(bbuf[4..8].try_into().unwrap()), 500);
+    assert_eq!(u32::from_le_bytes(bbuf[8..12].try_into().unwrap()), 2);
+
+    let peer = LinuxWmiPeerStats {
+        peer_macaddr: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+        peer_rssi: 42,
+        peer_tx_rate_kbps: 65_000,
+        peer_rx_rate_kbps: 54_000,
+    };
+    let mut pbuf = [0u8; LINUX_WMI_PEER_STATS_SIZE];
+    assert_eq!(peer.encode(&mut pbuf), Some(20));
+    assert_eq!(&pbuf[0..6], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+    assert_eq!(u32::from_le_bytes(pbuf[8..12].try_into().unwrap()), 42);
+    assert_eq!(u32::from_le_bytes(pbuf[12..16].try_into().unwrap()), 65_000);
+    assert_eq!(u32::from_le_bytes(pbuf[16..20].try_into().unwrap()), 54_000);
+}
+
+#[test]
+fn adaptive_2g_ht20_rate_control_ramps_to_72mbps_and_falls_back_to_legacy() {
+    use ath11k_ipq_fw::wmi::{
+        linux_peer_flags, Adaptive2gRateControl, LinuxPeerCapabilities, Rate2gChoice,
+        LEGACY_2G_RATE_OFDM_MASK,
+    };
+
+    // HT20 1SS peer with SGI20 + LDPC enabled.
+    let mut caps = LinuxPeerCapabilities::empty();
+    caps.flags = linux_peer_flags::HT | linux_peer_flags::LDPC | linux_peer_flags::QOS;
+    caps.ht_caps = (1 << 0) | (1 << 5); // LDPC + SGI20
+    caps.ht_mcs_mask = 0xff;
+    caps.legacy_rates_mask = LEGACY_2G_RATE_OFDM_MASK;
+
+    let mut rc = Adaptive2gRateControl::from_capabilities(&caps);
+    // Starts at HT20 MCS 4 LGI (39 Mbps) with LDPC.
+    assert_eq!(
+        rc.select_rate(false, false, true),
+        Rate2gChoice::Ht20 {
+            mcs: 4,
+            short_gi: false,
+            ldpc: true,
+        }
+    );
+    assert_eq!(rc.select_rate(false, false, true).rate_kbps(), 39_000);
+    // EAPOL and group frames ALWAYS stay on legacy 6 Mbps OFDM!
+    assert_eq!(rc.select_rate(true, false, true).preamble(), 0);
+    assert_eq!(rc.select_rate(true, false, true).rate_kbps(), 6_000);
+    assert_eq!(rc.select_rate(false, true, true).preamble(), 0);
+    assert_eq!(rc.select_rate(false, true, true).rate_kbps(), 6_000);
+
+    // Clean ACKs ramp MCS 4 -> 5 -> 6 -> 7 (65 Mbps) -> MCS 7 SGI (72.2 Mbps).
+    for _ in 0..32 {
+        rc.on_tx_result(true);
+    }
+    assert_eq!(
+        rc.select_rate(false, false, true),
+        Rate2gChoice::Ht20 {
+            mcs: 7,
+            short_gi: true,
+            ldpc: true,
+        }
+    );
+    assert_eq!(rc.select_rate(false, false, true).rate_kbps(), 72_200);
+
+    // First 2 failures drop SGI -> LGI (keeping MCS 7).
+    rc.on_tx_result(false);
+    rc.on_tx_result(false);
+    assert_eq!(
+        rc.select_rate(false, false, true),
+        Rate2gChoice::Ht20 {
+            mcs: 7,
+            short_gi: false,
+            ldpc: true,
+        }
+    );
+
+    // Sustained failures walk MCS 7 -> 0 -> BCC -> legacy 6 Mbps OFDM.
+    for _ in 0..30 {
+        rc.on_tx_result(false);
+    }
+    assert!(!rc.in_ht);
+    assert_eq!(rc.select_rate(false, false, true).preamble(), 0);
+    assert_eq!(rc.select_rate(false, false, true).rate_kbps(), 6_000);
+
+    // Clean legacy ACKs recover back into HT20.
+    for _ in 0..64 {
+        rc.on_tx_result(true);
+    }
+    assert!(rc.in_ht);
+    assert_eq!(rc.select_rate(false, false, true).preamble(), 2);
+
+    // Fixed HT rate override works and FIXED_RATE_NONE restores adaptive mode.
+    rc.set_fixed_wmi_rate((2 << 6) | 5); // HT MCS 5
+    assert_eq!(rc.select_rate(false, false, true).mcs_or_rate_code(), 5);
+    assert_eq!(rc.select_rate(false, false, true).preamble(), 2);
+    rc.set_fixed_wmi_rate(0xffff);
+    assert!(rc.fixed_ht.is_none());
+
+    // Mixed 11b/11g/11n peer (`ofdm_only = false`): EAPOL starts at 2M CCK and falls back to 1M
+    // after 2 failures (without touching data HT20 state), while `ofdm_only = true` stays 6M OFDM.
+    let mut mixed_caps = caps;
+    mixed_caps.legacy_rates_mask = ath11k_ipq_fw::wmi::LEGACY_2G_RATE_ALL_MASK;
+    let mut mixed_rc = Adaptive2gRateControl::from_capabilities(&mixed_caps);
+    assert_eq!(mixed_rc.select_rate(true, false, false).rate_kbps(), 2_000);
+    mixed_rc.on_eapol_tx_result(false);
+    mixed_rc.on_eapol_tx_result(false);
+    assert_eq!(mixed_rc.select_rate(true, false, false).preamble(), 1); // CCK fallback
+    assert_eq!(mixed_rc.select_rate(true, false, false).rate_kbps(), 1_000);
+    assert_eq!(mixed_rc.select_rate(true, false, true).preamble(), 0); // ofdm_only strictly OFDM
+    assert_eq!(mixed_rc.select_rate(true, false, true).rate_kbps(), 6_000);
+    assert!(mixed_rc.in_ht); // data HT20 state untouched by EAPOL failures
+    mixed_rc.on_eapol_tx_result(true);
+    assert_eq!(mixed_rc.select_rate(true, false, false).rate_kbps(), 2_000);
+
+    // Linux `ath11k` clears `IEEE80211_HT_CAP_SGI_20` from `peer_ht_caps` under default GI and
+    // passes `WMI_HOST_RC_SGI_FLAG (0x04)` in `peer_rate_caps` (`mac.c:2026-2033`).
+    let mut default_gi_caps = LinuxPeerCapabilities::empty();
+    default_gi_caps.flags = linux_peer_flags::HT | linux_peer_flags::QOS;
+    default_gi_caps.ht_caps = 0x014e; // SGI20 cleared by ath11k
+    default_gi_caps.rate_caps = 0x0c; // WMI_HOST_RC_HT_FLAG | WMI_HOST_RC_SGI_FLAG
+    default_gi_caps.ht_mcs_mask = 0xff;
+    let default_gi_rc = Adaptive2gRateControl::from_capabilities(&default_gi_caps);
+    assert!(default_gi_rc.ht_supported);
+    assert!(default_gi_rc.ht_sgi_20);
+}
+
+#[test]
+fn linux_htt_ppdu_stats_cfg_4byte_wire_parser() {
+    use ath11k_ipq_fw::htt::parse_linux_ppdu_stats_cfg;
+
+    // Exact 4-byte Linux `ath11k_dp_tx_htt_h2t_ppdu_stats_req` for 2.4 GHz (pdev_idx=1 -> pdev_mask=0x02)
+    // with `HTT_PPDU_STATS_TAG_DEFAULT = 0x0e4d`.
+    let msg: u32 = 0x11 | (0x02u32 << 9) | (0x0e4du32 << 16);
+    let parsed = parse_linux_ppdu_stats_cfg(&msg.to_le_bytes()).expect("4-byte cfg");
+    assert!(!parsed.soc_stats);
+    assert_eq!(parsed.pdev_mask, 0x02);
+    assert_eq!(parsed.tlv_type_mask, 0x0e4d);
+
+    // 5 GHz (pdev_idx=0 -> pdev_mask=0x01) disable (mask = 0)
+    let disable: u32 = 0x11 | (0x01u32 << 9);
+    let parsed_dis = parse_linux_ppdu_stats_cfg(&disable.to_le_bytes()).expect("disable cfg");
+    assert_eq!(parsed_dis.pdev_mask, 0x01);
+    assert_eq!(parsed_dis.tlv_type_mask, 0);
+
+    // Reject wrong type or truncated buffer
+    assert!(parse_linux_ppdu_stats_cfg(&[0x11, 0x02, 0x4d]).is_none());
+    assert!(parse_linux_ppdu_stats_cfg(&[0x0b, 0x02, 0x4d, 0x0e]).is_none());
+}

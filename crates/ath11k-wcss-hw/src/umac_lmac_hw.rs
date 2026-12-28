@@ -1601,7 +1601,10 @@ fn mgmt_mic_len(cipher: u8) -> Option<usize> {
         t if t == HwCipherType::Ccmp128 as u8 => Some(8),
         t if t == HwCipherType::Ccmp256 as u8
             || t == HwCipherType::Gcmp128 as u8
-            || t == HwCipherType::Gcmp256 as u8 => Some(16),
+            || t == HwCipherType::Gcmp256 as u8 =>
+        {
+            Some(16)
+        }
         _ => None,
     }
 }
@@ -1789,7 +1792,10 @@ fn legacy_rx_rate_kbps(info3: u32) -> Option<u32> {
     }
 }
 
-fn parse_local_mgmt(buf: &[u8], msdu_len_hint: u16) -> core::result::Result<ParsedRxMgmtFrame, u32> {
+fn parse_local_mgmt(
+    buf: &[u8],
+    msdu_len_hint: u16,
+) -> core::result::Result<ParsedRxMgmtFrame, u32> {
     use rx_local_pkt_off as off;
 
     if buf.len() < off::RX_PKT_HDR_ALT + 24 {
@@ -1847,8 +1853,8 @@ fn parse_local_mgmt(buf: &[u8], msdu_len_hint: u16) -> core::result::Result<Pars
             None,
         )
     };
-    let payload_offset = find_rxdma_mgmt_payload_offset(buf, tagged)
-        .ok_or_else(|| reject(4, raw_len))?;
+    let payload_offset =
+        find_rxdma_mgmt_payload_offset(buf, tagged).ok_or_else(|| reject(4, raw_len))?;
     let frame_len_no_fcs = if raw_len >= 28 { raw_len - 4 } else { raw_len };
     let required = if tagged { raw_len } else { frame_len_no_fcs };
     if payload_offset + required > buf.len() {
@@ -2829,6 +2835,738 @@ fn write_u32_le_buf(buf: &mut [u8], off: usize, val: u32) {
     buf[off + 3] = b[3];
 }
 
+/// Legacy 802.11b CCK and 802.11a/g OFDM transmit rates mapped directly to
+/// IPQ8074 `PDG_FES_SETUP` (`pkt_type`, `rate_code`) hardware nibbles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyTxRate {
+    /// 802.11b 1 Mbps CCK (long preamble, hw code 3).
+    Cck1M,
+    /// 802.11b 2 Mbps CCK (long preamble, hw code 2).
+    Cck2M,
+    /// 802.11b 5.5 Mbps CCK (long preamble, hw code 1).
+    Cck5_5M,
+    /// 802.11b 11 Mbps CCK (long preamble, hw code 0).
+    Cck11M,
+    /// 802.11b 2 Mbps CCK (short preamble, hw code 6).
+    Cck2MShort,
+    /// 802.11b 5.5 Mbps CCK (short preamble, hw code 5).
+    Cck5_5MShort,
+    /// 802.11b 11 Mbps CCK (short preamble, hw code 4).
+    Cck11MShort,
+    /// 802.11a/g 6 Mbps OFDM (hw code 3).
+    Ofdm6M,
+    /// 802.11a/g 9 Mbps OFDM (hw code 7).
+    Ofdm9M,
+    /// 802.11a/g 12 Mbps OFDM (hw code 2).
+    Ofdm12M,
+    /// 802.11a/g 18 Mbps OFDM (hw code 6).
+    Ofdm18M,
+    /// 802.11a/g 24 Mbps OFDM (hw code 1).
+    Ofdm24M,
+    /// 802.11a/g 36 Mbps OFDM (hw code 5).
+    Ofdm36M,
+    /// 802.11a/g 48 Mbps OFDM (hw code 0).
+    Ofdm48M,
+    /// 802.11a/g 54 Mbps OFDM (hw code 4).
+    Ofdm54M,
+}
+
+impl LegacyTxRate {
+    /// Hardware `PDG_FES_SETUP` modulation class (`0 = 11a/g OFDM`, `1 = 11b CCK`).
+    pub const fn pkt_type(self) -> PpduPktType {
+        match self {
+            Self::Cck1M
+            | Self::Cck2M
+            | Self::Cck5_5M
+            | Self::Cck11M
+            | Self::Cck2MShort
+            | Self::Cck5_5MShort
+            | Self::Cck11MShort => PpduPktType::Dot11b,
+            Self::Ofdm6M
+            | Self::Ofdm9M
+            | Self::Ofdm12M
+            | Self::Ofdm18M
+            | Self::Ofdm24M
+            | Self::Ofdm36M
+            | Self::Ofdm48M
+            | Self::Ofdm54M => PpduPktType::Dot11a,
+        }
+    }
+
+    /// Hardware 4-bit `rate_code` matching `legacy_rx_rate_kbps` and `configure_2g_responses`.
+    pub const fn hw_rate_code(self) -> u8 {
+        match self {
+            Self::Cck11M | Self::Ofdm48M => 0,
+            Self::Cck5_5M | Self::Ofdm24M => 1,
+            Self::Cck2M | Self::Ofdm12M => 2,
+            Self::Cck1M | Self::Ofdm6M => 3,
+            Self::Cck11MShort | Self::Ofdm54M => 4,
+            Self::Cck5_5MShort | Self::Ofdm36M => 5,
+            Self::Cck2MShort | Self::Ofdm18M => 6,
+            Self::Ofdm9M => 7,
+        }
+    }
+
+    /// Nominal PHY bitrate in kbps.
+    pub const fn kbps(self) -> u32 {
+        match self {
+            Self::Cck1M => 1_000,
+            Self::Cck2M | Self::Cck2MShort => 2_000,
+            Self::Cck5_5M | Self::Cck5_5MShort => 5_500,
+            Self::Cck11M | Self::Cck11MShort => 11_000,
+            Self::Ofdm6M => 6_000,
+            Self::Ofdm9M => 9_000,
+            Self::Ofdm12M => 12_000,
+            Self::Ofdm18M => 18_000,
+            Self::Ofdm24M => 24_000,
+            Self::Ofdm36M => 36_000,
+            Self::Ofdm48M => 48_000,
+            Self::Ofdm54M => 54_000,
+        }
+    }
+
+    pub const fn is_ofdm(self) -> bool {
+        matches!(self.pkt_type(), PpduPktType::Dot11a)
+    }
+
+    pub const fn is_cck(self) -> bool {
+        matches!(self.pkt_type(), PpduPktType::Dot11b)
+    }
+
+    /// CCK is only legal on 2.4 GHz; OFDM is legal on both 2.4 GHz and 5 GHz.
+    pub const fn is_valid_for_band(self, is_5ghz: bool) -> bool {
+        !is_5ghz || self.is_ofdm()
+    }
+
+    /// Decode a standard nominal PHY rate in kbps (`1_000..=54_000`).
+    pub const fn from_kbps(kbps: u32) -> Option<Self> {
+        match kbps {
+            1_000 => Some(Self::Cck1M),
+            2_000 => Some(Self::Cck2M),
+            5_500 => Some(Self::Cck5_5M),
+            11_000 => Some(Self::Cck11M),
+            6_000 => Some(Self::Ofdm6M),
+            9_000 => Some(Self::Ofdm9M),
+            12_000 => Some(Self::Ofdm12M),
+            18_000 => Some(Self::Ofdm18M),
+            24_000 => Some(Self::Ofdm24M),
+            36_000 => Some(Self::Ofdm36M),
+            48_000 => Some(Self::Ofdm48M),
+            54_000 => Some(Self::Ofdm54M),
+            _ => None,
+        }
+    }
+
+    /// Decode an 802.11 Supported Rates / `WMI_PEER_ASSOC` rate byte (0.5 Mbps units,
+    /// stripping the basic-rate MSB `0x80`).
+    pub const fn from_ieee_rate_500kbps(raw: u8) -> Option<Self> {
+        match raw & 0x7f {
+            2 => Some(Self::Cck1M),
+            4 => Some(Self::Cck2M),
+            11 => Some(Self::Cck5_5M),
+            22 => Some(Self::Cck11M),
+            12 => Some(Self::Ofdm6M),
+            18 => Some(Self::Ofdm9M),
+            24 => Some(Self::Ofdm12M),
+            36 => Some(Self::Ofdm18M),
+            48 => Some(Self::Ofdm24M),
+            72 => Some(Self::Ofdm36M),
+            96 => Some(Self::Ofdm48M),
+            108 => Some(Self::Ofdm54M),
+            _ => None,
+        }
+    }
+
+    /// Estimated PPDU airtime in microseconds (preamble + payload) for `mpdu_len_with_fcs`.
+    pub const fn estimated_ppdu_us(self, mpdu_len_with_fcs: u16) -> u32 {
+        let len = mpdu_len_with_fcs as u32;
+        if self.is_ofdm() {
+            let ndbps: u32 = match self {
+                Self::Ofdm6M => 24,
+                Self::Ofdm9M => 36,
+                Self::Ofdm12M => 48,
+                Self::Ofdm18M => 72,
+                Self::Ofdm24M => 96,
+                Self::Ofdm36M => 144,
+                Self::Ofdm48M => 192,
+                Self::Ofdm54M => 216,
+                _ => 24,
+            };
+            let bits = len * 8 + 22;
+            let syms = bits.div_ceil(ndbps);
+            20 + syms * 4
+        } else {
+            let preamble = match self {
+                Self::Cck2MShort | Self::Cck5_5MShort | Self::Cck11MShort => 96,
+                _ => 192,
+            };
+            let kbps = self.kbps();
+            preamble + (len * 8_000).div_ceil(kbps)
+        }
+    }
+
+    /// Next lower robust step in the legacy rate fallback ladder for this band.
+    pub const fn fallback(self, is_5ghz: bool) -> Option<Self> {
+        match self {
+            Self::Ofdm54M => Some(Self::Ofdm36M),
+            Self::Ofdm48M => Some(Self::Ofdm36M),
+            Self::Ofdm36M => Some(Self::Ofdm24M),
+            Self::Ofdm24M => Some(Self::Ofdm18M),
+            Self::Ofdm18M => Some(Self::Ofdm12M),
+            Self::Ofdm12M => Some(Self::Ofdm6M),
+            Self::Ofdm9M => Some(Self::Ofdm6M),
+            Self::Ofdm6M => {
+                if is_5ghz {
+                    None
+                } else {
+                    Some(Self::Cck2M)
+                }
+            }
+            Self::Cck11M | Self::Cck11MShort => Some(Self::Cck5_5M),
+            Self::Cck5_5M | Self::Cck5_5MShort => Some(Self::Cck2M),
+            Self::Cck2M | Self::Cck2MShort => Some(Self::Cck1M),
+            Self::Cck1M => None,
+        }
+    }
+}
+
+/// One hardware-scheduled TX rate attempt (`rate` + up to 15 hardware retries).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxRateAttempt {
+    pub rate: LegacyTxRate,
+    pub retries: u8,
+}
+
+impl TxRateAttempt {
+    pub const fn new(rate: LegacyTxRate, retries: u8) -> Self {
+        Self {
+            rate,
+            retries: if retries > 15 { 15 } else { retries },
+        }
+    }
+}
+
+/// Bounded 4-stage legacy TX rate fallback series (zero-allocation, `no_std`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyRateSeries {
+    stages: [TxRateAttempt; 4],
+    len: u8,
+}
+
+impl LegacyRateSeries {
+    /// Single fixed rate with `retries` hardware reattempts.
+    pub const fn single(rate: LegacyTxRate, retries: u8) -> Self {
+        let a = TxRateAttempt::new(rate, retries);
+        Self {
+            stages: [a, a, a, a],
+            len: 1,
+        }
+    }
+
+    /// Build a 2.4 GHz 802.11g OFDM -> 11b CCK fallback ladder starting at `initial`.
+    pub const fn for_2g_ofdm(initial: LegacyTxRate) -> Self {
+        let s0 = TxRateAttempt::new(initial, 2);
+        let r1 = match initial {
+            LegacyTxRate::Ofdm54M | LegacyTxRate::Ofdm48M => LegacyTxRate::Ofdm24M,
+            LegacyTxRate::Ofdm36M | LegacyTxRate::Ofdm24M => LegacyTxRate::Ofdm12M,
+            LegacyTxRate::Ofdm18M | LegacyTxRate::Ofdm12M | LegacyTxRate::Ofdm9M => {
+                LegacyTxRate::Ofdm6M
+            }
+            LegacyTxRate::Ofdm6M => LegacyTxRate::Cck2M,
+            other => match other.fallback(false) {
+                Some(next) => next,
+                None => LegacyTxRate::Cck1M,
+            },
+        };
+        let s1 = TxRateAttempt::new(r1, 2);
+        let r2 = match r1 {
+            LegacyTxRate::Ofdm24M | LegacyTxRate::Ofdm12M => LegacyTxRate::Ofdm6M,
+            LegacyTxRate::Ofdm6M => LegacyTxRate::Cck2M,
+            LegacyTxRate::Cck2M => LegacyTxRate::Cck1M,
+            other => match other.fallback(false) {
+                Some(next) => next,
+                None => LegacyTxRate::Cck1M,
+            },
+        };
+        let s2 = TxRateAttempt::new(r2, 2);
+        let s3 = TxRateAttempt::new(LegacyTxRate::Cck2M, 2);
+        let len = if matches!(initial, LegacyTxRate::Cck1M) {
+            1
+        } else if matches!(initial, LegacyTxRate::Cck2M | LegacyTxRate::Cck2MShort) {
+            2
+        } else if matches!(initial, LegacyTxRate::Ofdm6M) {
+            3
+        } else {
+            4
+        };
+        Self {
+            stages: [s0, s1, s2, s3],
+            len,
+        }
+    }
+
+    /// Build a 5 GHz 802.11a OFDM fallback ladder ending at 6 Mbps OFDM.
+    pub const fn for_5g_ofdm(initial: LegacyTxRate) -> Self {
+        let r0 = if initial.is_ofdm() {
+            initial
+        } else {
+            LegacyTxRate::Ofdm6M
+        };
+        let s0 = TxRateAttempt::new(r0, 2);
+        if matches!(r0, LegacyTxRate::Ofdm6M) {
+            return Self::single(LegacyTxRate::Ofdm6M, 4);
+        }
+        let r1 = match r0 {
+            LegacyTxRate::Ofdm54M | LegacyTxRate::Ofdm48M => LegacyTxRate::Ofdm24M,
+            LegacyTxRate::Ofdm36M | LegacyTxRate::Ofdm24M => LegacyTxRate::Ofdm12M,
+            _ => LegacyTxRate::Ofdm6M,
+        };
+        let s1 = TxRateAttempt::new(r1, 2);
+        let s2 = TxRateAttempt::new(LegacyTxRate::Ofdm6M, 2);
+        let len = if matches!(r1, LegacyTxRate::Ofdm6M) {
+            2
+        } else {
+            3
+        };
+        Self {
+            stages: [s0, s1, s2, s2],
+            len,
+        }
+    }
+
+    pub const fn len(self) -> usize {
+        self.len as usize
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    pub const fn initial(self) -> TxRateAttempt {
+        self.stages[0]
+    }
+
+    pub const fn stage(self, index: usize) -> Option<TxRateAttempt> {
+        if index < self.len as usize {
+            Some(self.stages[index])
+        } else {
+            None
+        }
+    }
+}
+
+/// 802.11n HT20 1SS transmit rate (`MCS 0..=7`, Long/Short GI, BCC/LDPC) mapped directly
+/// to IPQ8074 `PDG_FES_SETUP` / `PDG_USER_SETUP` (`pkt_type = 2`, `Dot11nHt`) fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtTxRate {
+    mcs: u8,
+    short_gi: bool,
+    ldpc: bool,
+}
+
+impl HtTxRate {
+    /// Construct an 802.11n HT20 1SS rate for `mcs` in `0..=7`.
+    pub const fn new(mcs: u8, short_gi: bool, ldpc: bool) -> Option<Self> {
+        if mcs <= 7 {
+            Some(Self {
+                mcs,
+                short_gi,
+                ldpc,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub const fn mcs0() -> Self {
+        Self {
+            mcs: 0,
+            short_gi: false,
+            ldpc: false,
+        }
+    }
+
+    pub const fn mcs1() -> Self {
+        Self {
+            mcs: 1,
+            short_gi: false,
+            ldpc: false,
+        }
+    }
+
+    pub const fn mcs2() -> Self {
+        Self {
+            mcs: 2,
+            short_gi: false,
+            ldpc: false,
+        }
+    }
+
+    pub const fn mcs3() -> Self {
+        Self {
+            mcs: 3,
+            short_gi: false,
+            ldpc: false,
+        }
+    }
+
+    pub const fn mcs4() -> Self {
+        Self {
+            mcs: 4,
+            short_gi: false,
+            ldpc: false,
+        }
+    }
+
+    pub const fn mcs5() -> Self {
+        Self {
+            mcs: 5,
+            short_gi: false,
+            ldpc: false,
+        }
+    }
+
+    pub const fn mcs6() -> Self {
+        Self {
+            mcs: 6,
+            short_gi: false,
+            ldpc: false,
+        }
+    }
+
+    pub const fn mcs7() -> Self {
+        Self {
+            mcs: 7,
+            short_gi: false,
+            ldpc: false,
+        }
+    }
+
+    pub const fn with_short_gi(mut self, short_gi: bool) -> Self {
+        self.short_gi = short_gi;
+        self
+    }
+
+    pub const fn with_ldpc(mut self, ldpc: bool) -> Self {
+        self.ldpc = ldpc;
+        self
+    }
+
+    pub const fn mcs(self) -> u8 {
+        self.mcs
+    }
+
+    pub const fn short_gi(self) -> bool {
+        self.short_gi
+    }
+
+    pub const fn ldpc(self) -> bool {
+        self.ldpc
+    }
+
+    pub const fn nss(self) -> u8 {
+        1
+    }
+
+    /// Hardware `PDG_FES_SETUP` modulation class (`2 = 11n HT`).
+    pub const fn pkt_type(self) -> PpduPktType {
+        PpduPktType::Dot11nHt
+    }
+
+    /// Hardware 4-bit `rate_mcs` nibble (`0..=7`).
+    pub const fn hw_rate_code(self) -> u8 {
+        self.mcs
+    }
+
+    /// Coded data bits per 20 MHz 1SS HT OFDM symbol (52 data subcarriers).
+    pub const fn ndbps(self) -> u32 {
+        match self.mcs {
+            0 => 26,
+            1 => 52,
+            2 => 78,
+            3 => 104,
+            4 => 156,
+            5 => 208,
+            6 => 234,
+            _ => 260,
+        }
+    }
+
+    /// Nominal 802.11n HT20 1SS PHY bitrate in kbps (800 ns LGI vs 400 ns SGI).
+    pub const fn kbps(self) -> u32 {
+        if self.short_gi {
+            match self.mcs {
+                0 => 7_200,
+                1 => 14_400,
+                2 => 21_700,
+                3 => 28_900,
+                4 => 43_300,
+                5 => 57_800,
+                6 => 65_000,
+                _ => 72_200,
+            }
+        } else {
+            match self.mcs {
+                0 => 6_500,
+                1 => 13_000,
+                2 => 19_500,
+                3 => 26_000,
+                4 => 39_000,
+                5 => 52_000,
+                6 => 58_500,
+                _ => 65_000,
+            }
+        }
+    }
+
+    /// Estimated mixed-mode 1SS HT20 PPDU airtime in microseconds (36 µs preamble + data).
+    pub const fn estimated_ppdu_us(self, mpdu_len_with_fcs: u16) -> u32 {
+        let overhead: u32 = if self.ldpc { 16 } else { 22 };
+        let bits = (mpdu_len_with_fcs as u32) * 8 + overhead;
+        let syms = bits.div_ceil(self.ndbps());
+        let data_us = if self.short_gi {
+            (syms * 36).div_ceil(10)
+        } else {
+            syms * 4
+        };
+        36 + data_us
+    }
+
+    /// Next lower HT20 1SS MCS step (always clearing Short GI on fallback).
+    pub const fn fallback(self) -> Option<Self> {
+        if self.mcs == 0 {
+            None
+        } else {
+            Some(Self {
+                mcs: self.mcs - 1,
+                short_gi: false,
+                ldpc: self.ldpc,
+            })
+        }
+    }
+}
+
+/// Unified transmit rate covering 802.11b CCK, 802.11a/g OFDM, and 802.11n HT20 1SS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxRate {
+    Legacy(LegacyTxRate),
+    Ht20(HtTxRate),
+}
+
+impl From<LegacyTxRate> for TxRate {
+    fn from(rate: LegacyTxRate) -> Self {
+        Self::Legacy(rate)
+    }
+}
+
+impl From<HtTxRate> for TxRate {
+    fn from(rate: HtTxRate) -> Self {
+        Self::Ht20(rate)
+    }
+}
+
+impl TxRate {
+    pub const fn pkt_type(self) -> PpduPktType {
+        match self {
+            Self::Legacy(r) => r.pkt_type(),
+            Self::Ht20(r) => r.pkt_type(),
+        }
+    }
+
+    pub const fn hw_rate_code(self) -> u8 {
+        match self {
+            Self::Legacy(r) => r.hw_rate_code(),
+            Self::Ht20(r) => r.hw_rate_code(),
+        }
+    }
+
+    pub const fn kbps(self) -> u32 {
+        match self {
+            Self::Legacy(r) => r.kbps(),
+            Self::Ht20(r) => r.kbps(),
+        }
+    }
+
+    pub const fn is_ht(self) -> bool {
+        matches!(self, Self::Ht20(_))
+    }
+
+    pub const fn short_gi(self) -> bool {
+        match self {
+            Self::Legacy(_) => false,
+            Self::Ht20(r) => r.short_gi(),
+        }
+    }
+
+    pub const fn ldpc(self) -> bool {
+        match self {
+            Self::Legacy(_) => false,
+            Self::Ht20(r) => r.ldpc(),
+        }
+    }
+
+    pub const fn is_valid_for_band(self, is_5ghz: bool) -> bool {
+        match self {
+            Self::Legacy(r) => r.is_valid_for_band(is_5ghz),
+            Self::Ht20(_) => true,
+        }
+    }
+
+    pub const fn estimated_ppdu_us(self, mpdu_len_with_fcs: u16) -> u32 {
+        match self {
+            Self::Legacy(r) => r.estimated_ppdu_us(mpdu_len_with_fcs),
+            Self::Ht20(r) => r.estimated_ppdu_us(mpdu_len_with_fcs),
+        }
+    }
+
+    /// Next lower robust step in the unified HT20 -> Legacy OFDM -> CCK fallback ladder.
+    pub const fn fallback(self, is_5ghz: bool) -> Option<Self> {
+        match self {
+            Self::Legacy(r) => match r.fallback(is_5ghz) {
+                Some(next) => Some(Self::Legacy(next)),
+                None => None,
+            },
+            Self::Ht20(ht) => match ht.fallback() {
+                Some(next) => Some(Self::Ht20(next)),
+                None => Some(Self::Legacy(LegacyTxRate::Ofdm6M)),
+            },
+        }
+    }
+}
+
+/// One hardware-scheduled unified TX rate attempt (`TxRate` + up to 15 hardware retries).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxRateSpec {
+    pub rate: TxRate,
+    pub retries: u8,
+}
+
+impl From<TxRateAttempt> for TxRateSpec {
+    fn from(attempt: TxRateAttempt) -> Self {
+        Self::new(TxRate::Legacy(attempt.rate), attempt.retries)
+    }
+}
+
+impl TxRateSpec {
+    pub const fn new(rate: TxRate, retries: u8) -> Self {
+        Self {
+            rate,
+            retries: if retries > 15 { 15 } else { retries },
+        }
+    }
+
+    pub const fn ht20(rate: HtTxRate, retries: u8) -> Self {
+        Self::new(TxRate::Ht20(rate), retries)
+    }
+
+    pub const fn legacy(rate: LegacyTxRate, retries: u8) -> Self {
+        Self::new(TxRate::Legacy(rate), retries)
+    }
+}
+
+/// Bounded 4-stage 802.11n HT20 -> Legacy OFDM/CCK TX fallback series (zero-allocation, `no_std`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtRateSeries {
+    stages: [TxRateSpec; 4],
+    len: u8,
+}
+
+impl HtRateSeries {
+    pub const fn single(rate: TxRate, retries: u8) -> Self {
+        let s = TxRateSpec::new(rate, retries);
+        Self {
+            stages: [s, s, s, s],
+            len: 1,
+        }
+    }
+
+    /// Build a 2.4 GHz 802.11n HT20 -> 11g OFDM -> 11b CCK fallback ladder starting at `initial`.
+    pub const fn for_2g_ht20(initial: HtTxRate) -> Self {
+        let s0 = TxRateSpec::ht20(initial, 2);
+        let ldpc = initial.ldpc();
+        let (s1, s2, s3) = match initial.mcs() {
+            7 | 6 => (
+                TxRateSpec::ht20(HtTxRate::mcs4().with_ldpc(ldpc), 2),
+                TxRateSpec::ht20(HtTxRate::mcs1().with_ldpc(ldpc), 2),
+                TxRateSpec::legacy(LegacyTxRate::Ofdm6M, 2),
+            ),
+            5 | 4 => (
+                TxRateSpec::ht20(HtTxRate::mcs2().with_ldpc(ldpc), 2),
+                TxRateSpec::ht20(HtTxRate::mcs0().with_ldpc(ldpc), 2),
+                TxRateSpec::legacy(LegacyTxRate::Ofdm6M, 2),
+            ),
+            3 | 2 => (
+                TxRateSpec::ht20(HtTxRate::mcs0().with_ldpc(ldpc), 2),
+                TxRateSpec::legacy(LegacyTxRate::Ofdm6M, 2),
+                TxRateSpec::legacy(LegacyTxRate::Cck2M, 2),
+            ),
+            1 => (
+                TxRateSpec::ht20(HtTxRate::mcs0().with_ldpc(ldpc), 2),
+                TxRateSpec::legacy(LegacyTxRate::Ofdm6M, 2),
+                TxRateSpec::legacy(LegacyTxRate::Cck2M, 2),
+            ),
+            _ => (
+                TxRateSpec::legacy(LegacyTxRate::Ofdm6M, 2),
+                TxRateSpec::legacy(LegacyTxRate::Cck2M, 2),
+                TxRateSpec::legacy(LegacyTxRate::Cck1M, 2),
+            ),
+        };
+        Self {
+            stages: [s0, s1, s2, s3],
+            len: 4,
+        }
+    }
+
+    /// Build a 5 GHz 802.11n HT20 -> 11a OFDM fallback ladder ending at 6 Mbps OFDM.
+    pub const fn for_5g_ht20(initial: HtTxRate) -> Self {
+        let s0 = TxRateSpec::ht20(initial, 2);
+        let ldpc = initial.ldpc();
+        if initial.mcs() == 0 {
+            let s1 = TxRateSpec::legacy(LegacyTxRate::Ofdm6M, 2);
+            return Self {
+                stages: [s0, s1, s1, s1],
+                len: 2,
+            };
+        }
+        let s1 = match initial.mcs() {
+            7 | 6 => TxRateSpec::ht20(HtTxRate::mcs4().with_ldpc(ldpc), 2),
+            5 | 4 => TxRateSpec::ht20(HtTxRate::mcs2().with_ldpc(ldpc), 2),
+            _ => TxRateSpec::ht20(HtTxRate::mcs0().with_ldpc(ldpc), 2),
+        };
+        let s2 = if initial.mcs() >= 4 {
+            TxRateSpec::ht20(HtTxRate::mcs0().with_ldpc(ldpc), 2)
+        } else {
+            TxRateSpec::legacy(LegacyTxRate::Ofdm6M, 2)
+        };
+        let s3 = TxRateSpec::legacy(LegacyTxRate::Ofdm6M, 2);
+        let len = if initial.mcs() >= 4 { 4 } else { 3 };
+        Self {
+            stages: [s0, s1, s2, s3],
+            len,
+        }
+    }
+
+    pub const fn len(self) -> usize {
+        self.len as usize
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    pub const fn initial(self) -> TxRateSpec {
+        self.stages[0]
+    }
+
+    pub const fn stage(self, index: usize) -> Option<TxRateSpec> {
+        if index < self.len as usize {
+            Some(self.stages[index])
+        } else {
+            None
+        }
+    }
+}
+
 /// Populate the exact `cmd_type = 2` (Beacon / Management) hardware TX TLV stream (`+0x000..+0x480`)
 /// and 128-byte `TX_MSDU_LINK` (`+0x4fc..+0x57b`) inside `out` (`len >= 0x5a4`) and return the
 /// ready-to-submit 40-byte [`HwschSchedulerCmd`].
@@ -2842,6 +3580,32 @@ pub fn build_hwsch_cmd_type2_tx(
     build_local_tx(out, params)
 }
 
+/// Explicit-rate variant of [`build_hwsch_cmd_type2_tx`] supporting 802.11b CCK (`1..11 Mbps`)
+/// and 802.11a/g OFDM (`6..54 Mbps`) plus caller-controlled retry count.
+pub fn build_hwsch_cmd_type2_tx_with_rate(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+    attempt: TxRateAttempt,
+) -> Result<HwschSchedulerCmd> {
+    if params.frame_ctl & 0x4000 != 0 {
+        return Err(HwError::InvalidTxProtection);
+    }
+    build_local_tx_with_rate(out, params, Some(attempt))
+}
+
+/// Unified-rate variant of [`build_hwsch_cmd_type2_tx`] supporting 802.11b CCK, 802.11a/g OFDM,
+/// and 802.11n HT20 1SS (`MCS 0..=7`, Long/Short GI, BCC/LDPC). Beacons reject HT rates.
+pub fn build_hwsch_cmd_type2_tx_with_tx_rate(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+    spec: TxRateSpec,
+) -> Result<HwschSchedulerCmd> {
+    if params.frame_ctl & 0x4000 != 0 {
+        return Err(HwError::InvalidTxProtection);
+    }
+    build_local_tx_with_tx_rate(out, params, Some(spec))
+}
+
 /// mac80211 increments its own key counter for protected management frames.
 /// Ethernet encapsulation advances the device counter without involving
 /// mac80211. Check host ordering separately, then use a fresh on-air PN
@@ -2850,7 +3614,28 @@ pub fn build_hwsch_offloaded_mgmt_tx(
     out: &mut [u8],
     params: &HwschTxFrameParams,
     peer: &mut HwPeerEntry,
+    iv: [u8; 8],
+) -> Result<(HwschSchedulerCmd, [u8; 8])> {
+    build_hwsch_offloaded_mgmt_tx_with_rate_opt(out, params, peer, iv, None)
+}
+
+/// Explicit-rate variant of [`build_hwsch_offloaded_mgmt_tx`].
+pub fn build_hwsch_offloaded_mgmt_tx_with_rate(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+    peer: &mut HwPeerEntry,
+    iv: [u8; 8],
+    attempt: TxRateAttempt,
+) -> Result<(HwschSchedulerCmd, [u8; 8])> {
+    build_hwsch_offloaded_mgmt_tx_with_rate_opt(out, params, peer, iv, Some(attempt))
+}
+
+fn build_hwsch_offloaded_mgmt_tx_with_rate_opt(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+    peer: &mut HwPeerEntry,
     mut iv: [u8; 8],
+    attempt: Option<TxRateAttempt>,
 ) -> Result<(HwschSchedulerCmd, [u8; 8])> {
     let host_pn = mgmt_iv_pn(&iv);
     let next = u64::from_le_bytes(peer.tx_pn);
@@ -2862,7 +3647,7 @@ pub fn build_hwsch_offloaded_mgmt_tx(
         iv[..2].copy_from_slice(&bytes[..2]);
         iv[4..].copy_from_slice(&bytes[2..6]);
     }
-    let cmd = build_hwsch_protected_mgmt_tx(out, params, peer, iv)?;
+    let cmd = build_hwsch_protected_mgmt_tx_with_rate_opt(out, params, peer, iv, attempt)?;
     peer.last_mgmt_host_pn = host_pn;
     Ok((cmd, iv))
 }
@@ -2874,6 +3659,27 @@ pub fn build_hwsch_protected_mgmt_tx(
     params: &HwschTxFrameParams,
     peer: &mut HwPeerEntry,
     iv: [u8; 8],
+) -> Result<HwschSchedulerCmd> {
+    build_hwsch_protected_mgmt_tx_with_rate_opt(out, params, peer, iv, None)
+}
+
+/// Explicit-rate variant of [`build_hwsch_protected_mgmt_tx`].
+pub fn build_hwsch_protected_mgmt_tx_with_rate(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+    peer: &mut HwPeerEntry,
+    iv: [u8; 8],
+    attempt: TxRateAttempt,
+) -> Result<HwschSchedulerCmd> {
+    build_hwsch_protected_mgmt_tx_with_rate_opt(out, params, peer, iv, Some(attempt))
+}
+
+fn build_hwsch_protected_mgmt_tx_with_rate_opt(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+    peer: &mut HwPeerEntry,
+    iv: [u8; 8],
+    attempt: Option<TxRateAttempt>,
 ) -> Result<HwschSchedulerCmd> {
     let required = HwPeerEntry::FLAG_VALID | HwPeerEntry::FLAG_PAIRWISE;
     let fc = params.frame_ctl;
@@ -2907,7 +3713,7 @@ pub fn build_hwsch_protected_mgmt_tx(
     if pn == 0 || pn < u64::from_le_bytes(peer.tx_pn) {
         return Err(HwError::InvalidTxProtection);
     }
-    let cmd = build_local_tx(out, params)?;
+    let cmd = build_local_tx_with_rate(out, params, attempt)?;
     set_local_tx_key(out, peer, iv[3], pn);
     Ok(cmd)
 }
@@ -2922,7 +3728,8 @@ pub(crate) fn set_local_tx_key(out: &mut [u8], peer: &mut HwPeerEntry, key_id: u
     } else {
         out[0x218..0x238].copy_from_slice(&peer.key);
     }
-    write_u32_le_buf(out, 0x264, peer_tag);
+    let user_w9 = u32::from_le_bytes([out[0x264], out[0x265], out[0x266], out[0x267]]);
+    write_u32_le_buf(out, 0x264, (user_w9 & 0xffff) | peer_tag);
     write_u32_le_buf(out, 0x270, RAW_MGMT_MASK | (1 << 16));
     write_u32_le_buf(out, 0x280, u32::from(key_id) << 10);
     write_u32_le_buf(out, 0x3cc, pn as u32);
@@ -2938,11 +3745,32 @@ pub(crate) fn build_local_tx(
     out: &mut [u8],
     params: &HwschTxFrameParams,
 ) -> Result<HwschSchedulerCmd> {
+    build_local_tx_with_rate(out, params, None)
+}
+
+pub(crate) fn build_local_tx_with_rate(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+    rate_override: Option<TxRateAttempt>,
+) -> Result<HwschSchedulerCmd> {
+    build_local_tx_with_tx_rate(out, params, rate_override.map(TxRateSpec::from))
+}
+
+pub(crate) fn build_local_tx_with_tx_rate(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+    rate_override: Option<TxRateSpec>,
+) -> Result<HwschSchedulerCmd> {
     if out.len() < HWSCH_CMD_TYPE2_TLV_BUF_SIZE {
         return Err(HwError::InvalidLength {
             expected: HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
             actual: out.len(),
         });
+    }
+    if let Some(spec) = rate_override {
+        if !spec.rate.is_valid_for_band(params.is_5ghz) || (params.is_beacon && spec.rate.is_ht()) {
+            return Err(HwError::InvalidTxProtection);
+        }
     }
 
     // Zero entire TLV + TX_MSDU_LINK buffer first so all reserved fields are deterministic.
@@ -2959,14 +3787,52 @@ pub(crate) fn build_local_tx(
         | (u32::from(params.vdev_id & 0x3f) << 17);
 
     let response_type = u32::from(!params.is_beacon && !params.no_ack);
-    let pkt_type = u32::from(!params.is_5ghz);
-    // Leave time for the preamble and RF ramp inside the 2 ms M3 limit.
-    let rate_code = if params.is_5ghz {
-        3u32 // 6 Mbps OFDM
+    let (pkt_type, rate_code, is_ht, short_gi, ldpc) = if let Some(spec) = rate_override {
+        (
+            spec.rate.pkt_type() as u32,
+            u32::from(spec.rate.hw_rate_code()),
+            spec.rate.is_ht(),
+            u32::from(spec.rate.short_gi()),
+            u32::from(spec.rate.ldpc()),
+        )
+    } else if params.is_5ghz {
+        (PpduPktType::Dot11a as u32, 3u32, false, 0u32, 0u32) // 6 Mbps OFDM
     } else if params.frame_len_no_fcs > 384 {
-        0u32 // 11 Mbps CCK
+        (PpduPktType::Dot11b as u32, 0u32, false, 0u32, 0u32) // 11 Mbps CCK
     } else {
-        2u32 // 2 Mbps CCK
+        (PpduPktType::Dot11b as u32, 2u32, false, 0u32, 0u32) // 2 Mbps CCK
+    };
+    let (prot_pkt_type, prot_rate_code) = if is_ht {
+        // 802.11n protection frames (RTS/CTS) always use legacy 6 Mbps OFDM.
+        (PpduPktType::Dot11a as u32, 3u32)
+    } else {
+        (pkt_type, rate_code)
+    };
+    // Exact stock `q6_fw.elf` `0x4b1b0794..0x4b1b0830` + LUTs `0x4b4307c0` (OFDM) &
+    // `0x4b430ab0` (HT/VHT/HE): `WIFIPDG_FES_SETUP_E + 0xe4` (`out + 0x124`, `bw20_response_rate`)
+    // encodes `(resp_rate_2b << 4) | resp_pkt_type`:
+    // - 11b CCK (`pkt_type == 1`): `0x31` (`(3 << 4) | 1` = 1 Mbps CCK mandatory ACK).
+    // - 11a/g OFDM (`pkt_type == 0`): `pkt_type = 0`, 2-bit mandatory response rate
+    //   `[1 (24M), 1 (24M), 2 (12M), 3 (6M), 1 (24M), 1 (24M), 2 (12M), 3 (6M)][rate_code & 7]`.
+    // - 11n HT20 (`pkt_type == 2`): `pkt_type = 0` (OFDM, NEVER `2` HT!), 2-bit mandatory
+    //   response rate `[3 (6M), 2 (12M), 2 (12M), 1 (24M), ...][mcs]`.
+    const STOCK_OFDM_RESP_LUT: [u32; 8] = [1, 1, 2, 3, 1, 1, 2, 3];
+    const STOCK_HT_RESP_LUT: [u32; 12] = [3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    let (resp_pkt_type, resp_rate_code) = if pkt_type == PpduPktType::Dot11b as u32 {
+        (PpduPktType::Dot11b as u32, 3u32)
+    } else if is_ht {
+        let idx = (rate_code as usize).min(STOCK_HT_RESP_LUT.len() - 1);
+        (PpduPktType::Dot11a as u32, STOCK_HT_RESP_LUT[idx])
+    } else {
+        (
+            PpduPktType::Dot11a as u32,
+            STOCK_OFDM_RESP_LUT[(rate_code & 7) as usize],
+        )
+    };
+    let (pcu_resp_pkt_type, pcu_resp_rate_code) = if pkt_type == PpduPktType::Dot11b as u32 {
+        (PpduPktType::Dot11b as u32, rate_code)
+    } else {
+        (resp_pkt_type, resp_rate_code)
     };
     let mpdu_len_with_fcs = u32::from(params.frame_len_no_fcs) + 4;
     let chain_mask = u32::from(params.tx_chain_mask & 0x0f);
@@ -3028,20 +3894,32 @@ pub(crate) fn build_local_tx(
         0x06c,
         ((tpc & 0xff) << 20)
             | ((tpc & 0xff) << 12)
-            | ((rate_code & 0x0f) << 8)
-            | ((pkt_type & 0x07) << 4),
+            | ((prot_rate_code & 0x0f) << 8)
+            | ((prot_pkt_type & 0x07) << 4),
     );
     write_u32_le_buf(
         out,
         0x070,
         (chain_mask << 16) | ((tpc & 0xff) << 8) | (tpc & 0xff),
     );
-    // The legacy BW20 rate has neither HE extended range nor STBC.
-    write_u32_le_buf(out, 0x0e4, (pkt_type << 25) | (chain_mask << 1));
-    write_u32_le_buf(out, 0x0e8, 1u32 | ((tpc & 0xff) << 3) | (chain_mask << 19));
+    // BW20 data rate/power entry (`+0x0e4..+0x0f0` & `+0x124`, verified `0x4b1b0518..0x4b1b0768`):
+    // - `bit[29]` = 1 for 11n HT (`pkt_type == 2`, mixed-mode preamble),
+    // - `bit[30]` = LDPC enable for HT (`0` = BCC, `1` = LDPC),
+    // - `+0x0e8 bits[2:1]` = SGI (`0` = 800 ns LGI, `1` = 400 ns SGI).
+    let ht_flags0 = if is_ht {
+        (1u32 << 29) | (ldpc << 30)
+    } else {
+        0
+    };
+    write_u32_le_buf(out, 0x0e4, ht_flags0 | (pkt_type << 25) | (chain_mask << 1));
+    write_u32_le_buf(
+        out,
+        0x0e8,
+        1u32 | (short_gi << 1) | ((tpc & 0xff) << 3) | (chain_mask << 19),
+    );
     write_u32_le_buf(out, 0x0ec, ((tpc & 0xff) << 8) | ((tpc & 0xff) << 24));
     write_u32_le_buf(out, 0x0f0, chain_mask << 8);
-    write_u32_le_buf(out, 0x124, (rate_code << 4) | pkt_type);
+    write_u32_le_buf(out, 0x124, ((resp_rate_code & 0x03) << 4) | resp_pkt_type);
 
     // +0x178: WIFIPCU_PPDU_SETUP_INIT_E (tag=0x075, len=132, verified `0x4b1acc18..0x4b1acca4`, `0x4b1af710..0x4b1af984`, `0x4b1b02f4..0x4b1b0304`)
     write_u32_le_buf(out, 0x178, hw_tlv_header(0x075, 132, 0));
@@ -3049,20 +3927,32 @@ pub(crate) fn build_local_tx(
     write_u32_le_buf(out, 0x17c, response_type << 3);
     let insert_tsf = params.is_beacon || (params.frame_ctl & 0xfc) == 0x50;
     let allow_bw20 = 1u32 << 6;
-    write_u32_le_buf(out, 0x180, allow_bw20 | (u32::from(insert_tsf) << 12));
+    // Stock `q6_fw.elf` (`0x4b1af8c4..0x4b1af8f4`): set `out + 0x180 bit[10]` (`0x0400`) and
+    // `out + 0x1f4` (`+0x78` = `0x02c0`) inside `WIFIPCU_PPDU_SETUP_INIT_E`.
+    write_u32_le_buf(
+        out,
+        0x180,
+        allow_bw20 | (1u32 << 10) | (u32::from(insert_tsf) << 12),
+    );
     if insert_tsf {
         write_u32_le_buf(out, 0x184, (28 << 16) | 24);
     }
-    // BW20 24-byte `pdg_fes_setup` rate/power entry (`+0x18c..+0x1a3`, stock `0x4b1af8c0..0x4b1af970`).
+    // BW20 24-byte `pcu_ppdu_setup_init` response/protection rate entry (`+0x18c..+0x1a3`, stock `0x4b1af8c0..0x4b1af970`).
     // `+0x194` bits[6:4] = `nss` (`0` for 1-stream), bits[15:8] = `tpc`, bits[31:24] = `chain_mask`.
-    write_u32_le_buf(out, 0x18c, ((pkt_type & 0x07) << 25) | (chain_mask << 1));
+    // For HT20 and OFDM, encodes mandatory ERP-OFDM response rate (`pkt_type=0`, `6/12/24 Mbps`).
+    write_u32_le_buf(
+        out,
+        0x18c,
+        ((pcu_resp_pkt_type & 0x07) << 25) | (chain_mask << 1),
+    );
     write_u32_le_buf(out, 0x194, (chain_mask << 24) | ((tpc & 0xff) << 8));
     write_u32_le_buf(
         out,
         0x198,
-        ((tpc & 0xff) << 16) | ((rate_code & 0x0f) << 10),
+        ((tpc & 0xff) << 16) | ((pcu_resp_rate_code & 0x0f) << 10),
     );
     write_u32_le_buf(out, 0x19c, 1u32 << 12);
+    write_u32_le_buf(out, 0x1f4, 0x0000_02c0);
 
     // +0x200: WIFISCH_CRITICAL_TLV_REFERENCE_E (tag=0x19c, len=0)
     write_u32_le_buf(out, 0x200, hw_tlv_header(0x19c, 0, 0));
@@ -3092,7 +3982,7 @@ pub(crate) fn build_local_tx(
     write_u32_le_buf(out, 0x208 + 0x10, 0);
 
     // +0x23c: WIFIPDG_USER_SETUP_E (tag=0x097, len=44, verified stock `0x4b1afecc`,
-    // `0x4b1b025c..0x4b1b02f0`, `0x4b1b0c40..0x4b1b0c84`, `0x4b1b0d24`):
+    // `0x4b1b0224..0x4b1b02f0`, `0x4b1b0768`, `0x4b1b0c40..0x4b1b0c84`, `0x4b1b0d24`):
     // Use one complete MPDU for both the PDG user length and its size limit.
     write_u32_le_buf(out, 0x23c, hw_tlv_header(0x097, 44, 0));
     write_u32_le_buf(out, 0x240, 0x0020_0000);
@@ -3101,6 +3991,12 @@ pub(crate) fn build_local_tx(
     write_u32_le_buf(out, 0x240 + 0x1c, 0x0640_0001);
     let start_rate_lo = rate_code & 0x0f;
     write_u32_le_buf(out, 0x240 + 0x20, start_rate_lo | (start_rate_lo << 16));
+    if is_ht {
+        // `+0x240 + 0x24` (`+0x264`) bit[12] = BW20 Short GI;
+        // `+0x240 + 0x28` (`+0x268`) bit[2] = BW20 LDPC (`0x4b1b0258`, `0x4b1b0270`, `0x4b1b0768`).
+        write_u32_le_buf(out, 0x240 + 0x24, short_gi << 12);
+        write_u32_le_buf(out, 0x240 + 0x28, ldpc << 2);
+    }
 
     write_u32_le_buf(out, 0x26c, hw_tlv_header(0x09b, 8, 0));
     write_u32_le_buf(out, 0x270, RAW_MGMT_MASK);
@@ -3195,8 +4091,16 @@ pub(crate) fn build_local_tx(
     // Build 40-byte HwschSchedulerCmd pointing to `tlv_base_paddr`.
     let blocks_128b = (((HWSCH_CMD_TYPE2_TLV_STREAM_LEN + 127) >> 7) as u32) & 0x1ff;
     // PDG mode, MPDU information embedded in the scheduler TLV, no SIFS burst.
-    // Keep one schedule ID and sequence number over up to six reattempts.
-    let retries = if !params.is_5ghz && response_type != 0 { 6 } else { 0 };
+    // Keep one schedule ID and sequence number over the configured retry budget.
+    let retries = if response_type == 0 {
+        0u32
+    } else if let Some(attempt) = rate_override {
+        u32::from(attempt.retries.min(15))
+    } else if !params.is_5ghz {
+        6u32
+    } else {
+        0u32
+    };
     let flags0 = (1u32 << 22) | (retries << 25);
     let flags1 = (0x3fffu32 << 16) | (u32::from(params.is_beacon) << 7);
     let paddr_hi_and_len =
@@ -3341,7 +4245,10 @@ impl PendingHwschTx {
     /// The caller consumes this pending entry as soon as a result is returned.
     pub fn observe(&mut self, event: HwschTxEvent) -> Option<u8> {
         match event {
-            HwschTxEvent::Command { schedule_id, status } if schedule_id == self.schedule_id => {
+            HwschTxEvent::Command {
+                schedule_id,
+                status,
+            } if schedule_id == self.schedule_id => {
                 self.command_seen = true;
                 if status != 0 {
                     return Some(status);
@@ -3440,7 +4347,11 @@ pub fn drain_hwsch_status_ring_events(
 ) -> (u16, HwschStatusSummary, usize) {
     let mut ev_count = 0;
     let (new_tp, summary) = drain_hwsch_tx_events(ring_dwords, tp_dw, hp_dw, &mut None, |event| {
-        if let HwschTxEvent::Command { schedule_id, status } = event {
+        if let HwschTxEvent::Command {
+            schedule_id,
+            status,
+        } = event
+        {
             if !out_events.is_empty() {
                 let Some(slot) = out_events.get_mut(ev_count) else {
                     return false;
@@ -4803,10 +5714,20 @@ impl TxPcuController {
     pub const AMPI_PHY_IF_ENABLE: u32 = 0x0000;
     pub const AMPI_LANE_MASK: u32 = 0x0004;
 
-    /// Verified stock SIFS/TX timing & AMPI slot+sifs constants (`whal_reset.c 0x4b1a1f18..0x4b1a2678`).
+    /// Verified stock SIFS/TX ACK/CTS RX-start timeout & AMPI slot+sifs constants
+    /// (`whal_reset.c 0x4b1a1ec4..0x4b1a2678`):
+    /// - `TXPCU + 0x0000` (`WMAC + 0x0f000`):
+    ///   - `bits[31:16]`: CCK ACK/CTS RX-start timeout `(cck_us << 8) | cck_us` (`0x3434` = 52 us 2.4G)
+    ///   - `bits[15:0]`: OFDM ACK/CTS RX-start timeout `(ofdm_us << 8) | ofdm_us`
+    ///     (`0x2626` = 38 us 5G, `0x4c4c` = 76 us 5G/20M half-rate, `0x2020` = 32 us stock 2.4G).
+    /// - On 2.4 GHz (`0.5tx175`), raise the OFDM RX-start timeout byte from `0x40` (`64 us`) to
+    ///   `0x58` (`88 us`, `0x3434_5858`) so 14-byte 6 Mbps SIFS ACKs (`dt_us = 34..35 us`,
+    ///   `sym 8 = 58..59 us`, `sym 9 = 62..63 us`, `sym 10 = 66..67 us`) complete ROBE4 Viterbi
+    ///   traceback flush + ROBE CRC32 + `0x4F PHYRX_PKT_END` with >20 us headroom while keeping
+    ///   CCK untouched at `52 us`.
     pub const TIMING_5G_DEFAULT: u32 = 0x7070_2626;
     pub const TIMING_5G_20M: u32 = 0x7474_4c4c;
-    pub const TIMING_2G_DEFAULT: u32 = 0x3434_2020;
+    pub const TIMING_2G_DEFAULT: u32 = 0x3434_5858;
     pub const DELIM_CFG_DEFAULT: u32 = 0x0000_6040;
     pub const TX_ENABLE_BIT: u32 = 1 << 31;
     pub const AMPI_SLOT_SIFS_5G: u32 = 0x0000_0019;
@@ -5006,13 +5927,14 @@ impl TxPcuController {
         io.write32(wmac_base + 0x0926c, 0x0003_ffff);
         io.write32(wmac_base + 0x09278, 0x0000_7fff);
 
-        // 3. Stock `TXPCU` (`WMAC + 0x0f000`) SIFS/delimiter/WDOG (`+0x0008 = 0x140038`,
-        //    `+0x0010 = 0x4e20`), `+0x0034 bit[5] = 1`, `+0x0038 = 0xffff`, `+0x004c &= 0x01ff_ffff`,
-        //    `+0x0050`, `+0x0fd24`, `+0x10db4`, `+0x110b4` (`whal_init 0x4b1be9bc..0x4b1bfaf4`),
-        //    TX enable & `AMPI` (`+0x12000`).
+        // 3. Stock `TXPCU` (`WMAC + 0x0f000`) SIFS/delimiter/WDOG (`+0x0010 = 0x4e20`),
+        //    `+0x0034 bit[5] = 1`, `+0x0038 = 0xffff`, `+0x004c &= 0x01ff_ffff`, `+0x0050`,
+        //    `+0x0fd24`, `+0x10db4`, `+0x110b4` (`whal_init 0x4b1be9bc..0x4b1bfaf4`), TX enable
+        //    & `AMPI` (`+0x12000`). Do NOT write `0x0014_0038` to `TXPCU + 0x0008` — stock
+        //    `q6_fw.elf` ONLY writes that in the 5 MHz quarter-rate (`SIFS=64 us`) branch
+        //    (`0x4b1a219c..0x4b1a223c`) and leaves `+0x0008` at 20 MHz HW default otherwise.
         io.write32(self.reg(Self::GLOBAL_CTRL), sifs_timing);
         io.write32(self.reg(Self::DELIM_CFG), Self::DELIM_CFG_DEFAULT);
-        io.write32(self.reg(0x0008), 0x0014_0038);
         io.rmw_keep(self.reg(0x0010), 0xffff_0000, 0x0000_4e20);
         io.rmw_keep(self.reg(0x0034), 0x0000_7fdf, 1u32 << 5);
         io.rmw_keep(self.reg(0x004c), 0x01ff_ffff, 0);
@@ -5204,6 +6126,12 @@ impl HwCipherType {
         }
     }
 
+    /// Returns `true` for Linux WMI BIP (802.11w PMF IGTK) ciphers:
+    /// `WMI_CIPHER_AES_CMAC (7)` and `WMI_CIPHER_AES_GMAC (10)` with 16- or 32-byte keys.
+    pub const fn is_bip_linux_wmi(cipher: u32, key_len: usize) -> bool {
+        matches!((cipher, key_len), (7, 16) | (7, 32) | (10, 16) | (10, 32))
+    }
+
     /// Required key length in bytes (`0` for Open, `16` for 128-bit, `32` for 256-bit).
     pub const fn expected_key_len(self) -> usize {
         match self {
@@ -5353,8 +6281,15 @@ impl HwPeerEntry {
         }
     }
 
+    /// Returns `true` when `key_id` addresses an 802.11w PMF IGTK slot (`4` or `5`).
+    pub const fn is_igtk_key_id(key_id: u8) -> bool {
+        matches!(key_id, 4 | 5)
+    }
+
     /// Update only the selected key. A repeated install keeps the live packet
-    /// counters, and a late delete of the old GTK cannot clear its replacement.
+    /// counters, a late delete of the old GTK cannot clear its replacement,
+    /// and group IGTK (`key_id` 4/5) BIP-CMAC/GMAC installs/deletes are
+    /// accepted cleanly without mutating or corrupting GTK slots `0..=3`.
     pub fn apply_linux_key(
         &mut self,
         cipher: u32,
@@ -5363,6 +6298,13 @@ impl HwPeerEntry {
         key: &[u8],
         rx_pn: [u8; 8],
     ) -> bool {
+        if Self::is_igtk_key_id(key_id) {
+            if pairwise {
+                return false;
+            }
+            return (cipher == 0 && key.is_empty())
+                || HwCipherType::is_bip_linux_wmi(cipher, key.len());
+        }
         if key_id > 3 {
             return false;
         }
@@ -5438,6 +6380,66 @@ impl HwPeerEntry {
         self.rx_replay_bitmap = 0;
         self.last_mgmt_host_pn = 0;
         Ok(())
+    }
+}
+
+/// Software-tracked 802.11w PMF IGTK entry (`key_id` 4 or 5) kept separate from
+/// the 4-slot hardware `RxPeerEntry` / `HwPeerEntry` PTK+GTK table (`0..=3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwIgtkEntry {
+    pub vdev_id: u8,
+    pub key_id: u8,
+    pub cipher: u8,
+    pub key_len: u8,
+    pub valid: bool,
+    pub key: [u8; 32],
+    pub ipn: [u8; 6],
+}
+
+impl HwIgtkEntry {
+    pub const fn zeroed() -> Self {
+        Self {
+            vdev_id: 0,
+            key_id: 0,
+            cipher: 0,
+            key_len: 0,
+            valid: false,
+            key: [0; 32],
+            ipn: [0; 6],
+        }
+    }
+
+    /// Install or delete a Linux WMI IGTK (`key_id` 4 or 5, `!pairwise`, BIP-CMAC/GMAC).
+    pub fn apply_linux_igtk(
+        &mut self,
+        vdev_id: u8,
+        cipher: u32,
+        key_id: u8,
+        pairwise: bool,
+        key: &[u8],
+        rx_pn: [u8; 8],
+    ) -> bool {
+        if !HwPeerEntry::is_igtk_key_id(key_id) || pairwise {
+            return false;
+        }
+        if cipher == 0 && key.is_empty() {
+            if self.valid && self.vdev_id == vdev_id && self.key_id == key_id {
+                *self = Self::zeroed();
+            }
+            return true;
+        }
+        if !HwCipherType::is_bip_linux_wmi(cipher, key.len()) {
+            return false;
+        }
+        self.vdev_id = vdev_id;
+        self.key_id = key_id;
+        self.cipher = cipher as u8;
+        self.key_len = key.len() as u8;
+        self.valid = true;
+        self.key = [0; 32];
+        self.key[..key.len()].copy_from_slice(key);
+        self.ipn.copy_from_slice(&rx_pn[..6]);
+        true
     }
 }
 

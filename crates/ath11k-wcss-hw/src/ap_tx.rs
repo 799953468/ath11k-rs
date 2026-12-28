@@ -3,8 +3,9 @@
 
 use crate::srng_hw::{r0_field, tcl, wbm};
 use crate::umac_lmac_hw::{
-    build_local_tx, set_local_tx_key, tcl_reg, wbm_umcmn_reg, HwCipherType, HwPeerEntry,
-    HwschSchedulerCmd, HwschTxFrameParams, RegIo, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+    build_local_tx_with_tx_rate, set_local_tx_key, tcl_reg, wbm_umcmn_reg, HwCipherType,
+    HwPeerEntry, HwschSchedulerCmd, HwschTxFrameParams, RegIo, TxRateAttempt, TxRateSpec,
+    HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
 };
 use crate::{HwError, Result};
 
@@ -281,11 +282,56 @@ impl<'a> ApTxPacket<'a> {
         frame: &mut [u8],
         tlvs: &mut [u8],
     ) -> Result<(HwschSchedulerCmd, usize)> {
+        self.build_internal(schedule, None, peer, frame, tlvs)
+    }
+
+    /// Explicit-rate variant of [`Self::build`] supporting 802.11b CCK (`1..11 Mbps`)
+    /// and 802.11a/g OFDM (`6..54 Mbps`) plus caller-controlled retry budget, while
+    /// enforcing the same 1-chain `<= 10 dBm` RF safety ceiling and port/crypto checks.
+    pub fn build_with_rate(
+        &self,
+        schedule: ApTxSchedule,
+        attempt: TxRateAttempt,
+        peer: Option<&mut HwPeerEntry>,
+        frame: &mut [u8],
+        tlvs: &mut [u8],
+    ) -> Result<(HwschSchedulerCmd, usize)> {
+        self.build_internal(schedule, Some(TxRateSpec::from(attempt)), peer, frame, tlvs)
+    }
+
+    /// Unified-rate variant of [`Self::build`] supporting 802.11b CCK, 802.11a/g OFDM,
+    /// and 802.11n HT20 1SS (`MCS 0..=7`, Long/Short GI, BCC/LDPC), while preserving the
+    /// strict 1-chain (`0x01`) `<= 10 dBm` (`2..=20` half-dBm) RF safety ceiling.
+    pub fn build_with_tx_rate(
+        &self,
+        schedule: ApTxSchedule,
+        spec: TxRateSpec,
+        peer: Option<&mut HwPeerEntry>,
+        frame: &mut [u8],
+        tlvs: &mut [u8],
+    ) -> Result<(HwschSchedulerCmd, usize)> {
+        self.build_internal(schedule, Some(spec), peer, frame, tlvs)
+    }
+
+    fn build_internal(
+        &self,
+        schedule: ApTxSchedule,
+        rate_override: Option<TxRateSpec>,
+        peer: Option<&mut HwPeerEntry>,
+        frame: &mut [u8],
+        tlvs: &mut [u8],
+    ) -> Result<(HwschSchedulerCmd, usize)> {
         if schedule.mac_id > 1
             || schedule.chain_mask != 1
             || !(2..=20).contains(&schedule.power_half_dbm)
         {
             return Err(HwError::InvalidTxProtection);
+        }
+        let is_5ghz = schedule.mac_id == 0;
+        if let Some(spec) = rate_override {
+            if !spec.rate.is_valid_for_band(is_5ghz) {
+                return Err(HwError::InvalidTxProtection);
+            }
         }
         self.check_port(peer.as_deref())?;
         let protection = if self.protected {
@@ -362,7 +408,7 @@ impl<'a> ApTxPacket<'a> {
             tx_chain_mask: schedule.chain_mask,
             tx_power_half_dbm: schedule.power_half_dbm,
         };
-        let command = build_local_tx(tlvs, &params)?;
+        let command = build_local_tx_with_tx_rate(tlvs, &params, rate_override)?;
         if let (Some(iv), Some(peer)) = (protection, peer) {
             set_local_tx_key(tlvs, peer, iv.bytes[3], iv.pn);
         }

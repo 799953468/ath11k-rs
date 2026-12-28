@@ -743,6 +743,14 @@ impl OtaSystemSim {
         }
     }
 
+    /// Update the active operating channel frequency and bandwidth tracked by the virtual air
+    /// medium and `WMI_MGMT_RX_EVENTID` metadata generator for `mac`.
+    pub fn set_active_channel(&mut self, mac: WmacId, freq_mhz: u16, bw_mhz: u16) {
+        let idx = Self::mac_idx(mac);
+        self.active_freq_mhz[idx] = freq_mhz;
+        self.active_bw_mhz[idx] = bw_mhz;
+    }
+
     /// Stage a valid Cortex-M3 firmware image (from real `m3_fw.b02` or synthetic Thumb-2 vectors)
     /// into simulated DDR `SIM_M3_DDR_BASE`, DMA-copy via `PCSS_DMAC0`, release reset, and
     /// verify Ring 0/1 inline IPC `0x0000_A6A6` responses for both opcode `1` and opcode `2`.
@@ -1686,7 +1694,9 @@ impl OtaSystemSim {
             tx_status,
             captured_beacon,
             rx_mgmt_events,
-            crypto_control_wmac0: self.bus.peek_reg(CryptoController::new(WmacId::Wmac0).reg(CryptoController::GLOBAL_CTRL)),
+            crypto_control_wmac0: self
+                .bus
+                .peek_reg(CryptoController::new(WmacId::Wmac0).reg(CryptoController::GLOBAL_CTRL)),
         })
     }
 }

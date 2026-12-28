@@ -18,9 +18,9 @@ use ath11k_wcss_hw::srng_hw::{self, r0_field};
 use ath11k_wcss_hw::umac_lmac_hw::{
     init_umac_datapath, pdev_thermal, reo_reg, wbm_umcmn_reg, wmi_peer_param, CryptoController,
     HttPpduStatsIndHeader, HttRxRingSelectionCfg, HttSringSetupParams, HttSringTarget,
-    HwCipherType, HwPeerEntry, MacAssocPeerRouter, ReoQdescLutEntry,
-    RxPcuController, RxdmaController, RxdmaRingConfig, RxdmaRingKind, TclAstEntry,
-    TqmTxMpduQueueDesc, TqmTxMsduFlowDesc, UmacSringController, UmacSringTarget,
+    HwCipherType, HwPeerEntry, MacAssocPeerRouter, ReoQdescLutEntry, RxPcuController,
+    RxdmaController, RxdmaRingConfig, RxdmaRingKind, TclAstEntry, TqmTxMpduQueueDesc,
+    TqmTxMsduFlowDesc, UmacSringController, UmacSringTarget,
 };
 
 const AST_SLOTS: usize = 1024;

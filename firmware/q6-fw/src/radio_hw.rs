@@ -9,12 +9,15 @@
 //! Cargo feature `experimental_ota_rf` (OFF by default) after `#132` `console-ramoops-0` analysis.
 
 #[cfg(feature = "ipq8074")]
-use ath11k_wcss_hw::umac_lmac_hw::{wmi_peer_param, CryptoController, HwPeerEntry, PhysMmio};
+use ath11k_wcss_hw::umac_lmac_hw::{
+    wmi_peer_param, CryptoController, HwIgtkEntry, HwPeerEntry, PhysMmio,
+};
 
 use crate::version;
 
 /// WMI reports the primary channel separately from the synthesizer center.
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub struct VdevChannel {
     pub primary_mhz: u16,
     pub tune_mhz: u16,
@@ -393,6 +396,18 @@ mod ipq8074_impl {
     }
 
     pub fn on_vdev_stop(_pdev_id: u32, _vdev_id: u32) {}
+    pub fn on_secondary_vdev_stop(_pdev_id: u32, _vdev_id: u32) {}
+    pub fn on_vdev_set_param(_pdev_id: u32, _vdev_id: u8, _param_id: u32, _param_value: u32) {}
+    pub fn on_pdev_set_param(_pdev_id: u32, _param_id: u32, _param_value: u32) {}
+    pub fn on_wmm_params(_pdev_id: u32, _ac: [ath11k_ipq_fw::wmi::LinuxWmmAcParams; 4]) {}
+    pub fn on_peer_caps_update(
+        _pdev_id: u32,
+        _vdev_id: u8,
+        _sw_peer_id: u16,
+        _caps: &ath11k_ipq_fw::wmi::LinuxPeerCapabilities,
+    ) {
+    }
+    pub fn on_peer_fixed_rate(_pdev_id: u32, _sw_peer_id: u16, _wmi_rate: u32) {}
 
     pub fn on_bcn_tmpl(pdev_id: u32, vdev_id: u32, bcn_bytes: &[u8]) {
         if bcn_bytes.is_empty() {
@@ -513,6 +528,37 @@ mod ipq8074_impl {
         None
     }
 
+    pub fn poll_ppdu_stats_sample() -> Option<ath11k_ipq_fw::htt::HttPpduStatsSample> {
+        None
+    }
+
+    pub fn vdev_stats_snapshot(
+        _pdev_id: u32,
+        vdev_id: u32,
+    ) -> ath11k_ipq_fw::wmi::LinuxWmiVdevStats {
+        ath11k_ipq_fw::wmi::LinuxWmiVdevStats::empty(vdev_id)
+    }
+
+    pub fn bcn_stats_snapshot(
+        _pdev_id: u32,
+        _out: &mut [ath11k_ipq_fw::wmi::LinuxWmiBcnStats; 4],
+    ) -> usize {
+        0
+    }
+
+    pub fn peer_stats_snapshot(
+        _pdev_id: u32,
+        _sw_peer_id: u16,
+        peer_mac: [u8; 6],
+    ) -> ath11k_ipq_fw::wmi::LinuxWmiPeerStats {
+        ath11k_ipq_fw::wmi::LinuxWmiPeerStats {
+            peer_macaddr: peer_mac,
+            peer_rssi: 0,
+            peer_tx_rate_kbps: 0,
+            peer_rx_rate_kbps: 0,
+        }
+    }
+
     pub fn rx_telemetry_counters() -> (u32, u32) {
         (0, 0)
     }
@@ -588,10 +634,20 @@ mod ipq8074_impl {
     };
     #[cfg(feature = "experimental_ota_tx_1chain")]
     use ath11k_wcss_hw::umac_lmac_hw::{
-        build_hwsch_cmd_type2_tx, build_hwsch_offloaded_mgmt_tx, drain_hwsch_aux_status_srng,
-        drain_hwsch_tx_events, HwschAuxStatusEntry, HwschController, HwschSchedulerCmd,
-        HwschTxEvent, HwschTxFrameParams, PendingHwschTx, TsfTimerId, TxPcuController,
-        HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+        build_hwsch_cmd_type2_tx, build_hwsch_cmd_type2_tx_with_rate,
+        build_hwsch_offloaded_mgmt_tx, build_hwsch_offloaded_mgmt_tx_with_rate,
+        drain_hwsch_aux_status_srng, drain_hwsch_tx_events, HwschAuxStatusEntry, HwschController,
+        HwschSchedulerCmd, HwschTxEvent, HwschTxFrameParams, LegacyTxRate, PendingHwschTx,
+        TsfTimerId, TxPcuController, TxRateAttempt, HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
+    };
+
+    use ath11k_ipq_fw::htt::HttPpduStatsSample;
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    use ath11k_ipq_fw::htt::HTT_PPDU_STATS_USER_STATUS_OK;
+    use ath11k_ipq_fw::wmi::{
+        beacon_legacy_rates_mask, linux_pdev_param, linux_vdev_param, LinuxPeerCapabilities,
+        LinuxWmiBcnStats, LinuxWmiPeerStats, LinuxWmiVdevStats, LinuxWmmAcParams,
+        LEGACY_2G_RATE_CCK_MASK,
     };
 
     use crate::boot_asm;
@@ -659,6 +715,7 @@ mod ipq8074_impl {
 
     const BCN_TMPL_DDR_BASE: u32 = 0x4b95_8000; // 8 KiB (`..=0x4b95_9fff`, 4 * 2 KiB)
     const BCN_TMPL_SLOT_SIZE: u32 = 0x0800;
+    #[cfg(not(feature = "experimental_ota_tx_1chain"))]
     const MAX_BCN_SLOTS: usize = 4;
 
     /// FW-owned `RXDMA0` 128-byte `RX_MSDU_LINK` descriptor pool (`r18 == 3`, `R0 = +0x0208`,
@@ -733,13 +790,82 @@ mod ipq8074_impl {
     #[cfg(feature = "experimental_ota_tx_1chain")]
     const MGMT_TX_COMP_QUEUE_SLOTS: usize = 16;
     #[cfg(feature = "experimental_ota_tx_1chain")]
+    const PPDU_STATS_QUEUE_SLOTS: usize = 16;
+    #[cfg(feature = "experimental_ota_tx_1chain")]
     const MGMT_TX_TIMEOUT_TICKS: u32 = 40_000;
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    pub(super) const MAX_AP_VDEV_BCNS: usize = 4;
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    pub(super) const MAX_BCN_TMPL_BYTES: usize = 1024;
+
+    /// Per-VDEV static beacon template slot (zero heap allocation; DMA assembly reuses the
+    /// existing 2-slot per-MAC uncached DDR ping-pong window `0x4b95_8000..=0x4b95_9fff`).
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    #[derive(Clone, Copy)]
+    pub(super) struct VdevBeaconSlot {
+        pub active: bool,
+        pub vdev_id: u8,
+        pub privacy: bool,
+        pub ofdm_only: bool,
+        pub len: u16,
+        pub seq: u16,
+        pub tx_ok: u32,
+        pub tx_err: u32,
+        pub mac_addr: [u8; 6],
+        pub template: [u8; MAX_BCN_TMPL_BYTES],
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    impl VdevBeaconSlot {
+        const fn empty() -> Self {
+            Self {
+                active: false,
+                vdev_id: 0,
+                privacy: true,
+                ofdm_only: false,
+                len: 0,
+                seq: 0,
+                tx_ok: 0,
+                tx_err: 0,
+                mac_addr: [0; 6],
+                template: [0; MAX_BCN_TMPL_BYTES],
+            }
+        }
+    }
+
+    /// Live per-VDEV TX/RX counters returned in `WMI_REQUEST_STATS_CMDID(VDEV_STAT)`.
+    #[derive(Clone, Copy)]
+    struct VdevStatsCounters {
+        tx_frames: [u32; 4],
+        tx_retries: [u32; 4],
+        tx_failures: [u32; 4],
+        rx_frames: u32,
+        tx_not_acked: u32,
+        last_tx_rate_kbps: u32,
+        last_rx_snr_db: u8,
+    }
+
+    impl VdevStatsCounters {
+        const fn empty() -> Self {
+            Self {
+                tx_frames: [0; 4],
+                tx_retries: [0; 4],
+                tx_failures: [0; 4],
+                rx_frames: 0,
+                tx_not_acked: 0,
+                last_tx_rate_kbps: 0,
+                last_rx_snr_db: 0,
+            }
+        }
+    }
 
     #[cfg(feature = "experimental_ota_tx_1chain")]
     #[derive(Clone, Copy)]
     struct PendingMgmtTxEntry {
         tx: PendingHwschTx,
         completion: OtaMgmtTxCompletion,
+        ra_mac: [u8; 6],
+        vdev_id: u8,
         frame_paddr: u32,
         age_ticks: u32,
     }
@@ -815,6 +941,13 @@ mod ipq8074_impl {
         chan_freq_mhz: u16,
         chan_bw_mhz: u16,
         bcn_intval_tu: u32,
+        dtim_period: u8,
+        rts_threshold: u16,
+        short_slot: bool,
+        short_preamble: bool,
+        erp_protection: u32,
+        tx_power_limit_half_dbm: u8,
+        wmm_ac: [LinuxWmmAcParams; 4],
         mac_addr: [u8; 6],
         rx_local_hp_entries: u16,
         rx_link_hp_entries: u16,
@@ -831,6 +964,14 @@ mod ipq8074_impl {
         free_link_tail: u8,
         rx_pkts: u32,
         rx_bytes: u32,
+        rx_ofdm_pkts: u16,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        rx_last_ofdm_len_fc: u32,
+        rx_cck_pkts: u16,
+        rx_none_rate_pkts: u16,
+        rx_reject_pkts: u16,
+        last_rx_snr_db: u8,
+        last_rx_rate_kbps: u32,
         #[cfg(feature = "hk09_5g_phya1")]
         rx_last_mgmt_fc_len: u32,
         #[cfg(feature = "hk09_5g_phya1")]
@@ -848,21 +989,17 @@ mod ipq8074_impl {
         #[cfg(feature = "experimental_ota_tx_1chain")]
         tx_power_half_dbm: u8,
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bcn_active: bool,
+        bcn_slots: [VdevBeaconSlot; MAX_AP_VDEV_BCNS],
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bcn_vdev_id: u8,
+        bcn_rr_cursor: usize,
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bcn_privacy: bool,
+        bcn_ddr_ping: bool,
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bcn_len: u16,
-        #[cfg(feature = "experimental_ota_tx_1chain")]
-        bcn_paddr: u32,
-        #[cfg(feature = "experimental_ota_tx_1chain")]
-        bcn_seq: u16,
+        bcn_sub_tick: u8,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         next_bcn_tsf: Option<u32>,
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        pending_bcn: Option<(PendingHwschTx, u32)>,
+        pending_bcn: Option<(PendingHwschTx, u32, u8)>,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         first_tx_dma: Option<(u32, u32)>,
         #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -902,6 +1039,16 @@ mod ipq8074_impl {
         #[cfg(feature = "experimental_ota_tx_1chain")]
         hwsch_last_cmd_status: u8,
         #[cfg(feature = "experimental_ota_tx_1chain")]
+        ring9_fes_end_count: u32,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        ring9_cmd_count: u32,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        last_ring9_fes_end_w1: u32,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        last_ring9_cmd_diag: u32,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        ring9_fes_ok_count: u16,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
         pending_mgmt: Option<PendingMgmtTxEntry>,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         queued_mgmt: [Option<StagedMgmtTx>; MGMT_TX_SLOTS_PER_MAC - 1],
@@ -921,6 +1068,20 @@ mod ipq8074_impl {
                 chan_freq_mhz: default_freq,
                 chan_bw_mhz: 20,
                 bcn_intval_tu: 100,
+                dtim_period: 2,
+                rts_threshold: 2347,
+                short_slot: false,
+                short_preamble: false,
+                erp_protection: 0,
+                tx_power_limit_half_dbm: 20,
+                wmm_ac: [LinuxWmmAcParams {
+                    cwmin: 15,
+                    cwmax: 1023,
+                    aifs: 3,
+                    txoplimit: 0,
+                    acm: false,
+                    no_ack: false,
+                }; 4],
                 mac_addr: default_mac,
                 rx_local_hp_entries: 0,
                 rx_link_hp_entries: 0,
@@ -935,6 +1096,14 @@ mod ipq8074_impl {
                 free_link_tail: 0,
                 rx_pkts: 0,
                 rx_bytes: 0,
+                rx_ofdm_pkts: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                rx_last_ofdm_len_fc: 0,
+                rx_cck_pkts: 0,
+                rx_none_rate_pkts: 0,
+                rx_reject_pkts: 0,
+                last_rx_snr_db: 0,
+                last_rx_rate_kbps: 0,
                 #[cfg(feature = "hk09_5g_phya1")]
                 rx_last_mgmt_fc_len: 0,
                 #[cfg(feature = "hk09_5g_phya1")]
@@ -955,17 +1124,13 @@ mod ipq8074_impl {
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 tx_power_half_dbm: 20, // <= 10 dBm
                 #[cfg(feature = "experimental_ota_tx_1chain")]
-                bcn_active: false,
+                bcn_slots: [VdevBeaconSlot::empty(); MAX_AP_VDEV_BCNS],
                 #[cfg(feature = "experimental_ota_tx_1chain")]
-                bcn_vdev_id: 0,
+                bcn_rr_cursor: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
-                bcn_privacy: true,
+                bcn_ddr_ping: false,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
-                bcn_len: 0,
-                #[cfg(feature = "experimental_ota_tx_1chain")]
-                bcn_paddr: 0,
-                #[cfg(feature = "experimental_ota_tx_1chain")]
-                bcn_seq: 0,
+                bcn_sub_tick: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 next_bcn_tsf: None,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -1023,10 +1188,58 @@ mod ipq8074_impl {
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 hwsch_last_cmd_status: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
+                ring9_fes_end_count: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                ring9_cmd_count: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                last_ring9_fes_end_w1: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                last_ring9_cmd_diag: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                ring9_fes_ok_count: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
                 pending_mgmt: None,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 queued_mgmt: [None; MGMT_TX_SLOTS_PER_MAC - 1],
             }
+        }
+
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        pub(super) fn has_active_bcn(&self) -> bool {
+            self.bcn_slots.iter().any(|s| s.active && s.len >= 24)
+        }
+
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        fn active_bcn_count(&self) -> usize {
+            self.bcn_slots
+                .iter()
+                .filter(|s| s.active && s.len >= 24)
+                .count()
+        }
+
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        pub(super) fn find_bcn_slot(&self, vdev_id: u8) -> Option<&VdevBeaconSlot> {
+            self.bcn_slots
+                .iter()
+                .find(|s| s.active && s.len >= 24 && s.vdev_id == vdev_id)
+        }
+
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        fn find_bcn_slot_mut(&mut self, vdev_id: u8) -> Option<&mut VdevBeaconSlot> {
+            self.bcn_slots
+                .iter_mut()
+                .find(|s| s.active && s.vdev_id == vdev_id)
+        }
+
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        fn is_vdev_ofdm_only(&self, vdev_id: u8) -> bool {
+            if let Some(slot) = self.find_bcn_slot(vdev_id) {
+                return slot.ofdm_only;
+            }
+            self.bcn_slots
+                .iter()
+                .find(|s| s.active && s.len >= 24)
+                .is_some_and(|s| s.ofdm_only)
         }
     }
 
@@ -1043,6 +1256,10 @@ mod ipq8074_impl {
         vdev_start_mask: u32,
         vdev_up_armed_mask: u32,
         macs: [MacSafeState; 2],
+        vdev_stats: [VdevStatsCounters; 16],
+        peer_last_snr_db: [u8; crate::htc_wmi_htt::MAX_PEERS + 1],
+        peer_rx_rate_kbps: [u32; crate::htc_wmi_htt::MAX_PEERS + 1],
+        peer_tx_rate_kbps: [u32; crate::htc_wmi_htt::MAX_PEERS + 1],
         #[cfg(feature = "experimental_ota_tx_1chain")]
         data_tx: data_tx::State,
         #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -1051,6 +1268,14 @@ mod ipq8074_impl {
         mgmt_comp_head: usize,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         mgmt_comp_tail: usize,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        ppdu_stats_q: [HttPpduStatsSample; PPDU_STATS_QUEUE_SLOTS],
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        ppdu_stats_head: usize,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        ppdu_stats_tail: usize,
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        ppdu_stats_seq: u32,
     }
 
     impl GlobalRadioState {
@@ -1074,6 +1299,10 @@ mod ipq8074_impl {
                     MacSafeState::new(WmacId::Wmac0, 5180, [0x02, 0x80, 0x74, 0x52, 0x55, 0x54]),
                     MacSafeState::new(WmacId::Wmac2, 2412, [0x02, 0x80, 0x74, 0x52, 0x55, 0x55]),
                 ],
+                vdev_stats: [VdevStatsCounters::empty(); 16],
+                peer_last_snr_db: [0; crate::htc_wmi_htt::MAX_PEERS + 1],
+                peer_rx_rate_kbps: [0; crate::htc_wmi_htt::MAX_PEERS + 1],
+                peer_tx_rate_kbps: [0; crate::htc_wmi_htt::MAX_PEERS + 1],
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 data_tx: data_tx::State::new(),
                 #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -1089,6 +1318,14 @@ mod ipq8074_impl {
                 mgmt_comp_head: 0,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 mgmt_comp_tail: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                ppdu_stats_q: [HttPpduStatsSample::empty(); PPDU_STATS_QUEUE_SLOTS],
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                ppdu_stats_head: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                ppdu_stats_tail: 0,
+                #[cfg(feature = "experimental_ota_tx_1chain")]
+                ppdu_stats_seq: 1,
             }
         }
     }
@@ -1698,18 +1935,72 @@ mod ipq8074_impl {
     }
 
     #[cfg(feature = "experimental_ota_tx_1chain")]
+    #[inline]
+    fn tid_to_wmm_ac(tid: u8) -> usize {
+        match tid & 0x07 {
+            1 | 2 => 1, // BK
+            4 | 5 => 2, // VI
+            6 | 7 => 3, // VO
+            _ => 0,     // BE
+        }
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
     impl GlobalRadioState {
+        fn lookup_peer_snr_by_mac(&self, mac_idx: usize, ra_mac: [u8; 6]) -> u32 {
+            let mut slot = 1usize;
+            while slot <= crate::htc_wmi_htt::MAX_PEERS {
+                // SAFETY: Single-threaded Q6 T0 execution.
+                let peer = unsafe { &super::PEER_KEYS[slot] };
+                if peer.sw_peer_id == slot as u16 && peer.peer_mac == ra_mac {
+                    let snr = self.peer_last_snr_db[slot];
+                    if snr > 0 {
+                        return u32::from(snr);
+                    }
+                    break;
+                }
+                slot += 1;
+            }
+            let mac_snr = self.macs[mac_idx].last_rx_snr_db;
+            if mac_snr > 0 {
+                u32::from(mac_snr)
+            } else {
+                25
+            }
+        }
+
+        fn push_ppdu_stats(&mut self, sample: HttPpduStatsSample) {
+            let next_tail = (self.ppdu_stats_tail + 1) % PPDU_STATS_QUEUE_SLOTS;
+            if next_tail == self.ppdu_stats_head {
+                // Bounded FIFO: drop oldest unread sample so latest TX rate always reaches host.
+                self.ppdu_stats_head = (self.ppdu_stats_head + 1) % PPDU_STATS_QUEUE_SLOTS;
+            }
+            self.ppdu_stats_q[self.ppdu_stats_tail] = sample;
+            self.ppdu_stats_tail = next_tail;
+        }
+
         fn complete_mgmt(
             &mut self,
             mac_idx: usize,
             mut completion: OtaMgmtTxCompletion,
+            ra_mac: [u8; 6],
+            vdev_id: u8,
             status: u8,
         ) {
             let st = &mut self.macs[mac_idx];
             if status == 0 {
                 st.mgmt_tx_ok = st.mgmt_tx_ok.saturating_add(1);
+                completion.ack_rssi = self.lookup_peer_snr_by_mac(mac_idx, ra_mac);
             } else {
                 st.mgmt_tx_err = st.mgmt_tx_err.saturating_add(1);
+                completion.ack_rssi = 0;
+            }
+            if let Some(vs) = self.vdev_stats.get_mut(usize::from(vdev_id)) {
+                vs.tx_frames[3] = vs.tx_frames[3].saturating_add(1);
+                if status != 0 {
+                    vs.tx_failures[3] = vs.tx_failures[3].saturating_add(1);
+                    vs.tx_not_acked = vs.tx_not_acked.saturating_add(1);
+                }
             }
 
             let next_tail = (self.mgmt_comp_tail + 1) % MGMT_TX_COMP_QUEUE_SLOTS;
@@ -1724,18 +2015,24 @@ mod ipq8074_impl {
         fn process_tx_event(&mut self, mac_idx: usize, event: HwschTxEvent) {
             let st = &mut self.macs[mac_idx];
             let schedule_id = event.schedule_id();
-            let status = if let Some((tx, _)) = st
+            let status = if let Some((tx, _, bcn_vdev_id)) = st
                 .pending_bcn
                 .as_mut()
-                .filter(|(tx, _)| tx.schedule_id == schedule_id)
+                .filter(|(tx, _, _)| tx.schedule_id == schedule_id)
             {
+                let vdev_id = *bcn_vdev_id;
                 let Some(status) = tx.observe(event) else {
                     return;
                 };
                 st.pending_bcn = None;
-                self.data_tx.beacon_complete(mac_idx, status == 0);
+                self.data_tx.beacon_complete(mac_idx, vdev_id, status == 0);
                 if status == 0 {
                     st.bcn_tx_ok = st.bcn_tx_ok.saturating_add(1);
+                    if let Some(slot) = st.find_bcn_slot_mut(vdev_id) {
+                        slot.tx_ok = slot.tx_ok.saturating_add(1);
+                    }
+                } else if let Some(slot) = st.find_bcn_slot_mut(vdev_id) {
+                    slot.tx_err = slot.tx_err.saturating_add(1);
                 }
                 status
             } else if let Some(entry) = st
@@ -1759,13 +2056,82 @@ mod ipq8074_impl {
                 let completed = *entry;
                 st.pending_mgmt = None;
                 zero_ddr(mgmt_tlv_paddr(mac_idx), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
-                self.complete_mgmt(mac_idx, completed.completion, status);
+                self.complete_mgmt(
+                    mac_idx,
+                    completed.completion,
+                    completed.ra_mac,
+                    completed.vdev_id,
+                    status,
+                );
                 status
             } else {
-                let Some(status) = self.data_tx.observe(mac_idx, event) else {
+                let Some(outcome) = self.data_tx.observe(mac_idx, event) else {
                     return;
                 };
-                status
+                let ac = tid_to_wmm_ac(outcome.tid);
+                if let Some(vs) = self.vdev_stats.get_mut(usize::from(outcome.vdev_id)) {
+                    vs.tx_frames[ac] = vs.tx_frames[ac].saturating_add(1);
+                    if outcome.status == 0 {
+                        vs.last_tx_rate_kbps = outcome.rate_kbps;
+                    } else {
+                        vs.tx_failures[ac] = vs.tx_failures[ac].saturating_add(1);
+                        vs.tx_retries[ac] =
+                            vs.tx_retries[ac].saturating_add(u32::from(outcome.retries));
+                        vs.tx_not_acked = vs.tx_not_acked.saturating_add(1);
+                    }
+                }
+                let pid = usize::from(outcome.peer_id);
+                // Linux `ath11k_update_per_peer_tx_stats` (`dp_rx.c`) unconditionally
+                // overwrites `arsta->txrate` whenever `HTT_PPDU_STATS_TAG_USR_RATE` is
+                // present, even if `mpdu_success == 0`. Emit `HTT_PPDU_STATS_IND` (and
+                // update `peer_tx_rate_kbps`) strictly on ACKed unicast deliveries so
+                // `iw station dump` `tx bitrate` always reflects true ACKed OTA TX rates.
+                if outcome.status == 0
+                    && !outcome.is_group
+                    && (1..=crate::htc_wmi_htt::MAX_PEERS).contains(&pid)
+                {
+                    self.peer_tx_rate_kbps[pid] = outcome.rate_kbps;
+                    let now_tsf =
+                        HwschController::new(mac_idx_to_wmac(mac_idx)).read_tsf1_lo(&PhysMmio);
+                    let fes_us = now_tsf.wrapping_sub(outcome.started_tsf).clamp(40, 20_000);
+                    let peer_snr = self.peer_last_snr_db[pid];
+                    let ack_snr = if peer_snr > 0 {
+                        u32::from(peer_snr)
+                    } else if self.macs[mac_idx].last_rx_snr_db > 0 {
+                        u32::from(self.macs[mac_idx].last_rx_snr_db)
+                    } else {
+                        25
+                    };
+                    let ppdu_id = self.ppdu_stats_seq;
+                    self.ppdu_stats_seq = self.ppdu_stats_seq.wrapping_add(1).max(1);
+                    self.push_ppdu_stats(HttPpduStatsSample {
+                        pdev_id: mac_idx as u8 + 1,
+                        mac_id: mac_idx as u8,
+                        ppdu_id,
+                        sched_cmdid: outcome.sched_cmdid,
+                        ring_id: HWSCH_RING_MGMT,
+                        tsf_l32: now_tsf,
+                        sw_peer_id: outcome.peer_id,
+                        tid: outcome.tid,
+                        preamble: outcome.preamble,
+                        mcs_or_rate_code: outcome.mcs_or_rate_code,
+                        nss: 1,
+                        bw_mhz: outcome.bw_mhz,
+                        gi: outcome.gi,
+                        status: HTT_PPDU_STATS_USER_STATUS_OK,
+                        ack_rssi_db: ack_snr,
+                        mpdu_tried: 1,
+                        mpdu_success: 1,
+                        long_retries: outcome.retries,
+                        short_retries: 0,
+                        msdu_success: 1,
+                        success_bytes: u32::from(outcome.frame_len),
+                        fes_duration_us: fes_us,
+                        seq_num: outcome.seq_num,
+                        is_ampdu: false,
+                    });
+                }
+                outcome.status
             };
             let st = &mut self.macs[mac_idx];
             st.hwsch_last_sched_id = schedule_id;
@@ -1820,7 +2186,7 @@ mod ipq8074_impl {
     ) -> Option<u32> {
         let is_5ghz = mac_idx == 0;
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-        let (ppdu_id, tx_pwr_half_dbm) = unsafe {
+        let (ppdu_id, tx_pwr_half_dbm, bcn_ofdm_only) = unsafe {
             let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
             if !st.vdev_up || !st.tx_armed {
                 return None;
@@ -1828,7 +2194,11 @@ mod ipq8074_impl {
             let pid = if st.ppdu_seq == 0 { 1 } else { st.ppdu_seq };
             let next_pid = pid.wrapping_add(1);
             st.ppdu_seq = if next_pid == 0 { 1 } else { next_pid };
-            (pid, st.tx_power_half_dbm.min(20))
+            (
+                pid,
+                st.tx_power_half_dbm.min(20),
+                st.is_vdev_ofdm_only(vdev_id),
+            )
         };
 
         let params = HwschTxFrameParams {
@@ -1850,6 +2220,15 @@ mod ipq8074_impl {
             tx_power_half_dbm: tx_pwr_half_dbm,
         };
 
+        // On 2.4 GHz OFDM-only BSS (OpenWrt default `legacy_rates=0`, supported rates 6..54 Mbps),
+        // transmit Beacons and Management frames at 6 Mbps OFDM instead of 11b CCK.
+        let ofdm_attempt = if !is_5ghz && bcn_ofdm_only {
+            let retries = if is_beacon || no_ack { 0 } else { 6 };
+            Some(TxRateAttempt::new(LegacyTxRate::Ofdm6M, retries))
+        } else {
+            None
+        };
+
         let mut local_tlv = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
         let cmd = if let Some((id, iv)) = protection {
             let slot = usize::from(id);
@@ -1859,14 +2238,20 @@ mod ipq8074_impl {
             // SAFETY: the WMI worker owns the peer table. No other command
             // can delete this key or reserve its next PN during construction.
             let peer = unsafe { &mut super::PEER_KEYS[slot] };
-            let (cmd, wire_iv) =
-                build_hwsch_offloaded_mgmt_tx(&mut local_tlv, &params, peer, iv).ok()?;
+            let (cmd, wire_iv) = if let Some(attempt) = ofdm_attempt {
+                build_hwsch_offloaded_mgmt_tx_with_rate(&mut local_tlv, &params, peer, iv, attempt)
+                    .ok()?
+            } else {
+                build_hwsch_offloaded_mgmt_tx(&mut local_tlv, &params, peer, iv).ok()?
+            };
             if wire_iv != iv {
                 // Only the private DMA slot is writable after WMI staging.
                 let offset = if frame_ctl & 0x8000 != 0 { 28 } else { 24 };
                 copy_to_ddr(frame_paddr + offset, &wire_iv);
             }
             cmd
+        } else if let Some(attempt) = ofdm_attempt {
+            build_hwsch_cmd_type2_tx_with_rate(&mut local_tlv, &params, attempt).ok()?
         } else {
             build_hwsch_cmd_type2_tx(&mut local_tlv, &params).ok()?
         };
@@ -1896,8 +2281,14 @@ mod ipq8074_impl {
                     &mut st.hwsch_bcn_hp,
                     &cmd,
                 )?;
-                st.pending_bcn = Some((PendingHwschTx::new(cmd.schedule_id, false), frame_paddr));
-                st.bcn_seq = st.bcn_seq.wrapping_add(1) & 0x0fff;
+                st.pending_bcn = Some((
+                    PendingHwschTx::new(cmd.schedule_id, false),
+                    frame_paddr,
+                    vdev_id,
+                ));
+                if let Some(slot) = st.find_bcn_slot_mut(vdev_id) {
+                    slot.seq = slot.seq.wrapping_add(1) & 0x0fff;
+                }
                 st.bcn_submitted = st.bcn_submitted.wrapping_add(1);
             } else {
                 if submit_hwsch_cmd(
@@ -1993,7 +2384,11 @@ mod ipq8074_impl {
             }
         };
 
-        let clamped_half_dbm = (arm_rep.target_power_qdbm / 2).clamp(2, 20);
+        let limit_half_dbm =
+            unsafe { (*RADIO_STATE.0.get()).macs[mac_idx].tx_power_limit_half_dbm };
+        let clamped_half_dbm = (arm_rep.target_power_qdbm / 2)
+            .min(limit_half_dbm.max(2))
+            .clamp(2, 20);
         let chan_num = freq_mhz_to_ieee_channel(chan_freq);
         let m3_tx_st =
             m3_loader::arm_ota_tx_1chain(master_phy.phys_base(), chan_num, clamped_half_dbm);
@@ -2060,6 +2455,24 @@ mod ipq8074_impl {
         txpcu.configure_ota_tx_single_chain(io, is_5ghz);
         if !is_5ghz {
             txpcu.configure_2g_responses(io, clamped_half_dbm);
+            // Stock `q6_fw.elf` `whal_set_timing` (`0x4b1a1fe8..0x4b1a2640`) 2.4 GHz 20 MHz
+            // `RXPCU` & `PDG` timing registers required for ERP-OFDM (`6 us` signal extension +
+            // `10 us` SIFS) response matching (`0x0D4 RECEIVED_RESPONSE_INFO`):
+            // - `WMAC2 + 0x0c0b8 bit[25] = 1` (`IS_2G_BAND`, `0x4b1a2078` + `0x4b1a25c4..dc`)
+            // - `WMAC2 + 0x0c094 = 0x5000_1408` (`320<<22 | 10<<9 | 1<<3`, `0x4b1a23ec..40`)
+            // - `WMAC2 + 0x0c0c8[31:22] = 319` (`320 MHz - 1`, `0x4b1a23c8..e4`)
+            // - `WMAC2 + 0x00000 = 0x0a` (`SIFS=10 us`), `+0x0000c = 0x14` (`slot=20 us`),
+            //   `+0x0001c = 0x156c` (`20 MHz PDG timing`, `0x4b1a2348` + `0x4b1a2638`).
+            let wmac_base = mac.phys_base();
+            let cur_b8 = io.read32(wmac_base + 0x0c0b8);
+            io.write32(wmac_base + 0x0c0b8, (cur_b8 & 0x3dff_ffff) | (1u32 << 25));
+            io.write32(wmac_base + 0x0c094, 0x5000_1408);
+            let cur_c8 = io.read32(wmac_base + 0x0c0c8);
+            io.write32(wmac_base + 0x0c0c8, (cur_c8 & 0x001f_fe30) | (319u32 << 22));
+            io.write32(wmac_base + 0x00000, 0x0000_000a);
+            io.write32(wmac_base + 0x0000c, 0x0000_0014);
+            io.write32(wmac_base + 0x0001c, 0x0000_156c);
+            io.barrier();
         }
         // Enable the individual DMA counters, including MPDUs, fetched data,
         // flush requests and GXI latency. A test-bus value alone can be idle
@@ -2112,12 +2525,14 @@ mod ipq8074_impl {
             g.data_tx.stop(mac_idx);
             let st = &mut g.macs[mac_idx];
             st.tx_armed = false;
-            st.bcn_active = false;
+            for slot in &mut st.bcn_slots {
+                slot.active = false;
+            }
             st.pending_bcn = None;
             if let Some(entry) = st.pending_mgmt.take() {
                 zero_ddr(mgmt_tlv_paddr(mac_idx), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
                 if entry.age_ticks < MGMT_TX_TIMEOUT_TICKS {
-                    g.complete_mgmt(mac_idx, entry.completion, 1);
+                    g.complete_mgmt(mac_idx, entry.completion, entry.ra_mac, entry.vdev_id, 1);
                 }
             }
             let waiting = core::mem::replace(
@@ -2125,7 +2540,7 @@ mod ipq8074_impl {
                 [None; MGMT_TX_SLOTS_PER_MAC - 1],
             );
             for frame in waiting.into_iter().flatten() {
-                g.complete_mgmt(mac_idx, frame.completion, 1);
+                g.complete_mgmt(mac_idx, frame.completion, frame.ra_mac, frame.vdev_id, 1);
             }
         }
     }
@@ -2182,7 +2597,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx141 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx229 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx124 m3=a0:");
         #[cfg(all(
@@ -2333,10 +2748,12 @@ mod ipq8074_impl {
                         tx_glut_2g = rf_cal::TxGlut2g::from_bdf(&bdf);
                     }
                     (
-                        rf_cal::BdfTpcAgcParams::from_bdf(&bdf, phy_5g)
-                            .unwrap_or_else(|_| rf_cal::BdfTpcAgcParams::conservative_defaults(0x0f)),
-                        rf_cal::BdfTpcAgcParams::from_bdf(&bdf, PhyId::PhyB_2g)
-                            .unwrap_or_else(|_| rf_cal::BdfTpcAgcParams::conservative_defaults(0x0f)),
+                        rf_cal::BdfTpcAgcParams::from_bdf(&bdf, phy_5g).unwrap_or_else(|_| {
+                            rf_cal::BdfTpcAgcParams::conservative_defaults(0x0f)
+                        }),
+                        rf_cal::BdfTpcAgcParams::from_bdf(&bdf, PhyId::PhyB_2g).unwrap_or_else(
+                            |_| rf_cal::BdfTpcAgcParams::conservative_defaults(0x0f),
+                        ),
                     )
                 }
                 Err(_) => (
@@ -2354,8 +2771,7 @@ mod ipq8074_impl {
         // ath11k places the per-unit calibration image in the second half
         // of the IPQ8074 QMI board-data mapping.
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        if bdf_addr == u64::from(DEFAULT_BDF_DDR_BASE)
-            && bdf_size as usize >= 2 * IPQ8074_BDF_SIZE
+        if bdf_addr == u64::from(DEFAULT_BDF_DDR_BASE) && bdf_size as usize >= 2 * IPQ8074_BDF_SIZE
         {
             // SAFETY: Both images fit in the fixed 256 KiB QMI allocation above.
             let calibration = unsafe {
@@ -2452,6 +2868,37 @@ mod ipq8074_impl {
             }
             None => (target_freq, 0),
         };
+
+        // Mandatory Stage C RF safety on channel switch (`WMI_VDEV_RESTART_REQUEST_CMDID`):
+        // If TX (or M3 RX) is already armed on this MAC, disarm & mute PA cleanly BEFORE
+        // retuning the synthesizer/baseband so `on_vdev_up` re-arms M3 TX channel & 2G GLUT
+        // for the new frequency instead of leaving TX stuck on the old channel!
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        {
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            let was_tx_armed = unsafe { (*RADIO_STATE.0.get()).macs[mac_idx].tx_armed };
+            if was_tx_armed {
+                let mut io = PhysMmio;
+                disarm_single_chain_tx_and_mute_pa(&mut io, mac_idx);
+            }
+        }
+        #[cfg(feature = "hk09_5g_phya1")]
+        if pdev_id == 1 || pdev_id == 2 {
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            let was_cck_armed = unsafe { (*RADIO_STATE.0.get()).macs[mac_idx].cck_armed };
+            if was_cck_armed {
+                let phy_base = if pdev_id == 2 {
+                    PhyId::PhyB_2g.phys_base()
+                } else {
+                    PhyId::PhyA0_5gHi.phys_base()
+                };
+                let _ = m3_loader::disarm_cck_rx_2g(phy_base);
+                // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                unsafe {
+                    (*RADIO_STATE.0.get()).macs[mac_idx].cck_armed = false;
+                }
+            }
+        }
 
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
@@ -2656,13 +3103,16 @@ mod ipq8074_impl {
         let mut io = PhysMmio;
 
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-        let need_rx_arm = unsafe {
+        let (was_up, need_rx_arm) = unsafe {
             let g = &mut *RADIO_STATE.0.get();
             g.vdev_up_armed_mask |= 1u32 << mac_idx;
             let st = &mut g.macs[mac_idx];
+            let was_up = st.vdev_up;
             st.vdev_up = true;
-            st.mac_addr = mac_addr;
-            !st.rx_armed
+            if !was_up {
+                st.mac_addr = mac_addr;
+            }
+            (was_up, !st.rx_armed)
         };
 
         let rxpcu = RxPcuController::new(wmac);
@@ -2680,18 +3130,22 @@ mod ipq8074_impl {
 
         // 3. Configure MAC/BSSID + run stock `whal_rx_pcu_flush` (`+0x0a220 PHY_OFF` -> `+0x063c8`
         //    pause -> `+0x0c46c` flush -> restore `+0x063c8 |= 2`) & FW-only `RXOLE`/`RXPCU` filters
-        //    BEFORE arming/resetting the 4 FW-owned `RXDMA0` SRNG rings so warm reload never leaves
-        //    `RXDMA0` wedged or clears `+0x063c8` after `arm_fw_local_rxdma`!
-        rxpcu.set_mac_and_bssid(&mut io, mac_addr, bssid);
-        rxpcu.set_ap_mode(&mut io, is_ap && cfg!(feature = "experimental_ota_tx_1chain"));
-        rxpcu.enable_nss_safe_fw_mgmt_rx(&mut io, 0x0f);
-        // Preserve dynamic RXOLE FP Data routing state (0 peers -> Mgmt-only DROP-all;
-        // An associated STA can receive data through SW buffers and RXDMA2REO.
-        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-        unsafe {
-            (*RADIO_STATE.0.get()).macs[mac_idx]
-                .assoc_router
-                .sync_hw_after_vdev_up(&mut io);
+        //    ONLY when bringing up the primary vdev (never disturb an already-live AP on a 2nd VAP!).
+        if !was_up {
+            rxpcu.set_mac_and_bssid(&mut io, mac_addr, bssid);
+            rxpcu.set_ap_mode(
+                &mut io,
+                is_ap && cfg!(feature = "experimental_ota_tx_1chain"),
+            );
+            rxpcu.enable_nss_safe_fw_mgmt_rx(&mut io, 0x0f);
+            // Preserve dynamic RXOLE FP Data routing state (0 peers -> Mgmt-only DROP-all;
+            // An associated STA can receive data through SW buffers and RXDMA2REO.
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                (*RADIO_STATE.0.get()).macs[mac_idx]
+                    .assoc_router
+                    .sync_hw_after_vdev_up(&mut io);
+            }
         }
 
         if need_rx_arm {
@@ -2753,7 +3207,177 @@ mod ipq8074_impl {
             let need_tx_arm = unsafe { !(*RADIO_STATE.0.get()).macs[mac_idx].tx_armed };
             if need_tx_arm {
                 arm_single_chain_tx(&mut io, mac_idx, pdev_to_phy(pdev_id));
+                // Resume beaconing automatically after a `VDEV_RESTART` channel switch for any
+                // cached AP beacon templates on this MAC.
+                if is_ap {
+                    // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                    unsafe {
+                        let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+                        if st.tx_armed {
+                            for slot in &mut st.bcn_slots {
+                                if slot.len >= 24 {
+                                    slot.active = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    /// Teardown for a non-last VAP stopping/deleting while at least one sibling VAP remains UP
+    /// on the same MAC (`pdev_id`). Clears ONLY `vdev_id`'s beacon slot, stats, and group TX state
+    /// without touching `tx_armed`, PA mute, M3 RX/TX, or `RXPCU`.
+    pub fn on_secondary_vdev_stop(pdev_id: u32, vdev_id: u32) {
+        let vid = (vdev_id & 0x0f) as u8;
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            let g = &mut *RADIO_STATE.0.get();
+            g.vdev_stats[usize::from(vid)] = VdevStatsCounters::empty();
+            #[cfg(feature = "experimental_ota_tx_1chain")]
+            {
+                let mac_idx = pdev_to_mac_idx(pdev_id);
+                if let Some(slot) = g.macs[mac_idx].find_bcn_slot_mut(vid) {
+                    *slot = VdevBeaconSlot::empty();
+                }
+                g.data_tx.clear_vdev(mac_idx, vid);
+            }
+        }
+        #[cfg(not(feature = "experimental_ota_tx_1chain"))]
+        {
+            let _ = pdev_id;
+        }
+    }
+
+    pub fn on_vdev_set_param(pdev_id: u32, vdev_id: u8, param_id: u32, param_value: u32) {
+        let mac_idx = pdev_to_mac_idx(pdev_id);
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            let g = &mut *RADIO_STATE.0.get();
+            let st = &mut g.macs[mac_idx];
+            match param_id {
+                linux_vdev_param::BEACON_INTERVAL if (16..=65535).contains(&param_value) => {
+                    st.bcn_intval_tu = param_value;
+                }
+                linux_vdev_param::DTIM_PERIOD if (1..=255).contains(&param_value) => {
+                    st.dtim_period = param_value as u8;
+                }
+                linux_vdev_param::RTS_THRESHOLD => {
+                    st.rts_threshold = param_value.min(u32::from(u16::MAX)) as u16;
+                }
+                linux_vdev_param::SLOT_TIME => {
+                    st.short_slot = param_value == linux_vdev_param::SLOT_TIME_SHORT;
+                }
+                linux_vdev_param::PREAMBLE => {
+                    let short = param_value == linux_vdev_param::PREAMBLE_SHORT;
+                    st.short_preamble = short;
+                    #[cfg(feature = "experimental_ota_tx_1chain")]
+                    g.data_tx.set_vdev_short_preamble(vdev_id, short);
+                }
+                linux_vdev_param::PROTECTION_MODE => {
+                    st.erp_protection = param_value;
+                }
+                linux_vdev_param::FIXED_RATE => {
+                    #[cfg(feature = "experimental_ota_tx_1chain")]
+                    g.data_tx.set_vdev_fixed_rate(vdev_id, param_value);
+                }
+                linux_vdev_param::SGI => {
+                    #[cfg(feature = "experimental_ota_tx_1chain")]
+                    g.data_tx.set_vdev_sgi(vdev_id, param_value != 0);
+                }
+                linux_vdev_param::LDPC => {
+                    #[cfg(feature = "experimental_ota_tx_1chain")]
+                    g.data_tx.set_vdev_ldpc(vdev_id, param_value != 0);
+                }
+                linux_vdev_param::TXPOWER_SCALE_DECR_DB => {
+                    let decr_half = (param_value.min(20) * 2) as u8;
+                    st.tx_power_limit_half_dbm = 20u8.saturating_sub(decr_half).max(2);
+                }
+                _ => {}
+            }
+        }
+        #[cfg(not(feature = "experimental_ota_tx_1chain"))]
+        let _ = vdev_id;
+    }
+
+    pub fn on_pdev_set_param(pdev_id: u32, param_id: u32, param_value: u32) {
+        let mac_idx = pdev_to_mac_idx(pdev_id);
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+            match param_id {
+                linux_pdev_param::TXPOWER_LIMIT2G if mac_idx == 1 => {
+                    // Linux passes limit in 0.5 dBm units; strictly cap <= 20 (10 dBm) for Stage C.
+                    st.tx_power_limit_half_dbm = param_value.clamp(2, 20) as u8;
+                    #[cfg(feature = "experimental_ota_tx_1chain")]
+                    {
+                        st.tx_power_half_dbm = st.tx_power_half_dbm.min(st.tx_power_limit_half_dbm);
+                    }
+                }
+                linux_pdev_param::TXPOWER_LIMIT5G if mac_idx == 0 => {
+                    st.tx_power_limit_half_dbm = param_value.clamp(2, 20) as u8;
+                    #[cfg(feature = "experimental_ota_tx_1chain")]
+                    {
+                        st.tx_power_half_dbm = st.tx_power_half_dbm.min(st.tx_power_limit_half_dbm);
+                    }
+                }
+                linux_pdev_param::TXPOWER_DECR_DB => {
+                    let decr_half = (param_value.min(20) * 2) as u8;
+                    st.tx_power_limit_half_dbm = 20u8.saturating_sub(decr_half).max(2);
+                }
+                linux_pdev_param::PROTECTION_MODE => {
+                    st.erp_protection = param_value;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn on_wmm_params(pdev_id: u32, ac: [LinuxWmmAcParams; 4]) {
+        let mac_idx = pdev_to_mac_idx(pdev_id);
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            (*RADIO_STATE.0.get()).macs[mac_idx].wmm_ac = ac;
+        }
+    }
+
+    pub fn on_peer_caps_update(
+        pdev_id: u32,
+        vdev_id: u8,
+        sw_peer_id: u16,
+        caps: &LinuxPeerCapabilities,
+    ) {
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        {
+            let _ = pdev_id;
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                (*RADIO_STATE.0.get())
+                    .data_tx
+                    .update_peer_caps(vdev_id, sw_peer_id, caps);
+            }
+        }
+        #[cfg(not(feature = "experimental_ota_tx_1chain"))]
+        {
+            let _ = (pdev_id, vdev_id, sw_peer_id, caps);
+        }
+    }
+
+    pub fn on_peer_fixed_rate(pdev_id: u32, sw_peer_id: u16, wmi_rate: u32) {
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        {
+            let _ = pdev_id;
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                (*RADIO_STATE.0.get())
+                    .data_tx
+                    .set_peer_fixed_rate(sw_peer_id, wmi_rate);
+            }
+        }
+        #[cfg(not(feature = "experimental_ota_tx_1chain"))]
+        {
+            let _ = (pdev_id, sw_peer_id, wmi_rate);
         }
     }
 
@@ -2797,12 +3421,20 @@ mod ipq8074_impl {
 
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
-            let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+            let g = &mut *RADIO_STATE.0.get();
+            if _vdev_id < 16 {
+                g.vdev_stats[_vdev_id as usize] = VdevStatsCounters::empty();
+            }
+            let st = &mut g.macs[mac_idx];
             st.vdev_up = false;
             st.assoc_router.reset_to_mgmt_only(&mut io);
             #[cfg(feature = "experimental_ota_tx_1chain")]
             {
-                st.bcn_active = false;
+                for slot in &mut st.bcn_slots {
+                    *slot = VdevBeaconSlot::empty();
+                }
+                st.bcn_rr_cursor = 0;
+                st.bcn_sub_tick = 0;
             }
         }
     }
@@ -2815,39 +3447,48 @@ mod ipq8074_impl {
             return;
         }
         #[cfg(not(feature = "experimental_ota_tx_1chain"))]
-        let slot = (vdev_id as usize) % MAX_BCN_SLOTS;
-        #[cfg(feature = "experimental_ota_tx_1chain")]
-        let slot = {
-            // Use the other half of this MAC's template pair until the DMA read is complete.
-            let mac_idx = pdev_to_mac_idx(pdev_id);
-            let first = mac_idx * (MAX_BCN_SLOTS / 2);
-            let first_paddr = BCN_TMPL_DDR_BASE + first as u32 * BCN_TMPL_SLOT_SIZE;
-            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-            let pending = unsafe { (*RADIO_STATE.0.get()).macs[mac_idx].pending_bcn };
-            first + usize::from(pending.map(|(_, addr)| addr) == Some(first_paddr))
-        };
-        let dst_paddr = BCN_TMPL_DDR_BASE + (slot as u32) * BCN_TMPL_SLOT_SIZE;
-        copy_to_ddr(dst_paddr, bcn_bytes);
-
+        {
+            let slot = (vdev_id as usize) % MAX_BCN_SLOTS;
+            let dst_paddr = BCN_TMPL_DDR_BASE + (slot as u32) * BCN_TMPL_SLOT_SIZE;
+            copy_to_ddr(dst_paddr, bcn_bytes);
+            let _ = pdev_id;
+        }
         #[cfg(feature = "experimental_ota_tx_1chain")]
         {
+            if bcn_bytes.len() > MAX_BCN_TMPL_BYTES {
+                return;
+            }
             let mac_idx = pdev_to_mac_idx(pdev_id);
+            let vid = vdev_id as u8;
             let mut bcn_ta = [0u8; 6];
             bcn_ta.copy_from_slice(&bcn_bytes[10..16]);
+            let rates_mask = beacon_legacy_rates_mask(bcn_bytes);
+            let ofdm_only = rates_mask != 0 && (rates_mask & LEGACY_2G_RATE_CCK_MASK) == 0;
+            let privacy = bcn_bytes[34] & (1 << 4) != 0;
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             unsafe {
                 let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
-                st.bcn_active = true;
-                st.bcn_vdev_id = vdev_id as u8;
-                st.bcn_privacy = bcn_bytes[34] & (1 << 4) != 0;
-                st.bcn_len = bcn_bytes.len() as u16;
-                st.bcn_paddr = dst_paddr;
-                st.mac_addr = bcn_ta;
+                let existing = st
+                    .bcn_slots
+                    .iter()
+                    .position(|s| s.active && s.vdev_id == vid);
+                let target_idx = existing.or_else(|| st.bcn_slots.iter().position(|s| !s.active));
+                let Some(idx) = target_idx else {
+                    return;
+                };
+                let was_empty = !st.has_active_bcn();
+                let slot = &mut st.bcn_slots[idx];
+                slot.active = true;
+                slot.vdev_id = vid;
+                slot.privacy = privacy;
+                slot.ofdm_only = ofdm_only;
+                slot.len = bcn_bytes.len() as u16;
+                slot.mac_addr = bcn_ta;
+                slot.template[..bcn_bytes.len()].copy_from_slice(bcn_bytes);
+                if was_empty || idx == 0 {
+                    st.mac_addr = bcn_ta;
+                }
             }
-        }
-        #[cfg(not(feature = "experimental_ota_tx_1chain"))]
-        {
-            let _ = pdev_id;
         }
     }
 
@@ -3145,6 +3786,8 @@ mod ipq8074_impl {
         unsafe {
             (*RADIO_STATE.0.get()).macs[mac_idx].pending_mgmt = Some(PendingMgmtTxEntry {
                 completion,
+                ra_mac: frame.ra_mac,
+                vdev_id: frame.vdev_id,
                 frame_paddr: frame.frame_paddr,
                 tx: PendingHwschTx::new(schedule_id, !no_ack),
                 age_ticks: 0,
@@ -3163,7 +3806,7 @@ mod ipq8074_impl {
                 return;
             };
             let expired = hwsch.read_tsf1_lo(&PhysMmio).wrapping_sub(frame.expires) < 0x8000_0000
-                || (st.bcn_active && frame.vdev_id != st.bcn_vdev_id);
+                || (st.has_active_bcn() && st.find_bcn_slot(frame.vdev_id).is_none());
             if !expired && mgmt_busy(state, mac_idx, hwsch) {
                 return;
             }
@@ -3175,7 +3818,13 @@ mod ipq8074_impl {
         if expired || !submit_staged_mgmt(mac_idx, frame, None) {
             // SAFETY: the frame has been removed and has no HWSCH owner.
             unsafe {
-                (*RADIO_STATE.0.get()).complete_mgmt(mac_idx, frame.completion, 1);
+                (*RADIO_STATE.0.get()).complete_mgmt(
+                    mac_idx,
+                    frame.completion,
+                    frame.ra_mac,
+                    frame.vdev_id,
+                    1,
+                );
             }
         }
     }
@@ -3364,12 +4013,27 @@ mod ipq8074_impl {
     }
 
     #[cfg(feature = "experimental_ota_tx_1chain")]
-    pub(super) fn retire_buffered_peer(pdev_id: u32, sw_peer_id: u16) {
-        // SAFETY: peer changes and scheduler polling run on the Q6 worker.
+    pub(super) fn discard_buffered_peer(pdev_id: u32, sw_peer_id: u16) {
+        // SAFETY: key changes and scheduler polling run on the Q6 worker.
         unsafe {
             (*RADIO_STATE.0.get())
                 .data_tx
-                .retire_peer(pdev_to_mac_idx(pdev_id), sw_peer_id);
+                .discard_buffered_for_peer(pdev_to_mac_idx(pdev_id), sw_peer_id);
+        }
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    pub(super) fn retire_buffered_peer(pdev_id: u32, sw_peer_id: u16) {
+        // SAFETY: peer changes and scheduler polling run on the Q6 worker.
+        unsafe {
+            let g = &mut *RADIO_STATE.0.get();
+            let slot = usize::from(sw_peer_id);
+            if (1..=crate::htc_wmi_htt::MAX_PEERS).contains(&slot) {
+                g.peer_last_snr_db[slot] = 0;
+                g.peer_rx_rate_kbps[slot] = 0;
+                g.peer_tx_rate_kbps[slot] = 0;
+            }
+            g.data_tx.retire_peer(pdev_to_mac_idx(pdev_id), sw_peer_id);
         }
     }
 
@@ -3424,6 +4088,83 @@ mod ipq8074_impl {
                         // SAFETY: Only Q6 T0 consumes this MAC's status rings.
                         let g = unsafe { &mut *RADIO_STATE.0.get() };
                         let mut current_fes = g.macs[mac_idx].current_fes;
+                        // Read-only Ring 9 `TX_FES_STATUS_END` (`0x0c6`) word1 X-ray latch
+                        // before draining, exposing `underflow (bit12)`, `transmit_result [16:13]`,
+                        // and `actual_received_ack_type [22:20]` in `pdev_stats +0xa0`.
+                        {
+                            let ring_len = ring_slice.len();
+                            let max_valid_tlv_dw = (ring_len / 2).max(4);
+                            let mut cur = usize::from(cur_tp) % ring_len;
+                            let target = usize::from(hp_dw) % ring_len;
+                            let mut guard = 0usize;
+                            let mut fes = current_fes;
+                            let base_ptr = ring_slice.as_ptr();
+                            while cur != target && guard < ring_len {
+                                let avail = if target >= cur {
+                                    target - cur
+                                } else {
+                                    ring_len - cur + target
+                                };
+                                // SAFETY: `cur < ring_len`, pointing inside `ring_slice`.
+                                let hdr = unsafe { ptr::read_volatile(base_ptr.add(cur)) };
+                                let (tag, len_bytes, _) = umac_lmac_hw::decode_hw_tlv_header(hdr);
+                                let payload_dw = usize::from(len_bytes).div_ceil(4);
+                                let total_dw = 1usize.saturating_add(payload_dw);
+                                if total_dw > max_valid_tlv_dw || total_dw > avail {
+                                    break;
+                                }
+                                let word = |index: usize| unsafe {
+                                    ptr::read_volatile(base_ptr.add((cur + index) % ring_len))
+                                };
+                                if tag == 0x0c3 {
+                                    fes = (len_bytes >= 12).then(|| word(1));
+                                } else if tag == 0x0c6 {
+                                    if let Some(sched_id) = fes {
+                                        if ((sched_id >> 8) & 0x1f) == u32::from(HWSCH_RING_MGMT)
+                                            && len_bytes >= 28
+                                        {
+                                            let w1 = word(1);
+                                            let fes_res = (w1 >> 13) & 0xf;
+                                            let st = &mut g.macs[mac_idx];
+                                            st.ring9_fes_end_count =
+                                                st.ring9_fes_end_count.saturating_add(1);
+                                            if fes_res == 0 {
+                                                st.ring9_fes_ok_count =
+                                                    st.ring9_fes_ok_count.saturating_add(1);
+                                            }
+                                            st.last_ring9_fes_end_w1 = w1;
+                                            st.last_ring9_cmd_diag = (st.last_ring9_cmd_diag
+                                                & 0xffff_0000)
+                                                | (st.ring9_fes_end_count & 0xffff);
+                                        }
+                                    }
+                                    fes = None;
+                                } else if tag == HwschAuxStatusEntry::TAG_SCH_CMD_STATUS
+                                    && len_bytes == 44
+                                {
+                                    let w2 = word(2);
+                                    let ring_id = ((w2 >> 16) & 0x1f) as u8;
+                                    if ring_id == HWSCH_RING_MGMT {
+                                        let w3 = word(3);
+                                        let exec_status = ((w2 >> 27) & 0x0f) as u8;
+                                        let cmd_status =
+                                            if exec_status == 0 && (w2 & (1 << 31)) != 0 {
+                                                0x10u8
+                                            } else {
+                                                exec_status
+                                            };
+                                        let flush_reason = (w3 >> 18) & 0xff;
+                                        let st = &mut g.macs[mac_idx];
+                                        st.ring9_cmd_count = st.ring9_cmd_count.saturating_add(1);
+                                        st.last_ring9_cmd_diag = (u32::from(cmd_status) << 24)
+                                            | (flush_reason << 16)
+                                            | (st.ring9_fes_end_count & 0xffff);
+                                    }
+                                }
+                                cur = (cur + total_dw) % ring_len;
+                                guard += total_dw;
+                            }
+                        }
                         let (new_tp, summary) = drain_hwsch_tx_events(
                             ring_slice,
                             cur_tp,
@@ -3481,9 +4222,21 @@ mod ipq8074_impl {
                                         st.aux_entry0_seen = true;
                                     }
                                     if entry.is_cmd_status() {
+                                        if entry.ring_id == HWSCH_RING_MGMT {
+                                            st.ring9_cmd_count =
+                                                st.ring9_cmd_count.saturating_add(1);
+                                            st.last_ring9_cmd_diag =
+                                                (u32::from(entry.command_status()) << 24)
+                                                    | ((u32::from(entry.flush_reason) & 0xff)
+                                                        << 16)
+                                                    | (st.ring9_fes_end_count & 0xffff);
+                                        }
                                         // A flush after repeated requeues pauses only this ring.
                                         if entry.was_paused
-                                            && matches!(entry.ring_id, HWSCH_RING_BEACON | HWSCH_RING_MGMT)
+                                            && matches!(
+                                                entry.ring_id,
+                                                HWSCH_RING_BEACON | HWSCH_RING_MGMT
+                                            )
                                         {
                                             io.write32_barrier(
                                                 hwsch.reg(HwschController::RING_PAUSED_STATUS),
@@ -3512,7 +4265,13 @@ mod ipq8074_impl {
                                     g.macs[mac_idx].pending_mgmt = None;
                                     zero_ddr(mgmt_tlv_paddr(mac_idx), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
                                 }
-                                g.complete_mgmt(mac_idx, expired.completion, 1);
+                                g.complete_mgmt(
+                                    mac_idx,
+                                    expired.completion,
+                                    expired.ra_mac,
+                                    expired.vdev_id,
+                                    1,
+                                );
                             }
                         }
                     }
@@ -3521,7 +4280,8 @@ mod ipq8074_impl {
                     let state = unsafe { &mut *RADIO_STATE.0.get() };
                     let data_scheduled = state.data_tx.scheduled(mac_idx);
                     let st = &mut state.macs[mac_idx];
-                    if st.vdev_up && st.bcn_active && st.bcn_len >= 24 && st.bcn_paddr != 0 {
+                    let active_bcns = st.active_bcn_count();
+                    if st.vdev_up && active_bcns > 0 {
                         let now = hwsch.read_tsf1_lo(&io);
                         let due = st.next_bcn_tsf.unwrap_or(now);
                         let late = now.wrapping_sub(due);
@@ -3534,27 +4294,56 @@ mod ipq8074_impl {
                             && hwsch.read_cmd_ring_tp(&io, HWSCH_RING_BEACON).ok()
                                 == Some(st.hwsch_bcn_hp)
                         {
-                            let period = beacon_period_us(st.bcn_intval_tu);
-                            let base = if late >= period { now } else { due };
-                            st.next_bcn_tsf = Some(base.wrapping_add(period));
-                            state.data_tx.beacon_tick(mac_idx);
-                            let (frame, length) = state.data_tx.beacon(mac_idx, st);
-                            let _ = submit_1chain_cmd_type2_frame(
-                                &mut io,
-                                mac_idx,
-                                HWSCH_RING_BEACON,
-                                bcn_tlv_paddr(mac_idx),
-                                frame,
-                                length,
-                                st.bcn_vdev_id,
-                                true,
-                                true,
-                                0x0080,
-                                st.bcn_seq,
-                                [0xff; 6],
-                                st.mac_addr,
-                                None,
-                            );
+                            // Round-robin across all active AP VDEVs on this MAC with staggered
+                            // TBTT spacing (`period / active_bcns`) so each SSID beacons cleanly.
+                            let mut chosen: Option<usize> = None;
+                            let mut probe = 0usize;
+                            while probe < MAX_AP_VDEV_BCNS {
+                                let idx = (st.bcn_rr_cursor + probe) % MAX_AP_VDEV_BCNS;
+                                if st.bcn_slots[idx].active && st.bcn_slots[idx].len >= 24 {
+                                    chosen = Some(idx);
+                                    st.bcn_rr_cursor = (idx + 1) % MAX_AP_VDEV_BCNS;
+                                    break;
+                                }
+                                probe += 1;
+                            }
+                            if let Some(slot_idx) = chosen {
+                                let full_period = beacon_period_us(st.bcn_intval_tu);
+                                let sub_period = (full_period / (active_bcns as u32)).max(16_384);
+                                let base = if late >= sub_period { now } else { due };
+                                st.next_bcn_tsf = Some(base.wrapping_add(sub_period));
+                                if (st.bcn_sub_tick as usize) % active_bcns == 0 {
+                                    state.data_tx.beacon_tick(mac_idx);
+                                }
+                                st.bcn_sub_tick = st.bcn_sub_tick.wrapping_add(1);
+                                let stride = BCN_TMPL_SLOT_SIZE;
+                                let first = BCN_TMPL_DDR_BASE + mac_idx as u32 * 2 * stride;
+                                let target_ddr = if st.bcn_ddr_ping {
+                                    first + stride
+                                } else {
+                                    first
+                                };
+                                st.bcn_ddr_ping = !st.bcn_ddr_ping;
+                                let bcn = st.bcn_slots[slot_idx];
+                                let (frame, length) =
+                                    state.data_tx.beacon_slot(mac_idx, &bcn, target_ddr);
+                                let _ = submit_1chain_cmd_type2_frame(
+                                    &mut io,
+                                    mac_idx,
+                                    HWSCH_RING_BEACON,
+                                    bcn_tlv_paddr(mac_idx),
+                                    frame,
+                                    length,
+                                    bcn.vdev_id,
+                                    true,
+                                    true,
+                                    0x0080,
+                                    bcn.seq,
+                                    [0xff; 6],
+                                    bcn.mac_addr,
+                                    None,
+                                );
+                            }
                         }
                     }
                     poll_queued_mgmt(mac_idx, &hwsch);
@@ -3786,21 +4575,85 @@ mod ipq8074_impl {
                                     &pkt_buf[info.payload_offset..info.payload_offset + copy_len],
                                 );
                                 let is_5g = rx_mac == 0;
+                                let rate_kbps = info.legacy_rate_kbps.unwrap_or(if is_5g {
+                                    6000
+                                } else {
+                                    1000
+                                });
+                                let snr_clamped = info.snr_db.clamp(0, 95) as u8;
+                                let mut ta_mac = [0u8; 6];
+                                ta_mac.copy_from_slice(&out_frame[10..16]);
+                                let hwsch_rx = HwschController::new(mac_idx_to_wmac(rx_mac));
+                                let tsf_u32 =
+                                    io.read32(hwsch_rx.reg(HwschController::TSF1_LIVE_HI));
                                 // SAFETY: Single-threaded bare-metal Q6 T0 execution.
                                 let new_pkts = unsafe {
-                                    let st = &mut (*RADIO_STATE.0.get()).macs[rx_mac];
+                                    let g = &mut *RADIO_STATE.0.get();
+                                    let st = &mut g.macs[rx_mac];
                                     st.rx_pkts = st.rx_pkts.saturating_add(1);
                                     st.rx_bytes = st.rx_bytes.saturating_add(copy_len as u32);
+                                    match info.legacy_rate_kbps {
+                                        Some(1000 | 2000 | 5500 | 11000) => {
+                                            st.rx_cck_pkts = st.rx_cck_pkts.saturating_add(1);
+                                        }
+                                        Some(_) => {
+                                            st.rx_ofdm_pkts = st.rx_ofdm_pkts.saturating_add(1);
+                                            #[cfg(feature = "experimental_ota_tx_1chain")]
+                                            {
+                                                st.rx_last_ofdm_len_fc =
+                                                    (((copy_len as u32) & 0xffff) << 16)
+                                                        | u32::from(info.frame_ctl);
+                                            }
+                                        }
+                                        None => {
+                                            st.rx_none_rate_pkts =
+                                                st.rx_none_rate_pkts.saturating_add(1);
+                                        }
+                                    }
+                                    if snr_clamped > 0 {
+                                        st.last_rx_snr_db = snr_clamped;
+                                    }
+                                    st.last_rx_rate_kbps = rate_kbps;
                                     #[cfg(feature = "hk09_5g_phya1")]
                                     {
                                         st.rx_last_mgmt_fc_len = (u32::from(info.frame_ctl) << 16)
                                             | ((copy_len as u32) & 0xffff);
+                                    }
+                                    // Attribute RX SNR, rate, and frame count to matching peer/VDEV.
+                                    let mut pslot = 1usize;
+                                    while pslot <= crate::htc_wmi_htt::MAX_PEERS {
+                                        let peer = &super::PEER_KEYS[pslot];
+                                        if peer.sw_peer_id == pslot as u16
+                                            && peer.peer_mac == ta_mac
+                                        {
+                                            if snr_clamped > 0 {
+                                                g.peer_last_snr_db[pslot] = snr_clamped;
+                                            }
+                                            g.peer_rx_rate_kbps[pslot] = rate_kbps;
+                                            if let Some(vs) =
+                                                g.vdev_stats.get_mut(usize::from(peer.vdev_id))
+                                            {
+                                                vs.rx_frames = vs.rx_frames.saturating_add(1);
+                                                if snr_clamped > 0 {
+                                                    vs.last_rx_snr_db = snr_clamped;
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        pslot += 1;
                                     }
                                     st.rx_pkts
                                 };
                                 if new_pkts == 1 || (new_pkts & 0x3f) == 0 {
                                     publish_smem_telemetry();
                                 }
+                                let phy_mode = if is_5g {
+                                    0 // MODE_11A
+                                } else if matches!(rate_kbps, 1000 | 2000 | 5500 | 11000) {
+                                    2 // MODE_11B
+                                } else {
+                                    1 // MODE_11G
+                                };
                                 result_meta = Some(OtaRxMgmtMeta {
                                     protection: info.protection,
                                     header: ath11k_ipq_fw::wmi::WmiMgmtRxMeta {
@@ -3809,19 +4662,20 @@ mod ipq8074_impl {
                                         freq_mhz: u32::from(chan_freq),
                                         rssi_dbm: info.rssi_dbm,
                                         snr_db: info.snr_db,
-                                        rate_kbps: info.legacy_rate_kbps.unwrap_or(if is_5g {
-                                            6000
-                                        } else {
-                                            1000
-                                        }),
-                                        phy_mode: if is_5g { 0 } else { 2 },
+                                        rate_kbps,
+                                        phy_mode,
                                         tsf_l32: info.tsf_l32,
-                                        tsf_u32: 0,
+                                        tsf_u32,
                                     },
                                     frame_len: copy_len,
                                 });
                             }
                         } else {
+                            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                            unsafe {
+                                let st = &mut (*RADIO_STATE.0.get()).macs[rx_mac];
+                                st.rx_reject_pkts = st.rx_reject_pkts.saturating_add(1);
+                            }
                             #[cfg(feature = "hk09_5g_phya1")]
                             {
                                 let diag = diagnose_rxdma_local_pkt_reject(pkt_buf, hint);
@@ -3931,6 +4785,110 @@ mod ipq8074_impl {
         #[cfg(not(feature = "experimental_ota_tx_1chain"))]
         {
             None
+        }
+    }
+
+    pub fn poll_ppdu_stats_sample() -> Option<HttPpduStatsSample> {
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        {
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                let g = &mut *RADIO_STATE.0.get();
+                if g.ppdu_stats_head == g.ppdu_stats_tail {
+                    return None;
+                }
+                let sample = g.ppdu_stats_q[g.ppdu_stats_head];
+                g.ppdu_stats_head = (g.ppdu_stats_head + 1) % PPDU_STATS_QUEUE_SLOTS;
+                Some(sample)
+            }
+        }
+        #[cfg(not(feature = "experimental_ota_tx_1chain"))]
+        {
+            None
+        }
+    }
+
+    pub fn vdev_stats_snapshot(pdev_id: u32, vdev_id: u32) -> LinuxWmiVdevStats {
+        let mut out = LinuxWmiVdevStats::empty(vdev_id);
+        let mac_idx = pdev_to_mac_idx(pdev_id);
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            let g = &*RADIO_STATE.0.get();
+            let mac = &g.macs[mac_idx];
+            if let Some(vs) = g.vdev_stats.get(vdev_id as usize) {
+                let snr = if vs.last_rx_snr_db > 0 {
+                    u32::from(vs.last_rx_snr_db)
+                } else {
+                    u32::from(mac.last_rx_snr_db)
+                };
+                out.beacon_snr = snr;
+                out.data_snr = snr;
+                out.num_tx_frames = vs.tx_frames;
+                out.num_rx_frames = vs.rx_frames;
+                out.num_tx_frames_retries = vs.tx_retries;
+                out.num_tx_frames_failures = vs.tx_failures;
+                out.num_tx_not_acked = vs.tx_not_acked;
+                out.tx_rate_history[0] = vs.last_tx_rate_kbps;
+                out.beacon_rssi_history[0] = snr;
+            }
+        }
+        out
+    }
+
+    pub fn bcn_stats_snapshot(pdev_id: u32, out: &mut [LinuxWmiBcnStats; 4]) -> usize {
+        #[cfg(feature = "experimental_ota_tx_1chain")]
+        {
+            let mac_idx = pdev_to_mac_idx(pdev_id);
+            let mut count = 0usize;
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                let st = &(*RADIO_STATE.0.get()).macs[mac_idx];
+                for slot in &st.bcn_slots {
+                    if slot.active && count < out.len() {
+                        out[count] = LinuxWmiBcnStats {
+                            vdev_id: u32::from(slot.vdev_id),
+                            tx_bcn_succ_cnt: slot.tx_ok,
+                            tx_bcn_outage_cnt: slot.tx_err,
+                        };
+                        count += 1;
+                    }
+                }
+            }
+            count
+        }
+        #[cfg(not(feature = "experimental_ota_tx_1chain"))]
+        {
+            let _ = (pdev_id, out);
+            0
+        }
+    }
+
+    pub fn peer_stats_snapshot(
+        pdev_id: u32,
+        sw_peer_id: u16,
+        peer_mac: [u8; 6],
+    ) -> LinuxWmiPeerStats {
+        let mac_idx = pdev_to_mac_idx(pdev_id);
+        let slot = usize::from(sw_peer_id);
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            let g = &*RADIO_STATE.0.get();
+            let (rssi, tx_rate, rx_rate) = if (1..=crate::htc_wmi_htt::MAX_PEERS).contains(&slot) {
+                let snr = if g.peer_last_snr_db[slot] > 0 {
+                    u32::from(g.peer_last_snr_db[slot])
+                } else {
+                    u32::from(g.macs[mac_idx].last_rx_snr_db)
+                };
+                (snr, g.peer_tx_rate_kbps[slot], g.peer_rx_rate_kbps[slot])
+            } else {
+                (u32::from(g.macs[mac_idx].last_rx_snr_db), 0, 0)
+            };
+            LinuxWmiPeerStats {
+                peer_macaddr: peer_mac,
+                peer_rssi: rssi,
+                peer_tx_rate_kbps: tx_rate,
+                peer_rx_rate_kbps: rx_rate,
+            }
         }
     }
 
@@ -4284,13 +5242,6 @@ mod ipq8074_impl {
             let status_hw_hp = hwsch.read_status_ring_hp(&io);
             let active_mask = hwsch.read_active_ring_mask(&io);
             let ring_en_hi = (hwsch.read_cmd_ring_en_reg(&io) >> 16) & 0xffff;
-            let sch_fsm_xray = hwsch.read_sch_fsm_xray(&io);
-            // Zero-blind-spot Stage C TX pipeline X-rays:
-            // `+0x50`: `(R0_SCH_ERR_STATUS[15:0] << 16) | R2_RING8_FSM_STATUS[15:0]` (`+0x2a26c` | `+0x2e098`)
-            // `+0x54`: Live `HWSCH_R2_ACTIVE_STATUS` (`WMAC + 0x2e030`: `bits[12:9]` active ring, `bits[4:0]` FSM)
-            let txdma_sch_xray = ((io.read32(wmac.phys_base() + 0x2a26c) & 0xffff) << 16)
-                | (io.read32(wmac.phys_base() + 0x2e098) & 0xffff);
-            let hwsch_active_xray = io.read32(wmac.phys_base() + 0x2e030);
             let status_ring_base = status_ring_paddr(mac_idx);
             // SAFETY: first aligned status word in the active MAC's ring.
             let status_ring_w0 = unsafe { ptr::read_volatile(status_ring_base as *const u32) };
@@ -4338,7 +5289,18 @@ mod ipq8074_impl {
             write_u32_le_slice(pdev_stats_buf, 0x24, before);
             write_u32_le_slice(pdev_stats_buf, 0x28, after);
             write_u32_le_slice(pdev_stats_buf, 0x64, st.bcn_submitted);
-            write_u32_le_slice(pdev_stats_buf, 0xa0, pdg_txdma_xray);
+            // `+0xa0` (`mpdus_ack_failed` / `"Num of MPDUS ACK failed "`):
+            // last Ring 9 `WIFITX_FES_STATUS_END_E (0x0c6)` word 1 (`bit[12]` underflow,
+            // `bits[16:13]` `fes_transmit_result`, `bits[22:20]` `actual_received_ack_type`).
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0xa0,
+                if st.ring9_fes_end_count != 0 {
+                    st.last_ring9_fes_end_w1
+                } else {
+                    pdg_txdma_xray
+                },
+            );
             write_u32_le_slice(
                 pdev_stats_buf,
                 0x1c,
@@ -4376,16 +5338,8 @@ mod ipq8074_impl {
             // `0.5tx16`/`0.5tx17` 1-shot X-rays:
             // - `+0x40`: live `TSF1_LO` (`WMAC + 0x2a360`, proves TSF1 ticks at 1 MHz!)
             // - `+0x44`: `aux_entry0.w4` when `show_aux_entry0`, else `HWSCH_R0_WDOG_STATUS` (`+0x2a270`)
-            // - `+0x90`: `((RingA_HP & 0xFF) << 24) | ((RingA_TP & 0xFF) << 16) | ((+0x2a358 & 0xFF) << 8) | ((+0x2c508 >> 4) & 0xFF)`
             let tsf1_lo = hwsch.read_tsf1_lo(&io);
             let hwsch_wdog = hwsch.read_wdog_status(&io);
-            let (aux_hp, aux_tp) = hwsch.read_aux_srng_hp_tp(&io);
-            let nav_cca_0358 = io.read32(wmac.phys_base() + 0x2a358) & 0xff;
-            let coex_2508 = (io.read32(wmac.phys_base() + 0x2c508) >> 4) & 0xff;
-            let aux_nav_coex = ((u32::from(aux_hp) & 0xff) << 24)
-                | ((u32::from(aux_tp) & 0xff) << 16)
-                | (nav_cca_0358 << 8)
-                | coex_2508;
             write_u32_le_slice(pdev_stats_buf, 0x40, tsf1_lo);
             write_u32_le_slice(
                 pdev_stats_buf,
@@ -4396,13 +5350,16 @@ mod ipq8074_impl {
                     hwsch_wdog
                 },
             );
+            // Production `wmi_pdev_stats_tx` telemetry (keeping `fes_ok`, `q6_rx_ofdm|cck`,
+            // `TXPCU`, `TSF1`, `HWSCH`, and M3 PDMEM slots clean with zero debug-filter overhead):
+            write_u32_le_slice(pdev_stats_buf, 0x4c, reg(0x11074));
             write_u32_le_slice(
                 pdev_stats_buf,
                 0x50,
                 if show_aux_entry0 {
                     aux_entry0.w5
                 } else {
-                    txdma_sch_xray
+                    ((st.ring9_fes_end_count & 0xffff) << 16) | u32::from(st.ring9_fes_ok_count)
                 },
             );
             write_u32_le_slice(
@@ -4411,10 +5368,10 @@ mod ipq8074_impl {
                 if show_aux_entry0 {
                     aux_entry0.w11
                 } else {
-                    hwsch_active_xray
+                    st.bcn_submitted
                 },
             );
-            write_u32_le_slice(pdev_stats_buf, 0x58, sch_fsm_xray);
+            write_u32_le_slice(pdev_stats_buf, 0x58, st.rx_last_ofdm_len_fc);
             let slot_5c = if show_aux_entry0 {
                 aux_entry0.w0
             } else if last_cmd_status != 0 || fes_end != 0 || last_sched_id != 0 {
@@ -4439,25 +5396,42 @@ mod ipq8074_impl {
                     hwsch_dbg_mux_xray
                 },
             );
+            // `+0x88` (`seq_completed` / `"Num sequences completed "`):
+            // once Ring 9 completes, mirror `(cmd_status<<24 | flush_reason<<16 | ring9_fes_end_cnt)`.
             write_u32_le_slice(
                 pdev_stats_buf,
                 0x88,
                 if show_aux_entry0 {
                     aux_entry0.w2
+                } else if st.ring9_cmd_count != 0 || st.ring9_fes_end_count != 0 {
+                    st.last_ring9_cmd_diag
                 } else {
                     txpcu_txole_xray
                 },
             );
-            // TXDMA's state register and counters cover descriptor fetch,
-            // data fetch and completion. CRYPTO counts actual MPDUs separately.
-            write_u32_le_slice(pdev_stats_buf, 0x8c, counts(0x04028, 0x04030)); // FES setup / status
-            write_u32_le_slice(pdev_stats_buf, 0x90, aux_nav_coex);
-            write_u32_le_slice(pdev_stats_buf, 0x94, counts(0x04038, 0x0403c)); // MPDU / data dwords
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x8c,
+                reg(RxPcuController::WMAC_RXPCU_PMI_ERR_STAT_OFF),
+            );
+            // `+0x90` (`mu_seq_posted`): `((ring9_fes_end_count & 0xffff) << 16) | ring9_fes_ok_count`.
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x90,
+                ((st.ring9_fes_end_count & 0xffff) << 16) | u32::from(st.ring9_fes_ok_count),
+            );
+            write_u32_le_slice(pdev_stats_buf, 0x94, counts(0x04038, 0x0403c));
             write_u32_le_slice(pdev_stats_buf, 0x98, reg(0x04040));
             write_u32_le_slice(pdev_stats_buf, 0xb4, counts(0x28020, 0x28024)); // TX / encrypted
             write_u32_le_slice(pdev_stats_buf, 0xb8, crypto_txpcu2_xray);
             write_u32_le_slice(pdev_stats_buf, 0xbc, counts(0x04034, 0x04080)); // flush request / errors
-            write_u32_le_slice(pdev_stats_buf, 0x78, counts(0x28034, 0x28038)); // RX / decrypted
+                                                                                // `+0x78` (`phy_underrun` / `"PHY underrun"`):
+                                                                                // Q6 RXDMA0 management RX split `(rx_ofdm_pkts << 16) | rx_cck_pkts`.
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x78,
+                (u32::from(st.rx_ofdm_pkts) << 16) | u32::from(st.rx_cck_pkts),
+            );
             write_u32_le_slice(
                 pdev_stats_buf,
                 0x80,
@@ -4465,6 +5439,47 @@ mod ipq8074_impl {
             );
             write_u32_le_slice(pdev_stats_buf, 0x84, reg(0x11014)); // TXPCU state
             write_u32_le_slice(pdev_stats_buf, 0x9c, reg(0x04078)); // outstanding GXI requests
+
+            // Live M3 `TxPhyDma`, `TXTD` IRQ 40, & `OfdmRxEngine` diagnostics from `master_phy`
+            // PDMEM (`0.5tx181` — exact Linux `ath11k` `fw_stats/pdev_stats` printed labels):
+            // - `+0x24` (`msdu_enqued` / `"MSDU queued"`):
+            //   `PDMEM + 0x09AC` (`rx_xray_ofdm_counts`: `irq27<<24 | lsig_ok<<16 | len14<<8 | done`)
+            // - `+0x28` (`mpdu_enqued` / `"MPDU queued"`):
+            //   `PDMEM + 0x09B0` (`rx_xray_ofdm_detail`: `len30<<24 | bad_lsig<<16 | post_tx_sig<<8 | abort`)
+            // - `+0x48` (`tx_abort` / `"PPDUs cleaned"`):
+            //   `PDMEM + 0x09C4` `(mode<<28 | syms<<16 | ofdm_cnt<<8 | ht_cnt)`
+            // - `+0x70` (`pdev_resets` / `"PDEV resets"`):
+            //   `PDMEM + 0x09C0` `(TXTD_0038<<24 | TXTD_0828<<16 | lsig_a<<8 | common)`
+            // - `+0x74` (`stateless_tid_alloc_failure` / `"Stateless TIDs alloc failures"`):
+            //   `PDMEM + 0x09B4` `(TXTD_0040<<16 | TXFD_FA0<<8 | TXFD_1098)`
+            // - `+0x7c` (`txop_ovf` / `"MPDU is more than txop limit"`):
+            //   `PDMEM + 0x09C8` `(txfd_abort<<16 | txtd_err<<8 | cck_cnt)`
+            // - `+0x98` (`mpdus_hw_filter` / `"Num of MPDUS HW filtered "`):
+            //   `PDMEM + 0x09B8` (`MACTX_PHY_DESC` word 1)
+            // - `+0x9c` (`mpdus_truncated` / `"Num of MPDUS truncated "`):
+            //   `PDMEM + 0x09BC` (`MACTX_PHY_DESC` word 2)
+            // - `+0xb0` (`r0_frags` / `"Extra frags on rings 0"`):
+            //   `PDMEM + 0x099C` (`len14` MRI w0: `ROBE4+0x4078[15:0]<<16 | ROBE+0x0020[15:0]`)
+            // - `+0xb4` (`r1_frags` / `"Extra frags on rings 1"`):
+            //   `PDMEM + 0x09A0` (`len14` MRI w1: full `ROBE+0x00C0` `ROBE_PPDU_CNT_STAT`)
+            // - `+0xb8` (`r2_frags` / `"Extra frags on rings 2"`):
+            //   `PDMEM + 0x09A4` (`len14` MRI w2: `ROBE+0x00C4[15:0]<<16 | ROBE2+0x2018[15:0]`)
+            // - `+0xbc` (`r3_frags` / `"Extra frags on rings 3"`):
+            //   `PDMEM + 0x09A8` (`len14` MRI w3: `ROBE+0x0180[11:0]<<20 | ROBE+0x0184[3:0]<<16 | ROBE+0x00C8[7:0]<<8 | DEMF+0x0018[7:0]`)
+            // (`+0xa4` `mpdus_expired` stays `WMAC + 0x09288` `mcmn_phy_on_status`.)
+            let tx_m3_base = mac_idx_to_master_and_rf_phy(mac_idx).0.phys_base();
+            write_u32_le_slice(pdev_stats_buf, 0x24, rf_bus.read32(tx_m3_base + 0x09ac));
+            write_u32_le_slice(pdev_stats_buf, 0x28, rf_bus.read32(tx_m3_base + 0x09b0));
+            write_u32_le_slice(pdev_stats_buf, 0x48, rf_bus.read32(tx_m3_base + 0x09c4));
+            write_u32_le_slice(pdev_stats_buf, 0x70, rf_bus.read32(tx_m3_base + 0x09c0));
+            write_u32_le_slice(pdev_stats_buf, 0x74, rf_bus.read32(tx_m3_base + 0x09b4));
+            write_u32_le_slice(pdev_stats_buf, 0x7c, rf_bus.read32(tx_m3_base + 0x09c8));
+            write_u32_le_slice(pdev_stats_buf, 0x98, rf_bus.read32(tx_m3_base + 0x09b8));
+            write_u32_le_slice(pdev_stats_buf, 0x9c, rf_bus.read32(tx_m3_base + 0x09bc));
+            write_u32_le_slice(pdev_stats_buf, 0xb0, rf_bus.read32(tx_m3_base + 0x099c));
+            write_u32_le_slice(pdev_stats_buf, 0xb4, rf_bus.read32(tx_m3_base + 0x09a0));
+            write_u32_le_slice(pdev_stats_buf, 0xb8, rf_bus.read32(tx_m3_base + 0x09a4));
+            write_u32_le_slice(pdev_stats_buf, 0xbc, rf_bus.read32(tx_m3_base + 0x09a8));
         }
     }
 
@@ -4539,7 +5554,9 @@ mod ipq8074_impl {
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 {
                     g.macs[i].tx_armed = false;
-                    g.macs[i].bcn_active = false;
+                    for slot in &mut g.macs[i].bcn_slots {
+                        slot.active = false;
+                    }
                 }
                 g.macs[i].assoc_router.reset_to_mgmt_only(&mut io);
                 i += 1;
@@ -5224,6 +6241,19 @@ mod ipq8074_impl {
         }
     }
 
+    pub fn on_secondary_vdev_stop(_pdev_id: u32, _vdev_id: u32) {}
+    pub fn on_vdev_set_param(_pdev_id: u32, _vdev_id: u8, _param_id: u32, _param_value: u32) {}
+    pub fn on_pdev_set_param(_pdev_id: u32, _param_id: u32, _param_value: u32) {}
+    pub fn on_wmm_params(_pdev_id: u32, _ac: [ath11k_ipq_fw::wmi::LinuxWmmAcParams; 4]) {}
+    pub fn on_peer_caps_update(
+        _pdev_id: u32,
+        _vdev_id: u8,
+        _sw_peer_id: u16,
+        _caps: &ath11k_ipq_fw::wmi::LinuxPeerCapabilities,
+    ) {
+    }
+    pub fn on_peer_fixed_rate(_pdev_id: u32, _sw_peer_id: u16, _wmi_rate: u32) {}
+
     pub fn on_bcn_tmpl(pdev_id: u32, vdev_id: u32, bcn_bytes: &[u8]) {
         if bcn_bytes.len() < 24 {
             return;
@@ -5588,6 +6618,37 @@ mod ipq8074_impl {
         None
     }
 
+    pub fn poll_ppdu_stats_sample() -> Option<ath11k_ipq_fw::htt::HttPpduStatsSample> {
+        None
+    }
+
+    pub fn vdev_stats_snapshot(
+        _pdev_id: u32,
+        vdev_id: u32,
+    ) -> ath11k_ipq_fw::wmi::LinuxWmiVdevStats {
+        ath11k_ipq_fw::wmi::LinuxWmiVdevStats::empty(vdev_id)
+    }
+
+    pub fn bcn_stats_snapshot(
+        _pdev_id: u32,
+        _out: &mut [ath11k_ipq_fw::wmi::LinuxWmiBcnStats; 4],
+    ) -> usize {
+        0
+    }
+
+    pub fn peer_stats_snapshot(
+        _pdev_id: u32,
+        _sw_peer_id: u16,
+        peer_mac: [u8; 6],
+    ) -> ath11k_ipq_fw::wmi::LinuxWmiPeerStats {
+        ath11k_ipq_fw::wmi::LinuxWmiPeerStats {
+            peer_macaddr: peer_mac,
+            peer_rssi: 0,
+            peer_tx_rate_kbps: 0,
+            peer_rx_rate_kbps: 0,
+        }
+    }
+
     pub fn rx_telemetry_counters() -> (u32, u32) {
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
@@ -5823,6 +6884,77 @@ pub fn on_vdev_stop(pdev_id: u32, vdev_id: u32) {
     }
 }
 
+pub fn on_secondary_vdev_stop(pdev_id: u32, vdev_id: u32) {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::on_secondary_vdev_stop(pdev_id, vdev_id);
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        let _ = (pdev_id, vdev_id);
+    }
+}
+
+pub fn on_vdev_set_param(pdev_id: u32, vdev_id: u8, param_id: u32, param_value: u32) {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::on_vdev_set_param(pdev_id, vdev_id, param_id, param_value);
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        let _ = (pdev_id, vdev_id, param_id, param_value);
+    }
+}
+
+pub fn on_pdev_set_param(pdev_id: u32, param_id: u32, param_value: u32) {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::on_pdev_set_param(pdev_id, param_id, param_value);
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        let _ = (pdev_id, param_id, param_value);
+    }
+}
+
+pub fn on_wmm_params(pdev_id: u32, ac: [ath11k_ipq_fw::wmi::LinuxWmmAcParams; 4]) {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::on_wmm_params(pdev_id, ac);
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        let _ = (pdev_id, ac);
+    }
+}
+
+pub fn on_peer_caps_update(
+    pdev_id: u32,
+    vdev_id: u8,
+    sw_peer_id: u16,
+    caps: &ath11k_ipq_fw::wmi::LinuxPeerCapabilities,
+) {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::on_peer_caps_update(pdev_id, vdev_id, sw_peer_id, caps);
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        let _ = (pdev_id, vdev_id, sw_peer_id, caps);
+    }
+}
+
+pub fn on_peer_fixed_rate(pdev_id: u32, sw_peer_id: u16, wmi_rate: u32) {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::on_peer_fixed_rate(pdev_id, sw_peer_id, wmi_rate);
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        let _ = (pdev_id, sw_peer_id, wmi_rate);
+    }
+}
+
 pub fn on_bcn_tmpl(pdev_id: u32, vdev_id: u32, bcn_bytes: &[u8]) {
     #[cfg(feature = "ipq8074")]
     {
@@ -5843,6 +6975,11 @@ const KEY_SLOTS: usize = GROUP_KEY_SLOT_BASE + 16 * ath11k_wcss_hw::peer::KEY_CO
 // follows the address search table to the separate RX peer descriptors.
 #[cfg(feature = "ipq8074")]
 static mut PEER_KEYS: [HwPeerEntry; KEY_SLOTS] = [HwPeerEntry::zeroed(); KEY_SLOTS];
+
+/// Per-vdev PMF IGTK slots (`key_id` 4 and 5) stored strictly outside `RxPeerEntry`
+/// (which only has 4 hardware PTK/GTK slots `0..=3`).
+#[cfg(feature = "ipq8074")]
+static mut IGTK_KEYS: [[HwIgtkEntry; 2]; 16] = [[HwIgtkEntry::zeroed(); 2]; 16];
 
 #[cfg(feature = "ipq8074")]
 pub fn accept_protected_mgmt_rx(
@@ -5870,6 +7007,10 @@ fn group_slot(vdev_id: u8, key_id: u8) -> usize {
 pub fn clear_vdev_group_key(pdev_id: u32, vdev_id: u32) {
     if vdev_id >= 16 {
         return;
+    }
+    // SAFETY: Single-threaded Q6 WMI worker owns per-vdev IGTK slots.
+    unsafe {
+        IGTK_KEYS[vdev_id as usize] = [HwIgtkEntry::zeroed(); 2];
     }
     for key_id in 0..ath11k_wcss_hw::peer::KEY_COUNT as u8 {
         let slot = group_slot(vdev_id as u8, key_id);
@@ -5919,7 +7060,9 @@ fn commit_peer_entry(pdev_id: u32, slot: usize, previous: HwPeerEntry, next: HwP
         || previous.key_id != next.key_id
         || (next.flags & HwPeerEntry::FLAG_AUTHORIZED) == 0
     {
-        ipq8074_impl::retire_buffered_peer(pdev_id, previous.sw_peer_id);
+        // Only discard stale PS-buffered frames encrypted under the old key; NEVER reset
+        // peer HT20/OFDM rate control caps or sequence numbers on PTK installation/rekey!
+        ipq8074_impl::discard_buffered_peer(pdev_id, previous.sw_peer_id);
     }
     true
 }
@@ -5932,10 +7075,36 @@ pub fn on_install_key(
     request: ath11k_ipq_fw::wmi::LinuxKeyInstall<'_>,
 ) -> bool {
     if request.vdev_id >= 16
-        || request.key_idx > 3
         || sw_peer_id == 0
         || usize::from(sw_peer_id) > crate::htc_wmi_htt::MAX_PEERS
     {
+        return false;
+    }
+    // Handle PMF IGTK (group key_idx 4 or 5, BIP-CMAC/GMAC) cleanly in `IGTK_KEYS`
+    // without touching `PEER_KEYS` or `RxPeerEntry` (which only hold slots 0..=3).
+    if HwPeerEntry::is_igtk_key_id(request.key_idx) {
+        if request.pairwise {
+            return false;
+        }
+        let igtk_slot = usize::from(request.key_idx - 4);
+        // SAFETY: Single-threaded Q6 WMI worker owns `IGTK_KEYS`.
+        let ok = unsafe {
+            IGTK_KEYS[usize::from(request.vdev_id)][igtk_slot].apply_linux_igtk(
+                request.vdev_id,
+                request.cipher,
+                request.key_idx,
+                request.pairwise,
+                request.key,
+                request.rx_pn,
+            )
+        };
+        #[cfg(all(feature = "safe_passive_rx", not(feature = "experimental_ota_rf")))]
+        if ok && request.cipher != 0 {
+            ipq8074_impl::record_key_install(pdev_id);
+        }
+        return ok;
+    }
+    if request.key_idx > 3 {
         return false;
     }
     let slot = if request.pairwise {
@@ -6301,6 +7470,69 @@ pub fn poll_mgmt_tx_completion() -> Option<OtaMgmtTxCompletion> {
     #[cfg(feature = "ipq6018")]
     {
         ipq6018_impl::poll_mgmt_tx_completion()
+    }
+}
+
+/// Drain the next live `HTT_T2H_MSG_TYPE_PPDU_STATS_IND` TX completion sample (if any).
+pub fn poll_ppdu_stats_sample() -> Option<ath11k_ipq_fw::htt::HttPpduStatsSample> {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::poll_ppdu_stats_sample()
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        None
+    }
+}
+
+/// Snapshot live per-VDEV statistics for `WMI_REQUEST_STATS_CMDID(VDEV_STAT)`.
+pub fn vdev_stats_snapshot(pdev_id: u32, vdev_id: u32) -> ath11k_ipq_fw::wmi::LinuxWmiVdevStats {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::vdev_stats_snapshot(pdev_id, vdev_id)
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        let _ = pdev_id;
+        ath11k_ipq_fw::wmi::LinuxWmiVdevStats::empty(vdev_id)
+    }
+}
+
+/// Snapshot live per-VDEV beacon TX statistics for `WMI_REQUEST_STATS_CMDID(BCN_STAT)`.
+pub fn bcn_stats_snapshot(
+    pdev_id: u32,
+    out: &mut [ath11k_ipq_fw::wmi::LinuxWmiBcnStats; 4],
+) -> usize {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::bcn_stats_snapshot(pdev_id, out)
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        let _ = (pdev_id, out);
+        0
+    }
+}
+
+/// Snapshot live per-peer RSSI and TX/RX bitrate for `WMI_REQUEST_STATS_CMDID(PEER_STAT)`.
+pub fn peer_stats_snapshot(
+    pdev_id: u32,
+    sw_peer_id: u16,
+    peer_mac: [u8; 6],
+) -> ath11k_ipq_fw::wmi::LinuxWmiPeerStats {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::peer_stats_snapshot(pdev_id, sw_peer_id, peer_mac)
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        let _ = (pdev_id, sw_peer_id);
+        ath11k_ipq_fw::wmi::LinuxWmiPeerStats {
+            peer_macaddr: peer_mac,
+            peer_rssi: 0,
+            peer_tx_rate_kbps: 0,
+            peer_rx_rate_kbps: 0,
+        }
     }
 }
 

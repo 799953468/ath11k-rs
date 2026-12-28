@@ -924,3 +924,71 @@ fn dbs_safe_wake_rx_only_and_1chain_tx_sequences() {
         "Slave PHYA1 must unmute PA after table setup"
     );
 }
+
+#[test]
+fn phyb_2g_ofdm_tx_ini_and_txtd_setup_tables_are_loaded_only_in_tx_arm() {
+    // 1. Passive RX bring-up on PHYB must NEVER write TXTD (+0x088xxx), TXFD (+0x118xxx),
+    //    or TXFD_MAC (+0x0e8xxx) baseband TX tables.
+    let mut rx_bus = MockRfMmio::new();
+    rx_bus.write32(
+        PhyId::PhyB_2g.reg(phy_regs::IRON2G_RFA_CHIP_ID),
+        0x4005_0200,
+    );
+    rx_bus.write32(
+        PhyId::PhyB_2g.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL),
+        phy_regs::PHYRF_PA_MUTE_BIT,
+    );
+    rx_bus.write32(PhyId::PhyB_2g.reg(phy_regs::PHYRF_CAL_CTRL), 0);
+    bring_up_phy_rx_only(&mut rx_bus, PhyId::PhyB_2g, 2412, 20, 0x0f, None)
+        .expect("PHYB RX-only bring-up");
+    assert_eq!(rx_bus.get(PhyId::PhyB_2g.reg(0x0008_8064)), 0);
+    assert_eq!(rx_bus.get(PhyId::PhyB_2g.reg(0x0011_8df8)), 0);
+    assert_eq!(rx_bus.get(PhyId::PhyB_2g.reg(0x000e_8428)), 0);
+    assert_eq!(
+        rx_bus.get(PhyId::PhyB_2g.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        phy_regs::PHYRF_PA_MUTE_BIT
+    );
+
+    // 2. Opt-in calibrated 1-chain TX arm on PHYB loads all 4 digital OFDM/HT20 TX INI blocks
+    //    (`BB_INIT_0 desc[3..=5]`, `BB_MODE desc[3]` col 0) plus `txtd_setup` 2.4 GHz delay
+    //    (`+0x088068..+0x088084`) and tone-notch mask (`+0x118e68..+0x118ea4`), while strictly
+    //    preserving 1-chain <= 10 dBm caps.
+    let mut tx_bus = MockRfMmio::new();
+    let rep = enable_single_chain_calibrated_tx(&mut tx_bus, PhyId::PhyB_2g, None, 80)
+        .expect("PHYB 1-chain calibrated TX arm");
+    assert_eq!(rep.tx_chain_mask, SINGLE_CHAIN_0_MASK);
+    assert_eq!(rep.target_power_qdbm, MAX_SAFE_1CHAIN_TX_POWER_QDBM);
+    // BB_INIT_0 desc[3] TXTD control & OFDM interpolator FIR
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x0008_8064)), 0x0000_0400);
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x0008_8498)), 0x001c_03fa);
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x0008_813c)), 0x0ff9_c0c1);
+    // BB_INIT_0 desc[4] TXFD baseband control
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x0011_8df8)), 0x0004_3f14);
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x0011_8e14)), 0x0100_0001);
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x0011_8eac)), 0x0000_0500);
+    // BB_INIT_0 desc[5] TXFD_MAC mapper & BB_MODE desc[3] 2G col 0 tone LUT
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x000e_8068)), 0x0006_5900);
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x000e_8428)), 0xf000_0000);
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x000e_8424)), 0x0000_c5e5);
+    // txtd_setup 2G delay words & TXFD tone-notch mask
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x0008_8068)), 0x4646_484b);
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x0008_8084)), 0x3636_3636);
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x0011_8e68)), 0xeeee_eeee);
+    assert_eq!(tx_bus.get(PhyId::PhyB_2g.reg(0x0011_8ea4)), 0x0000_0001);
+    assert_eq!(
+        tx_bus.get(PhyId::PhyB_2g.reg(phy_regs::TXTD_CHAINMASK_CTRL)),
+        u32::from(SINGLE_CHAIN_0_MASK) << 16
+    );
+    assert_eq!(
+        tx_bus.get(PhyId::PhyB_2g.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        0
+    );
+
+    // 3. 5 GHz PHYA0 uses col 2 of BB_MODE desc[3] and zeroes the 2G TXFD tone-notch mask.
+    let mut tx5_bus = MockRfMmio::new();
+    enable_single_chain_calibrated_tx(&mut tx5_bus, PhyId::PhyA0_5gHi, None, 40)
+        .expect("PHYA0 1-chain calibrated TX arm");
+    assert_eq!(tx5_bus.get(PhyId::PhyA0_5gHi.reg(0x000e_8428)), 0x3333_3300);
+    assert_eq!(tx5_bus.get(PhyId::PhyA0_5gHi.reg(0x000e_8424)), 0x0061_8c13);
+    assert_eq!(tx5_bus.get(PhyId::PhyA0_5gHi.reg(0x0011_8e68)), 0);
+}

@@ -1158,7 +1158,7 @@ impl WmiMgmtRxMeta {
             (LINUX_ARRAY_BYTE << 16) | padded_len as u32,
         ];
         let (header, payload) = packet.split_at_mut(Self::TLV_OVERHEAD);
-        for (dst, word) in header.chunks_exact_mut(4).zip(words) {
+        for (dst, word) in header.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             dst.copy_from_slice(&word.to_le_bytes());
         }
         payload[..frame.len()].copy_from_slice(frame);
@@ -1383,15 +1383,24 @@ pub fn parse_linux_key_install(tlvs: &[u8]) -> Option<LinuxKeyInstall<'_>> {
     }
     let fixed = tlvs.get(4..4 + fixed_len)?;
     let key_idx = u8::try_from(read_u32(fixed, 12)).ok()?;
-    if key_idx > 3 {
-        return None;
-    }
     let pairwise = match read_u32(fixed, 16) {
         0 => true,
         1 => false,
         _ => return None,
     };
     let cipher = read_u32(fixed, 20);
+    // Data keys (PTK/GTK) use key_idx 0..=3; PMF IGTK (BIP-CMAC=7, BIP-GMAC=10,
+    // or delete cipher=0) uses group key_idx 4..=5.
+    let valid_slot = if key_idx <= 3 {
+        true
+    } else if matches!(key_idx, 4 | 5) {
+        !pairwise && matches!(cipher, 0 | 7 | 10)
+    } else {
+        false
+    };
+    if !valid_slot {
+        return None;
+    }
     let len = read_u32(fixed, 80) as usize;
     let key = if cipher == 0 {
         &[][..]
@@ -1456,6 +1465,2043 @@ pub fn parse_linux_beacon_template(tlvs: &[u8]) -> Option<(u32, &[u8])> {
         rest = rest.get(4 + ((len + 3) & !3)..)?;
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// Linux ath11k WMI-TLV Parameter Constants, Control Parsers & 2.4G Rate Control
+// ---------------------------------------------------------------------------
+
+/// Linux `ath11k` `enum wmi_tlv_vdev_param` IDs (`drivers/net/wireless/ath/ath11k/wmi.h`).
+pub mod linux_vdev_param {
+    pub const RTS_THRESHOLD: u32 = 0x01;
+    pub const FRAGMENTATION_THRESHOLD: u32 = 0x02;
+    pub const BEACON_INTERVAL: u32 = 0x03;
+    pub const LISTEN_INTERVAL: u32 = 0x04;
+    pub const MGMT_TX_RATE: u32 = 0x06;
+    pub const SLOT_TIME: u32 = 0x07;
+    pub const PREAMBLE: u32 = 0x08;
+    pub const DTIM_PERIOD: u32 = 0x0d;
+    pub const CHWIDTH: u32 = 0x15;
+    pub const PROTECTION_MODE: u32 = 0x1a;
+    pub const FIXED_RATE: u32 = 0x1b;
+    pub const SGI: u32 = 0x1c;
+    pub const LDPC: u32 = 0x1d;
+    pub const NSS: u32 = 0x22;
+    pub const TX_ENCAP_TYPE: u32 = 0x30;
+    pub const TXPOWER_SCALE: u32 = 0x50;
+    pub const TXPOWER_SCALE_DECR_DB: u32 = 0x51;
+    pub const RX_DECAP_TYPE: u32 = 0x5b;
+
+    pub const SLOT_TIME_LONG: u32 = 0x01;
+    pub const SLOT_TIME_SHORT: u32 = 0x02;
+    pub const PREAMBLE_LONG: u32 = 0x01;
+    pub const PREAMBLE_SHORT: u32 = 0x02;
+    pub const FIXED_RATE_NONE: u32 = 0xffff;
+}
+
+/// Linux `ath11k` `enum wmi_tlv_pdev_param` IDs (`drivers/net/wireless/ath/ath11k/wmi.h`).
+pub mod linux_pdev_param {
+    pub const TX_CHAIN_MASK: u32 = 0x01;
+    pub const RX_CHAIN_MASK: u32 = 0x02;
+    pub const TXPOWER_LIMIT2G: u32 = 0x03;
+    pub const TXPOWER_LIMIT5G: u32 = 0x04;
+    pub const BEACON_TX_MODE: u32 = 0x07;
+    pub const PROTECTION_MODE: u32 = 0x09;
+    pub const DYNAMIC_BW: u32 = 0x0a;
+    pub const TXPOWER_DECR_DB: u32 = 0x4f;
+}
+
+/// Linux `ath11k` `WMI_PEER_SET_PARAM_CMDID` parameter IDs (`wmi.h`).
+pub mod linux_peer_param {
+    pub const MIMO_PS_STATE: u32 = 0x01;
+    pub const AMPDU: u32 = 0x02;
+    pub const AUTHORIZE: u32 = 0x03;
+    pub const CHWIDTH: u32 = 0x04;
+    pub const NSS: u32 = 0x05;
+    pub const USE_4ADDR: u32 = 0x06;
+    pub const CRIT_PROTO_HINT_ENABLED: u32 = 0x09;
+    pub const PHYMODE: u32 = 0x0d;
+    pub const USE_FIXED_PWR: u32 = 0x0e;
+    pub const FIXED_RATE: u32 = 0x0f;
+    pub const SET_MAX_TX_RATE: u32 = 0x11;
+    pub const SET_MIN_TX_RATE: u32 = 0x12;
+
+    pub const SMPS_NONE: u32 = 0x0;
+    pub const SMPS_STATIC: u32 = 0x1;
+    pub const SMPS_DYNAMIC: u32 = 0x2;
+
+    pub const CHWIDTH_20MHZ: u32 = 0x0;
+    pub const CHWIDTH_40MHZ: u32 = 0x1;
+    pub const CHWIDTH_80MHZ: u32 = 0x2;
+    pub const CHWIDTH_160MHZ: u32 = 0x3;
+}
+
+/// Linux `enum wmi_tlv_peer_flags` bitmasks.
+pub mod linux_peer_flags {
+    pub const AUTH: u32 = 0x0000_0001;
+    pub const QOS: u32 = 0x0000_0002;
+    pub const NEED_PTK_4_WAY: u32 = 0x0000_0004;
+    pub const NEED_GTK_2_WAY: u32 = 0x0000_0010;
+    pub const HE: u32 = 0x0000_0400;
+    pub const APSD: u32 = 0x0000_0800;
+    pub const HT: u32 = 0x0000_1000;
+    pub const BW_40MHZ: u32 = 0x0000_2000;
+    pub const STBC: u32 = 0x0000_8000;
+    pub const LDPC: u32 = 0x0001_0000;
+    pub const DYN_MIMOPS: u32 = 0x0002_0000;
+    pub const STATIC_MIMOPS: u32 = 0x0004_0000;
+    pub const VHT: u32 = 0x0200_0000;
+    pub const BW_80MHZ: u32 = 0x0400_0000;
+    pub const PMF: u32 = 0x0800_0000;
+    pub const BW_160MHZ: u32 = 0x4000_0000;
+}
+
+/// Canonical 2.4 GHz legacy rate bitmask indices (`bit i` in `legacy_rates_mask`).
+pub const LEGACY_2G_RATE_CCK_MASK: u16 = 0x000f;
+pub const LEGACY_2G_RATE_OFDM_MASK: u16 = 0x0ff0;
+pub const LEGACY_2G_RATE_ALL_MASK: u16 = 0x0fff;
+
+/// Single 2.4 GHz legacy (11b CCK or 11g OFDM) PHY rate descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Legacy2gRate {
+    /// Canonical index `0..12` (0..3 CCK 1/2/5.5/11M, 4..11 OFDM 6/9/12/18/24/36/48/54M).
+    pub idx: u8,
+    /// `0` = 11a/g OFDM, `1` = 11b CCK.
+    pub pkt_type: u8,
+    /// Hardware `PDG_FES_SETUP` rate nibble (`0..=7`).
+    pub hw_rate_code: u8,
+    /// Data rate in kbps (`1_000..=54_000`).
+    pub rate_kbps: u32,
+    /// IEEE 802.11 rate byte in 500 kbps units (`2..=108`).
+    pub rate_500kbps: u8,
+}
+
+/// All 12 standard 2.4 GHz legacy rates (long-preamble CCK codes `3,2,1,0`, OFDM codes `3,7,2,6,1,5,0,4`).
+pub const LEGACY_2G_RATES: [Legacy2gRate; 12] = [
+    Legacy2gRate {
+        idx: 0,
+        pkt_type: 1,
+        hw_rate_code: 3,
+        rate_kbps: 1_000,
+        rate_500kbps: 2,
+    },
+    Legacy2gRate {
+        idx: 1,
+        pkt_type: 1,
+        hw_rate_code: 2,
+        rate_kbps: 2_000,
+        rate_500kbps: 4,
+    },
+    Legacy2gRate {
+        idx: 2,
+        pkt_type: 1,
+        hw_rate_code: 1,
+        rate_kbps: 5_500,
+        rate_500kbps: 11,
+    },
+    Legacy2gRate {
+        idx: 3,
+        pkt_type: 1,
+        hw_rate_code: 0,
+        rate_kbps: 11_000,
+        rate_500kbps: 22,
+    },
+    Legacy2gRate {
+        idx: 4,
+        pkt_type: 0,
+        hw_rate_code: 3,
+        rate_kbps: 6_000,
+        rate_500kbps: 12,
+    },
+    Legacy2gRate {
+        idx: 5,
+        pkt_type: 0,
+        hw_rate_code: 7,
+        rate_kbps: 9_000,
+        rate_500kbps: 18,
+    },
+    Legacy2gRate {
+        idx: 6,
+        pkt_type: 0,
+        hw_rate_code: 2,
+        rate_kbps: 12_000,
+        rate_500kbps: 24,
+    },
+    Legacy2gRate {
+        idx: 7,
+        pkt_type: 0,
+        hw_rate_code: 6,
+        rate_kbps: 18_000,
+        rate_500kbps: 36,
+    },
+    Legacy2gRate {
+        idx: 8,
+        pkt_type: 0,
+        hw_rate_code: 1,
+        rate_kbps: 24_000,
+        rate_500kbps: 48,
+    },
+    Legacy2gRate {
+        idx: 9,
+        pkt_type: 0,
+        hw_rate_code: 5,
+        rate_kbps: 36_000,
+        rate_500kbps: 72,
+    },
+    Legacy2gRate {
+        idx: 10,
+        pkt_type: 0,
+        hw_rate_code: 0,
+        rate_kbps: 48_000,
+        rate_500kbps: 96,
+    },
+    Legacy2gRate {
+        idx: 11,
+        pkt_type: 0,
+        hw_rate_code: 4,
+        rate_kbps: 54_000,
+        rate_500kbps: 108,
+    },
+];
+
+impl Legacy2gRate {
+    /// Map a Linux `ath11k` legacy rate byte (in 500 kbps units, basic-rate bit `0x80` ignored)
+    /// to its canonical index `0..12`.
+    pub const fn index_from_500kbps(rate_byte: u8) -> Option<u8> {
+        match rate_byte & 0x7f {
+            2 => Some(0),    // 1 Mbps CCK
+            4 => Some(1),    // 2 Mbps CCK
+            11 => Some(2),   // 5.5 Mbps CCK
+            22 => Some(3),   // 11 Mbps CCK
+            12 => Some(4),   // 6 Mbps OFDM
+            18 => Some(5),   // 9 Mbps OFDM
+            24 => Some(6),   // 12 Mbps OFDM
+            36 => Some(7),   // 18 Mbps OFDM
+            48 => Some(8),   // 24 Mbps OFDM
+            72 => Some(9),   // 36 Mbps OFDM
+            96 => Some(10),  // 48 Mbps OFDM
+            108 => Some(11), // 54 Mbps OFDM
+            _ => None,
+        }
+    }
+
+    /// Return the short-preamble variant for 2/5.5/11 Mbps CCK when enabled.
+    pub const fn with_short_preamble(self, short_preamble: bool) -> Self {
+        if short_preamble && self.pkt_type == 1 && self.hw_rate_code <= 2 {
+            Self {
+                hw_rate_code: self.hw_rate_code + 4,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+}
+
+/// Zero-allocation per-peer 2.4 GHz adaptive 11b/11g rate controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Legacy2gRateControl {
+    /// Supported 12-bit legacy rate mask (`LEGACY_2G_RATES` indices `0..12`).
+    pub supported_mask: u16,
+    /// Current selected canonical index (`0..12`).
+    pub current_idx: u8,
+    /// Peer/BSS supports short CCK preamble (`2/5.5/11 Mbps`).
+    pub short_preamble: bool,
+    /// Optional fixed-rate override (`None` = adaptive).
+    pub fixed_idx: Option<u8>,
+    /// Consecutive ACKed frames at `current_idx`.
+    success_streak: u8,
+    /// Consecutive un-ACKed frames at `current_idx`.
+    fail_streak: u8,
+}
+
+impl Legacy2gRateControl {
+    /// Descending preferred step order for 2.4 GHz throughput (OFDM 54 -> 6, then CCK 11 -> 1).
+    /// Note that 11 Mbps CCK is placed below 12 Mbps OFDM and above 6 Mbps OFDM when falling back,
+    /// while 6 Mbps OFDM is preferred over 5.5/2/1 Mbps CCK for robustness & airtime efficiency.
+    const ORDER: [u8; 12] = [0, 1, 2, 4, 5, 3, 6, 7, 8, 9, 10, 11];
+    const STEP_UP_ACKS: u8 = 8;
+    const STEP_DOWN_FAILS: u8 = 2;
+
+    /// Construct an adaptive controller from a peer's advertised capabilities.
+    pub const fn from_capabilities(caps: &LinuxPeerCapabilities) -> Self {
+        let mut mask = caps.legacy_rates_mask & LEGACY_2G_RATE_ALL_MASK;
+        if mask == 0 {
+            // Default to full 11b+11g if peer advertised OFDM/HT/HE or omitted legacy list.
+            if (caps.flags & (linux_peer_flags::HT | linux_peer_flags::VHT | linux_peer_flags::HE))
+                != 0
+                || caps.phymode != 2
+            {
+                mask = LEGACY_2G_RATE_ALL_MASK;
+            } else {
+                mask = LEGACY_2G_RATE_CCK_MASK;
+            }
+        }
+        // Start conservatively at highest supported rate <= 24 Mbps OFDM (index 8) for instant
+        // reliability, then ramp up to 36/48/54 Mbps on clean ACKs.
+        let start = Self::highest_supported_at_or_below(mask, 8);
+        let short_preamble = (caps.caps & 0x0020) != 0;
+        Self {
+            supported_mask: mask,
+            current_idx: start,
+            short_preamble,
+            fixed_idx: None,
+            success_streak: 0,
+            fail_streak: 0,
+        }
+    }
+
+    pub const fn default_2g() -> Self {
+        Self {
+            supported_mask: LEGACY_2G_RATE_ALL_MASK,
+            current_idx: 8, // 24 Mbps OFDM
+            short_preamble: false,
+            fixed_idx: None,
+            success_streak: 0,
+            fail_streak: 0,
+        }
+    }
+
+    const fn order_pos(idx: u8) -> usize {
+        let mut i = 0usize;
+        while i < Self::ORDER.len() {
+            if Self::ORDER[i] == idx {
+                return i;
+            }
+            i += 1;
+        }
+        0
+    }
+
+    const fn highest_supported_at_or_below(mask: u16, max_idx: u8) -> u8 {
+        let max_pos = Self::order_pos(max_idx);
+        let mut pos = max_pos + 1;
+        while pos > 0 {
+            pos -= 1;
+            let idx = Self::ORDER[pos];
+            if (mask & (1u16 << idx)) != 0 {
+                return idx;
+            }
+        }
+        // Fallback: lowest supported bit in mask, else 1 Mbps CCK (idx 0).
+        let mut i = 0usize;
+        while i < Self::ORDER.len() {
+            let idx = Self::ORDER[i];
+            if (mask & (1u16 << idx)) != 0 {
+                return idx;
+            }
+            i += 1;
+        }
+        0
+    }
+
+    /// Select the primary TX rate for one data frame (EAPOL uses robust 6M OFDM / 2M CCK).
+    pub const fn select_rate(&self, is_eapol: bool, is_group: bool) -> Legacy2gRate {
+        let idx = if is_group {
+            // Multicast/broadcast uses lowest supported OFDM (6M) if 11g-only, else 1/2M CCK.
+            if (self.supported_mask & (1u16 << 1)) != 0 {
+                1
+            } else if (self.supported_mask & (1u16 << 0)) != 0 {
+                0
+            } else {
+                Self::highest_supported_at_or_below(self.supported_mask, 4)
+            }
+        } else if is_eapol {
+            // Start mixed 11b/11g WPA handshakes at the common 2 Mbps CCK basic rate.
+            // OFDM-only BSSes have CCK masked by the caller and use the lowest supported OFDM rate.
+            let cck_mask = self.supported_mask & LEGACY_2G_RATE_CCK_MASK;
+            if cck_mask != 0 {
+                Self::highest_supported_at_or_below(cck_mask, 1)
+            } else {
+                Self::highest_supported_at_or_below(self.supported_mask, 4)
+            }
+        } else if let Some(fixed) = self.fixed_idx {
+            if (fixed as usize) < LEGACY_2G_RATES.len() {
+                fixed
+            } else {
+                self.current_idx
+            }
+        } else {
+            self.current_idx
+        };
+        let base = LEGACY_2G_RATES[(idx as usize) % LEGACY_2G_RATES.len()];
+        base.with_short_preamble(self.short_preamble && !is_group)
+    }
+
+    /// Return a 4-stage descending rate series (primary + 3 fallbacks) honoring `supported_mask`.
+    pub fn select_series(&self, is_eapol: bool, is_group: bool) -> [Legacy2gRate; 4] {
+        let primary = self.select_rate(is_eapol, is_group);
+        let mut out = [primary; 4];
+        if is_group || self.fixed_idx.is_some() {
+            return out;
+        }
+        let mut pos = Self::order_pos(primary.idx);
+        let mut stage = 1usize;
+        while stage < 4 && pos > 0 {
+            let step = if pos >= 2 { 2 } else { 1 };
+            pos = pos.saturating_sub(step);
+            let mut found = None;
+            let mut scan = pos + 1;
+            while scan > 0 {
+                scan -= 1;
+                let cand = Self::ORDER[scan];
+                if (self.supported_mask & (1u16 << cand)) != 0 {
+                    found = Some((scan, cand));
+                    break;
+                }
+            }
+            if let Some((new_pos, cand)) = found {
+                pos = new_pos;
+                out[stage] =
+                    LEGACY_2G_RATES[cand as usize].with_short_preamble(self.short_preamble);
+                stage += 1;
+            } else {
+                break;
+            }
+        }
+        while stage < 4 {
+            out[stage] = out[stage - 1];
+            stage += 1;
+        }
+        out
+    }
+
+    /// Update adaptive rate state from a hardware unicast TX delivery outcome.
+    pub fn on_tx_result(&mut self, delivered: bool) {
+        if self.fixed_idx.is_some() {
+            return;
+        }
+        if delivered {
+            self.fail_streak = 0;
+            self.success_streak = self.success_streak.saturating_add(1);
+            if self.success_streak >= Self::STEP_UP_ACKS {
+                self.success_streak = 0;
+                let mut pos = Self::order_pos(self.current_idx) + 1;
+                while pos < Self::ORDER.len() {
+                    let cand = Self::ORDER[pos];
+                    if (self.supported_mask & (1u16 << cand)) != 0 {
+                        self.current_idx = cand;
+                        break;
+                    }
+                    pos += 1;
+                }
+            }
+        } else {
+            self.success_streak = 0;
+            self.fail_streak = self.fail_streak.saturating_add(1);
+            if self.fail_streak >= Self::STEP_DOWN_FAILS {
+                self.fail_streak = 0;
+                let mut pos = Self::order_pos(self.current_idx);
+                while pos > 0 {
+                    pos -= 1;
+                    let cand = Self::ORDER[pos];
+                    if (self.supported_mask & (1u16 << cand)) != 0 {
+                        self.current_idx = cand;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply a Linux WMI fixed rate value (`WMI_FIXED_RATE_NONE = 0xffff` re-enables adaptive RC).
+    pub fn set_fixed_wmi_rate(&mut self, wmi_rate: u32) {
+        if wmi_rate == linux_vdev_param::FIXED_RATE_NONE {
+            self.fixed_idx = None;
+            return;
+        }
+        let preamble = (wmi_rate >> 8) & 0x3;
+        let hw_code = (wmi_rate & 0x1f) as u8;
+        let want_pkt_type = match preamble {
+            0 => 0u8, // WMI_RATE_PREAMBLE_OFDM
+            1 => 1u8, // WMI_RATE_PREAMBLE_CCK
+            _ => return,
+        };
+        let norm_code = if want_pkt_type == 1 && (4..=6).contains(&hw_code) {
+            hw_code - 4
+        } else {
+            hw_code
+        };
+        let mut i = 0usize;
+        while i < LEGACY_2G_RATES.len() {
+            if LEGACY_2G_RATES[i].pkt_type == want_pkt_type
+                && LEGACY_2G_RATES[i].hw_rate_code == norm_code
+            {
+                self.fixed_idx = Some(LEGACY_2G_RATES[i].idx);
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Parsed peer PHY/MAC capabilities from full Linux `WMI_PEER_ASSOC_CMDID (0x6005)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxPeerCapabilities {
+    pub flags: u32,
+    pub caps: u32,
+    pub listen_intval: u16,
+    pub ht_caps: u32,
+    pub max_mpdu: u32,
+    pub mpdu_density: u8,
+    pub rate_caps: u32,
+    pub nss: u8,
+    pub vht_caps: u32,
+    pub phymode: u32,
+    pub bw_mhz: u16,
+    pub legacy_rates_mask: u16,
+    pub ht_mcs_mask: u32,
+    pub vht_rx_mcs_set: u32,
+    pub vht_tx_mcs_set: u32,
+    pub he_cap_info: u32,
+    pub he_cap_info_ext: u32,
+    pub he_ops: u32,
+    pub he_cap_phy: [u32; 3],
+    pub he_rx_mcs_80: u16,
+    pub he_tx_mcs_80: u16,
+    pub he_rx_mcs_160: u16,
+    pub he_tx_mcs_160: u16,
+    pub min_data_rate: u32,
+}
+
+impl LinuxPeerCapabilities {
+    pub const fn empty() -> Self {
+        Self {
+            flags: 0,
+            caps: 0,
+            listen_intval: 0,
+            ht_caps: 0,
+            max_mpdu: 0,
+            mpdu_density: 0,
+            rate_caps: 0,
+            nss: 1,
+            vht_caps: 0,
+            phymode: 0,
+            bw_mhz: 20,
+            legacy_rates_mask: 0,
+            ht_mcs_mask: 0,
+            vht_rx_mcs_set: 0,
+            vht_tx_mcs_set: 0,
+            he_cap_info: 0,
+            he_cap_info_ext: 0,
+            he_ops: 0,
+            he_cap_phy: [0; 3],
+            he_rx_mcs_80: 0,
+            he_tx_mcs_80: 0,
+            he_rx_mcs_160: 0,
+            he_tx_mcs_160: 0,
+            min_data_rate: 0,
+        }
+    }
+
+    pub const fn supports_ofdm_2g(&self) -> bool {
+        (self.legacy_rates_mask & LEGACY_2G_RATE_OFDM_MASK) != 0
+            || (self.flags & (linux_peer_flags::HT | linux_peer_flags::VHT | linux_peer_flags::HE))
+                != 0
+    }
+
+    pub const fn supports_ht(&self) -> bool {
+        (self.flags & linux_peer_flags::HT) != 0 || self.ht_mcs_mask != 0
+    }
+
+    pub const fn supports_he(&self) -> bool {
+        (self.flags & linux_peer_flags::HE) != 0
+    }
+
+    /// Derive bandwidth in MHz from Linux `WMI_PEER_*MHZ` flags or `enum wmi_phy_mode`.
+    pub const fn resolve_bw_mhz(flags: u32, phymode: u32) -> u16 {
+        if (flags & linux_peer_flags::BW_160MHZ) != 0 || matches!(phymode, 15 | 20) {
+            160
+        } else if (flags & linux_peer_flags::BW_80MHZ) != 0
+            || matches!(phymode, 10 | 13 | 14 | 18 | 19 | 23)
+        {
+            80
+        } else if (flags & linux_peer_flags::BW_40MHZ) != 0
+            || matches!(phymode, 6 | 7 | 9 | 12 | 17 | 22)
+        {
+            40
+        } else {
+            20
+        }
+    }
+}
+
+/// Complete parsed Linux `WMI_PEER_ASSOC_CMDID (0x6005)` (port state + full PHY/MAC caps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxPeerAssocFull {
+    pub assoc: LinuxPeerAssoc,
+    pub caps: LinuxPeerCapabilities,
+}
+
+/// Parse the complete Linux `WMI_PEER_ASSOC_CMDID` TLV stream (`0x0065` fixed struct plus
+/// optional legacy rates, HT rates, VHT rate set `0x0066`, and HE rate set array `0x0012`/`0x0285`).
+/// Gracefully accepts minimal 24-byte fixed payloads as well as full 160-byte Linux payloads.
+pub fn parse_linux_peer_assoc_full(tlvs: &[u8]) -> Option<LinuxPeerAssocFull> {
+    const TAG_ARRAY_STRUCT: u32 = 0x0012;
+    const TAG_VHT_RATE_SET: u32 = 0x0066;
+    const TAG_HE_RATE_SET: u32 = 0x0285;
+
+    let assoc = parse_linux_peer_assoc_command(tlvs)?;
+    let header = read_u32(tlvs, 0);
+    let fixed_len = (header & 0xffff) as usize;
+    let fixed = tlvs.get(4..4 + fixed_len)?;
+
+    let mut caps = LinuxPeerCapabilities::empty();
+    caps.flags = read_u32(fixed, 20);
+    if fixed_len >= 28 {
+        caps.caps = read_u32(fixed, 24);
+    }
+    if fixed_len >= 32 {
+        caps.listen_intval = (read_u32(fixed, 28) & 0xffff) as u16;
+    }
+    if fixed_len >= 36 {
+        caps.ht_caps = read_u32(fixed, 32);
+    }
+    if fixed_len >= 40 {
+        caps.max_mpdu = read_u32(fixed, 36);
+    }
+    if fixed_len >= 44 {
+        caps.mpdu_density = (read_u32(fixed, 40) & 0xff) as u8;
+    }
+    if fixed_len >= 48 {
+        caps.rate_caps = read_u32(fixed, 44);
+    }
+    if fixed_len >= 52 {
+        let raw_nss = read_u32(fixed, 48);
+        caps.nss = if raw_nss == 0 {
+            1
+        } else {
+            raw_nss.min(8) as u8
+        };
+    }
+    if fixed_len >= 56 {
+        caps.vht_caps = read_u32(fixed, 52);
+    }
+    if fixed_len >= 60 {
+        caps.phymode = read_u32(fixed, 56);
+    }
+    let num_legacy = if fixed_len >= 72 {
+        read_u32(fixed, 68) as usize
+    } else {
+        0
+    };
+    let num_ht = if fixed_len >= 76 {
+        read_u32(fixed, 72) as usize
+    } else {
+        0
+    };
+    // Full Linux `wmi_peer_assoc_complete_cmd` layout after `wmi_ppe_threshold` (40 B at +0x50..+0x77):
+    // +0x78 peer_he_cap_info, +0x7c peer_he_ops, +0x80..+0x8b peer_he_cap_phy[3],
+    // +0x8c peer_he_mcs, +0x90 peer_he_cap_info_ext, +0x98 min_data_rate.
+    if fixed_len >= 124 {
+        caps.he_cap_info = read_u32(fixed, 120);
+    }
+    if fixed_len >= 128 {
+        caps.he_ops = read_u32(fixed, 124);
+    }
+    if fixed_len >= 140 {
+        caps.he_cap_phy = [
+            read_u32(fixed, 128),
+            read_u32(fixed, 132),
+            read_u32(fixed, 136),
+        ];
+    }
+    if fixed_len >= 148 {
+        caps.he_cap_info_ext = read_u32(fixed, 144);
+    }
+    if fixed_len >= 156 {
+        caps.min_data_rate = read_u32(fixed, 152);
+    }
+    caps.bw_mhz = LinuxPeerCapabilities::resolve_bw_mhz(caps.flags, caps.phymode);
+
+    // Walk trailing TLVs: [ARRAY_BYTE legacy_rates], [ARRAY_BYTE ht_rates],
+    // [VHT_RATE_SET 0x0066], [ARRAY_STRUCT 0x0012 -> HE_RATE_SET 0x0285*].
+    let mut rest = tlvs.get(4 + ((fixed_len + 3) & !3)..).unwrap_or(&[]);
+    let mut byte_array_idx = 0usize;
+    while rest.len() >= 4 {
+        let th = read_u32(rest, 0);
+        let tag = th >> 16;
+        let len = (th & 0xffff) as usize;
+        let padded = (len + 3) & !3;
+        let Some(body) = rest.get(4..4 + len) else {
+            break;
+        };
+        match tag {
+            LINUX_ARRAY_BYTE => {
+                if byte_array_idx == 0 {
+                    let count = if num_legacy > 0 {
+                        num_legacy.min(len)
+                    } else {
+                        len
+                    };
+                    for &rate_byte in &body[..count] {
+                        if let Some(idx) = Legacy2gRate::index_from_500kbps(rate_byte) {
+                            caps.legacy_rates_mask |= 1u16 << idx;
+                        }
+                    }
+                } else if byte_array_idx == 1 {
+                    let count = if num_ht > 0 { num_ht.min(len) } else { len };
+                    for &mcs in &body[..count] {
+                        if mcs < 32 {
+                            caps.ht_mcs_mask |= 1u32 << mcs;
+                        }
+                    }
+                }
+                byte_array_idx += 1;
+            }
+            TAG_VHT_RATE_SET if len >= 16 => {
+                caps.vht_rx_mcs_set = read_u32(body, 4);
+                caps.vht_tx_mcs_set = read_u32(body, 12);
+            }
+            TAG_ARRAY_STRUCT => {
+                let mut sub = body;
+                let mut he_idx = 0usize;
+                while sub.len() >= 4 {
+                    let sh = read_u32(sub, 0);
+                    let stag = sh >> 16;
+                    let slen = (sh & 0xffff) as usize;
+                    let spadded = (slen + 3) & !3;
+                    let Some(sbody) = sub.get(4..4 + slen) else {
+                        break;
+                    };
+                    if stag == TAG_HE_RATE_SET && slen >= 8 {
+                        let rx = (read_u32(sbody, 0) & 0xffff) as u16;
+                        let tx = (read_u32(sbody, 4) & 0xffff) as u16;
+                        if he_idx == 0 {
+                            caps.he_rx_mcs_80 = rx;
+                            caps.he_tx_mcs_80 = tx;
+                        } else if he_idx == 1 {
+                            caps.he_rx_mcs_160 = rx;
+                            caps.he_tx_mcs_160 = tx;
+                        }
+                        he_idx += 1;
+                    }
+                    let Some(next_sub) = sub.get(4 + spadded..) else {
+                        break;
+                    };
+                    sub = next_sub;
+                }
+            }
+            _ => {}
+        }
+        let Some(next) = rest.get(4 + padded..) else {
+            break;
+        };
+        rest = next;
+    }
+
+    Some(LinuxPeerAssocFull { assoc, caps })
+}
+
+/// Parse Linux `WMI_VDEV_DOWN_CMDID (0x5007)` TLV (`WMI_TAG_VDEV_DOWN_CMD = 0x005e`).
+pub fn parse_linux_vdev_down(tlvs: &[u8]) -> Option<u8> {
+    const TAG_VDEV_DOWN: u32 = 0x005e;
+    let header = read_u32(tlvs.get(..4)?, 0);
+    let len = (header & 0xffff) as usize;
+    if header >> 16 != TAG_VDEV_DOWN || len < 4 {
+        return None;
+    }
+    let body = tlvs.get(4..4 + len)?;
+    u8::try_from(read_u32(body, 0)).ok()
+}
+
+/// Parsed Linux `WMI_VDEV_SET_PARAM_CMDID (0x5008)` (`WMI_TAG_VDEV_SET_PARAM_CMD = 0x005f`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxVdevSetParam {
+    pub vdev_id: u8,
+    pub param_id: u32,
+    pub param_value: u32,
+}
+
+pub fn parse_linux_vdev_set_param(tlvs: &[u8]) -> Option<LinuxVdevSetParam> {
+    const TAG_VDEV_SET_PARAM: u32 = 0x005f;
+    let header = read_u32(tlvs.get(..4)?, 0);
+    let len = (header & 0xffff) as usize;
+    if header >> 16 != TAG_VDEV_SET_PARAM || len < 12 {
+        return None;
+    }
+    let body = tlvs.get(4..4 + len)?;
+    Some(LinuxVdevSetParam {
+        vdev_id: u8::try_from(read_u32(body, 0)).ok()?,
+        param_id: read_u32(body, 4),
+        param_value: read_u32(body, 8),
+    })
+}
+
+/// Parsed Linux `WMI_PDEV_SET_PARAM_CMDID (0x4003)` (`WMI_TAG_PDEV_SET_PARAM_CMD = 0x0052`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxPdevSetParam {
+    pub pdev_id: u32,
+    pub param_id: u32,
+    pub param_value: u32,
+}
+
+pub fn parse_linux_pdev_set_param(tlvs: &[u8]) -> Option<LinuxPdevSetParam> {
+    const TAG_PDEV_SET_PARAM: u32 = 0x0052;
+    let header = read_u32(tlvs.get(..4)?, 0);
+    let len = (header & 0xffff) as usize;
+    if header >> 16 != TAG_PDEV_SET_PARAM || len < 12 {
+        return None;
+    }
+    let body = tlvs.get(4..4 + len)?;
+    Some(LinuxPdevSetParam {
+        pdev_id: read_u32(body, 0),
+        param_id: read_u32(body, 4),
+        param_value: read_u32(body, 8),
+    })
+}
+
+/// Parsed Linux `WMI_PEER_SET_PARAM_CMDID (0x6004)` (`WMI_TAG_PEER_SET_PARAM_CMD = 0x0064`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxPeerSetParam {
+    pub vdev_id: u8,
+    pub mac: [u8; 6],
+    pub param_id: u32,
+    pub param_value: u32,
+}
+
+pub fn parse_linux_peer_set_param(tlvs: &[u8]) -> Option<LinuxPeerSetParam> {
+    const TAG_PEER_SET_PARAM: u32 = 0x0064;
+    let header = read_u32(tlvs.get(..4)?, 0);
+    let len = (header & 0xffff) as usize;
+    if header >> 16 != TAG_PEER_SET_PARAM || len < 20 {
+        return None;
+    }
+    let body = tlvs.get(4..4 + len)?;
+    Some(LinuxPeerSetParam {
+        vdev_id: u8::try_from(read_u32(body, 0)).ok()?,
+        mac: body[4..10].try_into().ok()?,
+        param_id: read_u32(body, 12),
+        param_value: read_u32(body, 16),
+    })
+}
+
+/// One WMM/EDCA Access Category (`BE=0, BK=1, VI=2, VO=3`) from `struct wmi_wmm_params`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinuxWmmAcParams {
+    pub cwmin: u16,
+    pub cwmax: u16,
+    pub aifs: u8,
+    pub txoplimit: u16,
+    pub acm: bool,
+    pub no_ack: bool,
+}
+
+fn parse_wmm_ac_struct(
+    bytes: &[u8],
+    allowed_tag_a: u32,
+    allowed_tag_b: u32,
+) -> Option<LinuxWmmAcParams> {
+    if bytes.len() < 28 {
+        return None;
+    }
+    let hdr = read_u32(bytes, 0);
+    let tag = hdr >> 16;
+    let len = (hdr & 0xffff) as usize;
+    if (tag != allowed_tag_a && tag != allowed_tag_b) || len < 24 {
+        return None;
+    }
+    Some(LinuxWmmAcParams {
+        cwmin: (read_u32(bytes, 4) & 0xffff) as u16,
+        cwmax: (read_u32(bytes, 8) & 0xffff) as u16,
+        aifs: (read_u32(bytes, 12) & 0xff) as u8,
+        txoplimit: (read_u32(bytes, 16) & 0xffff) as u16,
+        acm: read_u32(bytes, 20) != 0,
+        no_ack: read_u32(bytes, 24) != 0,
+    })
+}
+
+/// Parsed Linux `WMI_VDEV_SET_WMM_PARAMS_CMDID (0x500d)` (`WMI_TAG_VDEV_SET_WMM_PARAMS_CMD = 0x00c7`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxVdevWmmParams {
+    pub vdev_id: u8,
+    pub ac: [LinuxWmmAcParams; 4],
+    pub wmm_param_type: u32,
+}
+
+/// Parse Linux `ath11k_wmi_send_wmm_update_cmd_tlv` (`struct wmi_vdev_set_wmm_params_cmd`).
+/// Layout: `tlv_header (0x00c7, 120B)` + `vdev_id (4B)` + `4 * wmi_wmm_params (112B)` + `wmm_param_type (4B)`.
+/// Note: upstream Linux tags inner `wmm_params[ac]` with `0x00c7`; also accept `WMI_TAG_WMM_PARAMS (0x0054)`.
+pub fn parse_linux_vdev_wmm_params(tlvs: &[u8]) -> Option<LinuxVdevWmmParams> {
+    const TAG_VDEV_WMM: u32 = 0x00c7;
+    const TAG_WMM_PARAMS: u32 = 0x0054;
+    let header = read_u32(tlvs.get(..4)?, 0);
+    let len = (header & 0xffff) as usize;
+    if header >> 16 != TAG_VDEV_WMM || len < 120 {
+        return None;
+    }
+    let body = tlvs.get(4..4 + len)?;
+    let vdev_id = u8::try_from(read_u32(body, 0)).ok()?;
+    let mut ac = [LinuxWmmAcParams::default(); 4];
+    for (idx, dst) in ac.iter_mut().enumerate() {
+        let off = 4 + idx * 28;
+        *dst = parse_wmm_ac_struct(&body[off..off + 28], TAG_VDEV_WMM, TAG_WMM_PARAMS)?;
+    }
+    let wmm_param_type = read_u32(body, 116);
+    Some(LinuxVdevWmmParams {
+        vdev_id,
+        ac,
+        wmm_param_type,
+    })
+}
+
+/// Parsed Linux `WMI_PDEV_SET_WMM_PARAMS_CMDID (0x4006)` (`WMI_TAG_PDEV_SET_WMM_PARAMS_CMD = 0x0053`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxPdevWmmParams {
+    pub pdev_id: u32,
+    pub ac: [LinuxWmmAcParams; 4],
+}
+
+pub fn parse_linux_pdev_wmm_params(tlvs: &[u8]) -> Option<LinuxPdevWmmParams> {
+    const TAG_PDEV_WMM: u32 = 0x0053;
+    const TAG_WMM_PARAMS: u32 = 0x0054;
+    let header = read_u32(tlvs.get(..4)?, 0);
+    let len = (header & 0xffff) as usize;
+    if header >> 16 != TAG_PDEV_WMM || len < 4 {
+        return None;
+    }
+    let body = tlvs.get(4..4 + len)?;
+    let pdev_id = read_u32(body, 0);
+    let rest = tlvs.get(4 + ((len + 3) & !3)..)?;
+    if rest.len() < 4 * 28 {
+        return None;
+    }
+    let mut ac = [LinuxWmmAcParams::default(); 4];
+    for (idx, dst) in ac.iter_mut().enumerate() {
+        let off = idx * 28;
+        *dst = parse_wmm_ac_struct(&rest[off..off + 28], TAG_WMM_PARAMS, TAG_PDEV_WMM)?;
+    }
+    Some(LinuxPdevWmmParams { pdev_id, ac })
+}
+
+/// Extract the 12-bit legacy rate mask (`LEGACY_2G_RATES` bits `0..11`) from an 802.11 Beacon's
+/// Supported Rates (IE 1) and Extended Supported Rates (IE 50) elements.
+pub fn beacon_legacy_rates_mask(bcn_bytes: &[u8]) -> u16 {
+    let mut mask = 0u16;
+    let mut pos = 36usize;
+    while pos + 2 <= bcn_bytes.len() {
+        let id = bcn_bytes[pos];
+        let len = usize::from(bcn_bytes[pos + 1]);
+        let end = pos + 2 + len;
+        if end > bcn_bytes.len() {
+            break;
+        }
+        if id == 1 || id == 50 {
+            for &rate_byte in &bcn_bytes[pos + 2..end] {
+                if let Some(idx) = Legacy2gRate::index_from_500kbps(rate_byte) {
+                    mask |= 1u16 << idx;
+                }
+            }
+        }
+        pos = end;
+    }
+    mask
+}
+
+/// Extract `(dtim_count, dtim_period)` from an 802.11 Beacon frame's TIM IE (ID 5).
+pub fn beacon_tim_dtim_info(bcn_bytes: &[u8]) -> Option<(u8, u8)> {
+    let mut pos = 36usize;
+    while pos + 2 <= bcn_bytes.len() {
+        let id = bcn_bytes[pos];
+        let len = usize::from(bcn_bytes[pos + 1]);
+        let end = pos + 2 + len;
+        if end > bcn_bytes.len() {
+            break;
+        }
+        if id == 5 && len >= 4 {
+            return Some((bcn_bytes[pos + 2], bcn_bytes[pos + 3]));
+        }
+        pos = end;
+    }
+    None
+}
+
+/// Set bit 0 (Multicast/Broadcast Delivery Indication) in an assembled Beacon frame's TIM IE
+/// when `dtim_count == 0`. Returns `true` if the TIM IE was found and marked for DTIM delivery.
+pub fn mark_beacon_tim_group_buffered(bcn_bytes: &mut [u8]) -> bool {
+    let mut pos = 36usize;
+    while pos + 2 <= bcn_bytes.len() {
+        let id = bcn_bytes[pos];
+        let len = usize::from(bcn_bytes[pos + 1]);
+        let end = pos + 2 + len;
+        if end > bcn_bytes.len() {
+            break;
+        }
+        if id == 5 && len >= 4 {
+            if bcn_bytes[pos + 2] == 0 {
+                bcn_bytes[pos + 4] |= 0x01;
+                return true;
+            }
+            return false;
+        }
+        pos = end;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2: 2.4 GHz Adaptive 802.11n HT20 1SS -> 11g OFDM -> 11b CCK Rate Control
+// ---------------------------------------------------------------------------
+
+/// 802.11n HT20 1SS PHY bitrates in kbps (LGI 0.8 us vs SGI 0.4 us) for MCS 0..=7.
+pub const HT20_1SS_LGI_KBPS: [u32; 8] = [
+    6_500, 13_000, 19_500, 26_000, 39_000, 52_000, 58_500, 65_000,
+];
+pub const HT20_1SS_SGI_KBPS: [u32; 8] = [
+    7_200, 14_400, 21_700, 28_900, 43_300, 57_800, 65_000, 72_200,
+];
+
+/// Selected 2.4 GHz TX rate: either 802.11n HT20 1SS or legacy 11b CCK / 11g OFDM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rate2gChoice {
+    Legacy(Legacy2gRate),
+    Ht20 { mcs: u8, short_gi: bool, ldpc: bool },
+}
+
+impl Rate2gChoice {
+    /// `WMI_RATE_PREAMBLE_*` code (`0=OFDM, 1=CCK, 2=HT`).
+    pub const fn preamble(self) -> u8 {
+        match self {
+            Self::Legacy(r) => r.pkt_type,
+            Self::Ht20 { .. } => 2,
+        }
+    }
+
+    /// Hardware rate code (`0..=7`) for OFDM/CCK or MCS (`0..=7`) for HT20.
+    pub const fn mcs_or_rate_code(self) -> u8 {
+        match self {
+            Self::Legacy(r) => r.hw_rate_code,
+            Self::Ht20 { mcs, .. } => mcs & 0x07,
+        }
+    }
+
+    /// Guard interval flag (`0` = 0.8 us LGI, `1` = 0.4 us SGI).
+    pub const fn short_gi(self) -> bool {
+        match self {
+            Self::Legacy(_) => false,
+            Self::Ht20 { short_gi, .. } => short_gi,
+        }
+    }
+
+    /// Nominal PHY bitrate in kbps.
+    pub const fn rate_kbps(self) -> u32 {
+        match self {
+            Self::Legacy(r) => r.rate_kbps,
+            Self::Ht20 { mcs, short_gi, .. } => {
+                let idx = (mcs & 0x07) as usize;
+                if short_gi {
+                    HT20_1SS_SGI_KBPS[idx]
+                } else {
+                    HT20_1SS_LGI_KBPS[idx]
+                }
+            }
+        }
+    }
+}
+
+/// 802.11ax HE20 1SS SU PHY bitrates in kbps indexed by `[gi][mcs]` where:
+/// - `gi = 0`: `0.8 us` GI (8.6 .. 143.4 Mbps)
+/// - `gi = 1`: `1.6 us` GI (8.1 .. 135.4 Mbps)
+/// - `gi = 2`: `3.2 us` GI (7.3 .. 121.9 Mbps)
+///
+/// 2SS bitrates are exact `2x` the 1SS table values (17.2 .. 286.8 Mbps).
+pub const HE20_1SS_KBPS: [[u32; 12]; 3] = [
+    // 0.8 us GI
+    [
+        8_600, 17_200, 25_800, 34_400, 51_600, 68_800, 77_400, 86_000, 103_200, 114_700, 129_000,
+        143_400,
+    ],
+    // 1.6 us GI
+    [
+        8_100, 16_300, 24_400, 32_500, 48_800, 65_000, 73_100, 81_300, 97_500, 108_300, 121_900,
+        135_400,
+    ],
+    // 3.2 us GI
+    [
+        7_300, 14_600, 21_900, 29_200, 43_800, 58_500, 65_800, 73_100, 87_700, 97_500, 109_700,
+        121_900,
+    ],
+];
+
+/// 802.11ax HE Guard Interval (`HTT_PPDU_STATS_SGI_*` / `WMI_HE_GI`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HeGi {
+    Gi0_8Us = 0,
+    Gi1_6Us = 1,
+    Gi3_2Us = 2,
+}
+
+impl HeGi {
+    /// Linux `enum htt_ppdu_stats_gi` encoding (`0 = 0.8us`, `2 = 1.6us`, `3 = 3.2us`).
+    pub const fn to_htt_gi(self) -> u8 {
+        match self {
+            Self::Gi0_8Us => 0,
+            Self::Gi1_6Us => 2,
+            Self::Gi3_2Us => 3,
+        }
+    }
+
+    pub const fn table_idx(self) -> usize {
+        self as usize
+    }
+}
+
+/// 802.11ax HE-LTF symbol duration (`1x` = 3.2 us, `2x` = 6.4 us, `4x` = 12.8 us).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HeLtf {
+    Ltf1x = 0,
+    Ltf2x = 1,
+    Ltf4x = 2,
+}
+
+/// Selected 802.11ax HE20 Single-User (SU) rate (`MCS 0..=11`, `1SS` or `2SS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct He20Rate {
+    pub mcs: u8,
+    pub nss: u8,
+    pub gi: HeGi,
+    pub ltf: HeLtf,
+    pub ldpc: bool,
+}
+
+impl He20Rate {
+    pub const fn new(mcs: u8, nss: u8, gi: HeGi, ltf: HeLtf, ldpc: bool) -> Self {
+        let clamped_mcs = if mcs > 11 { 11 } else { mcs };
+        let clamped_nss = if nss < 1 {
+            1
+        } else if nss > 2 {
+            2
+        } else {
+            nss
+        };
+        Self {
+            mcs: clamped_mcs,
+            nss: clamped_nss,
+            gi,
+            ltf,
+            ldpc,
+        }
+    }
+
+    /// Nominal HE20 SU PHY bitrate in kbps.
+    pub const fn rate_kbps(self) -> u32 {
+        let mcs_idx = if self.mcs > 11 { 11 } else { self.mcs as usize };
+        let nss = if self.nss < 1 {
+            1
+        } else if self.nss > 2 {
+            2
+        } else {
+            self.nss as u32
+        };
+        HE20_1SS_KBPS[self.gi.table_idx()][mcs_idx] * nss
+    }
+}
+
+/// Decode IEEE 802.11ax §9.4.2.248.4 2-bit per-stream HE MCS support map (`<= 80 MHz`)
+/// for 0-based spatial stream index `ss_idx` (`0` = 1SS, `1` = 2SS):
+/// - `0b00` => `Some(7)` (MCS 0..=7)
+/// - `0b01` => `Some(9)` (MCS 0..=9)
+/// - `0b10` => `Some(11)` (MCS 0..=11)
+/// - `0b11` => `None` (not supported)
+pub const fn decode_he_mcs_map_ss(mcs_map: u16, ss_idx: u8) -> Option<u8> {
+    if ss_idx >= 8 {
+        return None;
+    }
+    match (mcs_map >> ((ss_idx as u32) * 2)) & 0x03 {
+        0 => Some(7),
+        1 => Some(9),
+        2 => Some(11),
+        _ => None,
+    }
+}
+
+/// Extended 2.4 GHz TX rate choice including 802.11ax HE20 SU alongside HT20 and legacy rates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rate2gHeChoice {
+    Legacy(Legacy2gRate),
+    Ht20 { mcs: u8, short_gi: bool, ldpc: bool },
+    He20(He20Rate),
+}
+
+impl Rate2gHeChoice {
+    /// `WMI_RATE_PREAMBLE_*` code (`0=OFDM, 1=CCK, 2=HT, 4=HE`).
+    pub const fn preamble(self) -> u8 {
+        match self {
+            Self::Legacy(r) => r.pkt_type,
+            Self::Ht20 { .. } => 2,
+            Self::He20(_) => 4,
+        }
+    }
+
+    /// Spatial stream count (`1` or `2`).
+    pub const fn nss(self) -> u8 {
+        match self {
+            Self::Legacy(_) | Self::Ht20 { .. } => 1,
+            Self::He20(r) => r.nss,
+        }
+    }
+
+    /// Hardware rate code (`0..=7`) for legacy, `0..=7` for HT20, or `0..=11` for HE20.
+    pub const fn mcs_or_rate_code(self) -> u8 {
+        match self {
+            Self::Legacy(r) => r.hw_rate_code,
+            Self::Ht20 { mcs, .. } => mcs & 0x07,
+            Self::He20(r) => r.mcs,
+        }
+    }
+
+    /// Linux `enum htt_ppdu_stats_gi` encoding.
+    pub const fn htt_gi(self) -> u8 {
+        match self {
+            Self::Legacy(_) => 0,
+            Self::Ht20 { short_gi, .. } => {
+                if short_gi {
+                    1
+                } else {
+                    0
+                }
+            }
+            Self::He20(r) => r.gi.to_htt_gi(),
+        }
+    }
+
+    /// Nominal PHY bitrate in kbps.
+    pub const fn rate_kbps(self) -> u32 {
+        match self {
+            Self::Legacy(r) => r.rate_kbps,
+            Self::Ht20 { mcs, short_gi, .. } => {
+                let idx = (mcs & 0x07) as usize;
+                if short_gi {
+                    HT20_1SS_SGI_KBPS[idx]
+                } else {
+                    HT20_1SS_LGI_KBPS[idx]
+                }
+            }
+            Self::He20(r) => r.rate_kbps(),
+        }
+    }
+}
+
+/// Zero-allocation per-peer 2.4 GHz adaptive rate controller supporting 802.11ax HE20 SU
+/// (`MCS 0..=11`, 1SS/2SS, GI 0.8/1.6/3.2 us, LTF 1x/2x/4x, LDPC) -> 802.11n HT20 1SS
+/// (`MCS 0..=7`, LGI/SGI, BCC/LDPC) -> 11g OFDM -> 11b CCK.
+///
+/// Backward-compatible by default: [`Adaptive2gRateControl::from_capabilities`] leaves
+/// `he_enabled = false`, preserving identical HT20 -> OFDM -> CCK behavior until opted in via
+/// [`Adaptive2gRateControl::from_capabilities_with_he`] or [`Adaptive2gRateControl::set_he_enabled`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Adaptive2gRateControl {
+    /// Underlying Wave 1 legacy 11b/11g controller (used for non-HT peers, EAPOL, and fallback).
+    pub legacy: Legacy2gRateControl,
+    /// Peer advertised 802.11n HT support with at least one 1SS MCS (`0..=7`).
+    pub ht_supported: bool,
+    /// Peer supported 1SS HT MCS bitmask (`bit 0..7` = MCS `0..7`).
+    pub ht_mcs_mask: u8,
+    /// Peer advertised HT20 Short GI (`ht_caps & BIT(5)`).
+    pub ht_sgi_20: bool,
+    /// Peer advertised HT LDPC (`(flags & LDPC) != 0 && (ht_caps & BIT(0)) != 0`).
+    pub ht_ldpc: bool,
+    /// VDEV-level SGI override (`false` disables SGI even if peer supports it).
+    pub allow_sgi: bool,
+    /// VDEV-level LDPC override (`false` disables LDPC even if peer supports it).
+    pub allow_ldpc: bool,
+    /// Currently transmitting in HT20 mode (`false` = fallen back to legacy OFDM/CCK).
+    pub in_ht: bool,
+    /// Current HT20 1SS MCS (`0..=7`).
+    pub current_mcs: u8,
+    /// Whether top-gear SGI is currently active on `current_mcs`.
+    pub active_sgi: bool,
+    /// Whether LDPC is currently active on HT20 transmissions.
+    pub active_ldpc: bool,
+    /// Optional fixed HT override from `WMI_PEER_SET_PARAM` / `WMI_VDEV_SET_PARAM`.
+    pub fixed_ht: Option<(u8, bool, bool)>,
+    /// Opt-in gate enabling the 802.11ax HE20 SU tier (default `false` for HT20/legacy compat).
+    pub he_enabled: bool,
+    /// Peer advertised 802.11ax HE support with at least 1SS MCS 0..=7.
+    pub he_supported: bool,
+    /// Max peer-supported HE20 1SS MCS (`7`, `9`, or `11`).
+    pub he_max_mcs_1ss: u8,
+    /// Max peer-supported HE20 2SS MCS (`7`, `9`, or `11`; `0` if 2SS unsupported).
+    pub he_max_mcs_2ss: u8,
+    /// Effective max HE20 spatial streams (`1` or `2`, clamped by peer and radio `max_tx_nss`).
+    pub he_nss: u8,
+    /// Peer advertised HE LDPC coding in payload.
+    pub he_ldpc: bool,
+    /// Currently transmitting in 802.11ax HE20 SU mode.
+    pub in_he: bool,
+    /// Current HE20 SU MCS (`0..=11`).
+    pub current_he_mcs: u8,
+    /// Current HE20 SU spatial stream count (`1` or `2`).
+    pub current_he_nss: u8,
+    /// Current HE20 SU Guard Interval.
+    pub current_he_gi: HeGi,
+    /// Current HE20 SU LTF duration.
+    pub current_he_ltf: HeLtf,
+    /// Optional fixed HE20 SU rate override.
+    pub fixed_he: Option<He20Rate>,
+    success_streak: u8,
+    fail_streak: u8,
+    eapol_fail_streak: u8,
+}
+
+impl Adaptive2gRateControl {
+    const STEP_UP_ACKS: u8 = 8;
+    const STEP_DOWN_FAILS: u8 = 2;
+    const HT_CAP_LDPC_BIT: u32 = 1 << 0;
+    const HT_CAP_SGI20_BIT: u32 = 1 << 5;
+    /// Linux `WMI_HOST_RC_SGI_FLAG (0x04)` set in `peer_rate_caps` under default GI (`mac.c:2026-2033`).
+    const RATE_CAP_SGI_BIT: u32 = 1 << 2;
+    /// IEEE 802.11ax HE PHY Capabilities byte 1 bit 5 (`he_cap_phy[0]` bit 13): LDPC coding in payload.
+    const HE_PHY_CAP0_LDPC_BIT: u32 = 1 << 13;
+
+    /// Construct an adaptive 2.4 GHz controller from full peer association capabilities
+    /// with `he_enabled = false` (100% backward-compatible HT20 -> OFDM -> CCK behavior).
+    pub const fn from_capabilities(caps: &LinuxPeerCapabilities) -> Self {
+        Self::build_from_capabilities(caps, false, 1)
+    }
+
+    /// Construct an adaptive 2.4 GHz controller with the 802.11ax HE20 SU tier opted in
+    /// (`max_tx_nss` = `1` for 1-chain Stage C or `2` for 2x2 MIMO).
+    pub const fn from_capabilities_with_he(caps: &LinuxPeerCapabilities, max_tx_nss: u8) -> Self {
+        Self::build_from_capabilities(caps, true, max_tx_nss)
+    }
+
+    const fn build_from_capabilities(
+        caps: &LinuxPeerCapabilities,
+        enable_he: bool,
+        max_tx_nss: u8,
+    ) -> Self {
+        let legacy = Legacy2gRateControl::from_capabilities(caps);
+        let ht_flag = (caps.flags & linux_peer_flags::HT) != 0;
+        let mut ht_mcs_mask = (caps.ht_mcs_mask & 0xff) as u8;
+        if ht_flag && ht_mcs_mask == 0 && caps.ht_caps != 0 {
+            ht_mcs_mask = 0xff;
+        }
+        let ht_supported = ht_flag && ht_mcs_mask != 0;
+        let ht_sgi_20 = ht_supported
+            && ((caps.ht_caps & Self::HT_CAP_SGI20_BIT) != 0
+                || (caps.rate_caps & Self::RATE_CAP_SGI_BIT) != 0);
+        let ht_ldpc = ht_supported
+            && (caps.flags & linux_peer_flags::LDPC) != 0
+            && (caps.ht_caps & Self::HT_CAP_LDPC_BIT) != 0;
+        // Start conservatively at highest supported MCS <= 4 (39 Mbps LGI) for instant reliability,
+        // then ramp smoothly up to MCS 7 LGI (65 Mbps) -> MCS 7 SGI (72.2 Mbps) on clean ACKs.
+        let start_mcs = Self::highest_mcs_at_or_below(ht_mcs_mask, 4);
+
+        // Parse 802.11ax HE20 SU 1SS/2SS MCS support from `LinuxPeerCapabilities`.
+        let he_flag = (caps.flags & linux_peer_flags::HE) != 0;
+        let mcs_map = if caps.he_rx_mcs_80 != 0 {
+            caps.he_rx_mcs_80
+        } else if caps.he_tx_mcs_80 != 0 {
+            caps.he_tx_mcs_80
+        } else {
+            // Minimal HE peer without explicit rate set TLV: assume 1SS MCS 0..=7 (`0xfffc`).
+            0xfffc
+        };
+        let he_1ss = if he_flag {
+            decode_he_mcs_map_ss(mcs_map, 0)
+        } else {
+            None
+        };
+        let he_2ss = if he_flag {
+            decode_he_mcs_map_ss(mcs_map, 1)
+        } else {
+            None
+        };
+        let (he_supported, he_max_mcs_1ss) = match he_1ss {
+            Some(m) => (true, m),
+            None => (false, 0),
+        };
+        let tx_nss_cap = if max_tx_nss < 1 {
+            1
+        } else if max_tx_nss > 2 {
+            2
+        } else {
+            max_tx_nss
+        };
+        let peer_nss_cap = if caps.nss < 1 { 1 } else { caps.nss };
+        let (he_max_mcs_2ss, he_nss) = match he_2ss {
+            Some(m2) if he_supported && peer_nss_cap >= 2 && tx_nss_cap >= 2 => (m2, 2),
+            _ if he_supported => (0, 1),
+            _ => (0, 1),
+        };
+        let he_ldpc = he_supported
+            && ((caps.flags & linux_peer_flags::LDPC) != 0
+                || (caps.he_cap_phy[0] & Self::HE_PHY_CAP0_LDPC_BIT) != 0);
+        let in_he = enable_he && he_supported;
+        let start_he_mcs = if he_max_mcs_1ss > 5 {
+            5
+        } else {
+            he_max_mcs_1ss
+        };
+
+        Self {
+            legacy,
+            ht_supported,
+            ht_mcs_mask,
+            ht_sgi_20,
+            ht_ldpc,
+            allow_sgi: true,
+            allow_ldpc: true,
+            in_ht: ht_supported && !in_he,
+            current_mcs: start_mcs,
+            active_sgi: false,
+            active_ldpc: ht_ldpc,
+            fixed_ht: None,
+            he_enabled: enable_he,
+            he_supported,
+            he_max_mcs_1ss,
+            he_max_mcs_2ss,
+            he_nss,
+            he_ldpc,
+            in_he,
+            current_he_mcs: start_he_mcs,
+            current_he_nss: 1,
+            current_he_gi: HeGi::Gi1_6Us,
+            current_he_ltf: HeLtf::Ltf2x,
+            fixed_he: None,
+            success_streak: 0,
+            fail_streak: 0,
+            eapol_fail_streak: 0,
+        }
+    }
+
+    pub const fn default_2g() -> Self {
+        Self {
+            legacy: Legacy2gRateControl::default_2g(),
+            ht_supported: false,
+            ht_mcs_mask: 0,
+            ht_sgi_20: false,
+            ht_ldpc: false,
+            allow_sgi: true,
+            allow_ldpc: true,
+            in_ht: false,
+            current_mcs: 0,
+            active_sgi: false,
+            active_ldpc: false,
+            fixed_ht: None,
+            he_enabled: false,
+            he_supported: false,
+            he_max_mcs_1ss: 0,
+            he_max_mcs_2ss: 0,
+            he_nss: 1,
+            he_ldpc: false,
+            in_he: false,
+            current_he_mcs: 0,
+            current_he_nss: 1,
+            current_he_gi: HeGi::Gi1_6Us,
+            current_he_ltf: HeLtf::Ltf2x,
+            fixed_he: None,
+            success_streak: 0,
+            fail_streak: 0,
+            eapol_fail_streak: 0,
+        }
+    }
+
+    /// Enable or disable the 802.11ax HE20 SU tier dynamically (e.g. when radio enables HE TX).
+    pub fn set_he_enabled(&mut self, enabled: bool, max_tx_nss: u8) {
+        self.he_enabled = enabled;
+        let cap = max_tx_nss.clamp(1, 2);
+        if self.he_max_mcs_2ss > 0 && cap >= 2 {
+            self.he_nss = 2;
+        } else {
+            self.he_nss = 1;
+            if self.current_he_nss > 1 {
+                self.current_he_nss = 1;
+                self.current_he_mcs = self.current_he_mcs.min(self.he_max_mcs_1ss);
+            }
+        }
+        if enabled && self.he_supported {
+            self.in_he = true;
+            self.in_ht = false;
+            self.current_he_nss = 1;
+            self.current_he_mcs = self.he_max_mcs_1ss.min(5);
+            self.current_he_gi = HeGi::Gi1_6Us;
+            self.current_he_ltf = HeLtf::Ltf2x;
+            self.success_streak = 0;
+            self.fail_streak = 0;
+        } else {
+            self.in_he = false;
+            self.fixed_he = None;
+            if self.ht_supported {
+                self.in_ht = true;
+            }
+        }
+    }
+
+    /// Install or clear an explicit fixed 802.11ax HE20 SU rate override.
+    pub fn set_fixed_he_rate(&mut self, rate: Option<He20Rate>) {
+        self.fixed_he = rate;
+        if rate.is_some() {
+            self.fixed_ht = None;
+            self.legacy.fixed_idx = None;
+        }
+    }
+
+    const fn highest_mcs_at_or_below(mask: u8, cap: u8) -> u8 {
+        if mask == 0 {
+            return 0;
+        }
+        let mut m = if cap > 7 { 7 } else { cap };
+        loop {
+            if (mask & (1u8 << m)) != 0 {
+                return m;
+            }
+            if m == 0 {
+                break;
+            }
+            m -= 1;
+        }
+        let mut m2 = 0u8;
+        while m2 < 8 {
+            if (mask & (1u8 << m2)) != 0 {
+                return m2;
+            }
+            m2 += 1;
+        }
+        0
+    }
+
+    const fn highest_mcs(mask: u8) -> u8 {
+        Self::highest_mcs_at_or_below(mask, 7)
+    }
+
+    /// Apply a Linux WMI fixed-rate value (`FIXED_RATE_NONE` restores adaptive control).
+    /// Supports legacy (preamble 0/1) and HT20 1SS (preamble 2, `mcs = code & 0x7`).
+    pub fn set_fixed_wmi_rate(&mut self, wmi_rate: u32) {
+        if wmi_rate == linux_vdev_param::FIXED_RATE_NONE || wmi_rate == u32::MAX {
+            self.fixed_he = None;
+            self.fixed_ht = None;
+            self.legacy.set_fixed_wmi_rate(wmi_rate);
+            return;
+        }
+        let code = (wmi_rate & 0xff) as u8;
+        let preamble = (code >> 6) & 0x03;
+        if preamble == 2 {
+            let mcs = code & 0x07;
+            let sgi = self.ht_sgi_20 && self.allow_sgi;
+            let ldpc = self.ht_ldpc && self.allow_ldpc;
+            self.fixed_he = None;
+            self.fixed_ht = Some((mcs, sgi, ldpc));
+            self.legacy.fixed_idx = None;
+        } else {
+            self.fixed_he = None;
+            self.fixed_ht = None;
+            self.legacy.set_fixed_wmi_rate(wmi_rate);
+        }
+    }
+
+    /// Select the next TX rate including the 802.11ax HE20 SU tier when `he_enabled && he_supported`.
+    /// Group/broadcast frames and EAPOL handshake frames strictly remain on robust legacy rates.
+    pub fn select_rate_he(
+        &self,
+        is_eapol: bool,
+        is_group: bool,
+        ofdm_only: bool,
+    ) -> Rate2gHeChoice {
+        if is_eapol || is_group {
+            return match self.select_rate(is_eapol, is_group, ofdm_only) {
+                Rate2gChoice::Legacy(r) => Rate2gHeChoice::Legacy(r),
+                Rate2gChoice::Ht20 {
+                    mcs,
+                    short_gi,
+                    ldpc,
+                } => Rate2gHeChoice::Ht20 {
+                    mcs,
+                    short_gi,
+                    ldpc,
+                },
+            };
+        }
+        if let Some(mut he) = self.fixed_he {
+            he.ldpc = he.ldpc && self.allow_ldpc;
+            return Rate2gHeChoice::He20(he);
+        }
+        if self.fixed_ht.is_none()
+            && self.legacy.fixed_idx.is_none()
+            && self.he_enabled
+            && self.he_supported
+            && self.in_he
+        {
+            let ldpc = (self.he_ldpc && self.allow_ldpc) || self.current_he_mcs >= 10;
+            return Rate2gHeChoice::He20(He20Rate::new(
+                self.current_he_mcs,
+                self.current_he_nss,
+                self.current_he_gi,
+                self.current_he_ltf,
+                ldpc,
+            ));
+        }
+        match self.select_rate(false, false, ofdm_only) {
+            Rate2gChoice::Legacy(r) => Rate2gHeChoice::Legacy(r),
+            Rate2gChoice::Ht20 {
+                mcs,
+                short_gi,
+                ldpc,
+            } => Rate2gHeChoice::Ht20 {
+                mcs,
+                short_gi,
+                ldpc,
+            },
+        }
+    }
+
+    /// Select the next TX rate (backward-compatible HT20 / 11g OFDM / 11b CCK choice).
+    /// Group/broadcast frames and EAPOL handshake frames strictly remain on robust legacy rates.
+    pub fn select_rate(&self, is_eapol: bool, is_group: bool, ofdm_only: bool) -> Rate2gChoice {
+        if is_eapol && !is_group {
+            let ofdm_mask = self.legacy.supported_mask & LEGACY_2G_RATE_OFDM_MASK;
+            let cck_mask = self.legacy.supported_mask & LEGACY_2G_RATE_CCK_MASK;
+            if ofdm_only {
+                let mask = if ofdm_mask != 0 {
+                    ofdm_mask
+                } else {
+                    LEGACY_2G_RATE_OFDM_MASK
+                };
+                let idx = Legacy2gRateControl::highest_supported_at_or_below(mask, 4);
+                return Rate2gChoice::Legacy(LEGACY_2G_RATES[usize::from(idx)]);
+            }
+            if cck_mask != 0 {
+                let cap = if self.eapol_fail_streak >= Self::STEP_DOWN_FAILS {
+                    0 // 1 Mbps CCK fallback after repeated EAPOL failures
+                } else {
+                    1 // 2 Mbps CCK common basic rate for mixed 11b/11g/11n BSS
+                };
+                let idx = Legacy2gRateControl::highest_supported_at_or_below(cck_mask, cap);
+                let cck = LEGACY_2G_RATES[usize::from(idx)];
+                return Rate2gChoice::Legacy(cck.with_short_preamble(self.legacy.short_preamble));
+            }
+            let idx =
+                Legacy2gRateControl::highest_supported_at_or_below(self.legacy.supported_mask, 4);
+            return Rate2gChoice::Legacy(LEGACY_2G_RATES[usize::from(idx)]);
+        }
+        if is_group {
+            let mut leg = self.legacy;
+            if ofdm_only {
+                leg.supported_mask &= LEGACY_2G_RATE_OFDM_MASK;
+                if leg.supported_mask == 0 {
+                    leg.supported_mask = LEGACY_2G_RATE_OFDM_MASK;
+                }
+            }
+            return Rate2gChoice::Legacy(leg.select_rate(false, true));
+        }
+        if let Some((mcs, sgi, ldpc)) = self.fixed_ht {
+            return Rate2gChoice::Ht20 {
+                mcs,
+                short_gi: sgi && self.allow_sgi,
+                ldpc: ldpc && self.allow_ldpc,
+            };
+        }
+        if self.legacy.fixed_idx.is_some() {
+            return Rate2gChoice::Legacy(self.legacy.select_rate(false, false));
+        }
+        if self.ht_supported && self.in_ht {
+            return Rate2gChoice::Ht20 {
+                mcs: self.current_mcs & 0x07,
+                short_gi: self.active_sgi && self.ht_sgi_20 && self.allow_sgi,
+                ldpc: self.active_ldpc && self.ht_ldpc && self.allow_ldpc,
+            };
+        }
+        let mut leg = self.legacy;
+        if ofdm_only {
+            leg.supported_mask &= LEGACY_2G_RATE_OFDM_MASK;
+            if leg.supported_mask == 0 {
+                leg.supported_mask = LEGACY_2G_RATE_OFDM_MASK;
+            }
+        }
+        Rate2gChoice::Legacy(leg.select_rate(false, false))
+    }
+
+    /// Feed an EAPOL handshake TX outcome without perturbing the unicast data rate ladder.
+    pub fn on_eapol_tx_result(&mut self, acked: bool) {
+        if acked {
+            self.eapol_fail_streak = 0;
+        } else {
+            self.eapol_fail_streak = self.eapol_fail_streak.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn he_max_mcs_for_nss(&self, nss: u8) -> u8 {
+        let raw = if nss >= 2 && self.he_nss >= 2 && self.he_max_mcs_2ss > 0 {
+            self.he_max_mcs_2ss
+        } else {
+            self.he_max_mcs_1ss
+        };
+        // IEEE 802.11ax requires LDPC for MCS 10 & 11 (1024-QAM).
+        if !(self.he_ldpc && self.allow_ldpc) && raw > 9 {
+            9
+        } else {
+            raw
+        }
+    }
+
+    fn enter_ht_or_legacy_fallback(&mut self) {
+        self.in_he = false;
+        self.success_streak = 0;
+        self.fail_streak = 0;
+        if self.ht_supported {
+            self.in_ht = true;
+            self.current_mcs = Self::highest_mcs_at_or_below(self.ht_mcs_mask, 4);
+            self.active_sgi = false;
+            self.active_ldpc = self.ht_ldpc && self.allow_ldpc;
+        } else {
+            self.in_ht = false;
+            self.legacy.current_idx =
+                if (self.legacy.supported_mask & LEGACY_2G_RATE_OFDM_MASK) != 0 {
+                    4 // 6 Mbps OFDM
+                } else {
+                    0 // 1 Mbps CCK
+                };
+        }
+    }
+
+    fn step_he(&mut self, acked: bool) {
+        let max_mcs = self.he_max_mcs_for_nss(self.current_he_nss);
+        if acked {
+            self.fail_streak = 0;
+            self.success_streak = self.success_streak.saturating_add(1);
+            if self.success_streak < Self::STEP_UP_ACKS {
+                return;
+            }
+            self.success_streak = 0;
+            // Step 1: Climb MCS on current spatial stream count.
+            if self.current_he_mcs < max_mcs {
+                self.current_he_mcs += 1;
+                return;
+            }
+            // Step 2: Tighten GI (3.2 -> 1.6 -> 0.8 us) and matching LTF (4x -> 2x -> 1x).
+            match self.current_he_gi {
+                HeGi::Gi3_2Us => {
+                    self.current_he_gi = HeGi::Gi1_6Us;
+                    self.current_he_ltf = HeLtf::Ltf2x;
+                    return;
+                }
+                HeGi::Gi1_6Us if self.allow_sgi => {
+                    self.current_he_gi = HeGi::Gi0_8Us;
+                    self.current_he_ltf = HeLtf::Ltf1x;
+                    return;
+                }
+                _ => {}
+            }
+            // Step 3: Promote 1SS -> 2SS if peer and radio support 2SS HE20.
+            if self.current_he_nss == 1 && self.he_nss >= 2 && self.he_max_mcs_2ss > 0 {
+                let max_2ss = self.he_max_mcs_for_nss(2);
+                self.current_he_nss = 2;
+                // Step down 2 MCS grades on 1SS->2SS promotion for smooth throughput ramp.
+                self.current_he_mcs = self.current_he_mcs.saturating_sub(2).min(max_2ss);
+                self.current_he_gi = HeGi::Gi1_6Us;
+                self.current_he_ltf = HeLtf::Ltf2x;
+            }
+        } else {
+            self.success_streak = 0;
+            self.fail_streak = self.fail_streak.saturating_add(1);
+            if self.fail_streak < Self::STEP_DOWN_FAILS {
+                return;
+            }
+            self.fail_streak = 0;
+            // Step 1: Relax GI (0.8 -> 1.6 -> 3.2 us) before sacrificing MCS.
+            match self.current_he_gi {
+                HeGi::Gi0_8Us => {
+                    self.current_he_gi = HeGi::Gi1_6Us;
+                    self.current_he_ltf = HeLtf::Ltf2x;
+                    return;
+                }
+                HeGi::Gi1_6Us if self.current_he_mcs <= 2 => {
+                    self.current_he_gi = HeGi::Gi3_2Us;
+                    self.current_he_ltf = HeLtf::Ltf4x;
+                    return;
+                }
+                _ => {}
+            }
+            // Step 2: Drop down one HE MCS.
+            if self.current_he_mcs > 0 {
+                self.current_he_mcs -= 1;
+                return;
+            }
+            // Step 3: Drop 2SS -> 1SS before leaving HE20.
+            if self.current_he_nss > 1 {
+                self.current_he_nss = 1;
+                self.current_he_mcs = self.he_max_mcs_for_nss(1).min(5);
+                self.current_he_gi = HeGi::Gi1_6Us;
+                self.current_he_ltf = HeLtf::Ltf2x;
+                return;
+            }
+            // Step 4: Clean fallback HE20 -> HT20 -> 11g OFDM -> 11b CCK.
+            self.enter_ht_or_legacy_fallback();
+        }
+    }
+
+    /// Feed a unicast data TX delivery outcome (`acked == true` on `HWSCH` status `0`).
+    pub fn on_tx_result(&mut self, acked: bool) {
+        if self.fixed_he.is_some() || self.fixed_ht.is_some() || self.legacy.fixed_idx.is_some() {
+            return;
+        }
+        if self.he_enabled && self.he_supported && self.in_he {
+            self.step_he(acked);
+            return;
+        }
+        if !self.ht_supported {
+            self.legacy.on_tx_result(acked);
+            if self.he_enabled && self.he_supported && acked && self.legacy.current_idx >= 8 {
+                self.success_streak = self.success_streak.saturating_add(1);
+                if self.success_streak >= Self::STEP_UP_ACKS {
+                    self.success_streak = 0;
+                    self.fail_streak = 0;
+                    self.in_he = true;
+                    self.current_he_nss = 1;
+                    self.current_he_mcs = self.he_max_mcs_for_nss(1).min(4);
+                    self.current_he_gi = HeGi::Gi1_6Us;
+                    self.current_he_ltf = HeLtf::Ltf2x;
+                }
+            } else if !acked {
+                self.success_streak = 0;
+            }
+            return;
+        }
+        if !self.in_ht {
+            self.legacy.on_tx_result(acked);
+            // If legacy link recovered cleanly to >= 24 Mbps OFDM (`idx >= 8`), probe back into HT20!
+            if acked && self.legacy.current_idx >= 8 {
+                self.success_streak = self.success_streak.saturating_add(1);
+                if self.success_streak >= Self::STEP_UP_ACKS {
+                    self.success_streak = 0;
+                    self.fail_streak = 0;
+                    self.in_ht = true;
+                    self.current_mcs = Self::highest_mcs_at_or_below(self.ht_mcs_mask, 3);
+                    self.active_sgi = false;
+                }
+            } else if !acked {
+                self.success_streak = 0;
+            }
+            return;
+        }
+
+        if acked {
+            self.fail_streak = 0;
+            self.success_streak = self.success_streak.saturating_add(1);
+            if self.success_streak >= Self::STEP_UP_ACKS {
+                self.success_streak = 0;
+                // If HE20 is enabled and HT20 is thriving (>= MCS 5), probe back into HE20 SU.
+                if self.he_enabled && self.he_supported && self.current_mcs >= 5 {
+                    self.in_he = true;
+                    self.in_ht = false;
+                    self.current_he_nss = 1;
+                    self.current_he_mcs = self.he_max_mcs_for_nss(1).min(5);
+                    self.current_he_gi = HeGi::Gi1_6Us;
+                    self.current_he_ltf = HeLtf::Ltf2x;
+                    return;
+                }
+                // Find next supported higher MCS.
+                let mut next = self.current_mcs + 1;
+                while next < 8 {
+                    if (self.ht_mcs_mask & (1u8 << next)) != 0 {
+                        self.current_mcs = next;
+                        return;
+                    }
+                    next += 1;
+                }
+                // Already at highest supported MCS: step up into Short GI (e.g. MCS 7 -> 72.2 Mbps).
+                if self.current_mcs == Self::highest_mcs(self.ht_mcs_mask)
+                    && self.ht_sgi_20
+                    && self.allow_sgi
+                    && !self.active_sgi
+                {
+                    self.active_sgi = true;
+                }
+            }
+        } else {
+            self.success_streak = 0;
+            self.fail_streak = self.fail_streak.saturating_add(1);
+            if self.fail_streak >= Self::STEP_DOWN_FAILS {
+                self.fail_streak = 0;
+                // Step 1: Drop SGI -> LGI before sacrificing MCS.
+                if self.active_sgi {
+                    self.active_sgi = false;
+                    return;
+                }
+                // Step 2: Drop down one supported MCS.
+                if self.current_mcs > 0 {
+                    let mut prev = self.current_mcs - 1;
+                    loop {
+                        if (self.ht_mcs_mask & (1u8 << prev)) != 0 {
+                            self.current_mcs = prev;
+                            return;
+                        }
+                        if prev == 0 {
+                            break;
+                        }
+                        prev -= 1;
+                    }
+                }
+                // Step 3: If LDPC was active at lowest MCS, try BCC before leaving HT.
+                if self.active_ldpc {
+                    self.active_ldpc = false;
+                    return;
+                }
+                // Step 4: Clean fallback to legacy 11g OFDM (12M/6M) -> 11b CCK.
+                self.in_ht = false;
+                self.legacy.current_idx =
+                    if (self.legacy.supported_mask & LEGACY_2G_RATE_OFDM_MASK) != 0 {
+                        4 // 6 Mbps OFDM
+                    } else {
+                        0 // 1 Mbps CCK
+                    };
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux `ath11k` `WMI_UPDATE_STATS_EVENTID` Zero-Alloc Encoders
+// ---------------------------------------------------------------------------
+
+/// Linux `enum wmi_stats_id` bitmasks (`drivers/net/wireless/ath/ath11k/wmi.h`).
+pub mod linux_stats_id {
+    pub const PEER_STAT: u32 = 1 << 0;
+    pub const AP_STAT: u32 = 1 << 1;
+    pub const PDEV_STAT: u32 = 1 << 2;
+    pub const VDEV_STAT: u32 = 1 << 3;
+    pub const BCNFLT_STAT: u32 = 1 << 4;
+    pub const VDEV_RATE_STAT: u32 = 1 << 5;
+    pub const INST_STAT: u32 = 1 << 6;
+    pub const MIB_STAT: u32 = 1 << 7;
+    pub const RSSI_PER_CHAIN_STAT: u32 = 1 << 8;
+    pub const CONGESTION_STAT: u32 = 1 << 9;
+    pub const PEER_EXTD_STAT: u32 = 1 << 10;
+    pub const BCN_STAT: u32 = 1 << 11;
+    pub const BCN_STAT_RESET: u32 = 1 << 12;
+    pub const PEER_EXTD2_STAT: u32 = 1 << 13;
+}
+
+/// Exact packed byte size of `struct wmi_vdev_stats` (`41 * 4 = 164` B).
+pub const LINUX_WMI_VDEV_STATS_SIZE: usize = 164;
+/// Exact packed byte size of `struct wmi_bcn_stats` (`3 * 4 = 12` B).
+pub const LINUX_WMI_BCN_STATS_SIZE: usize = 12;
+/// Exact packed byte size of `struct wmi_peer_stats` (`8 + 3 * 4 = 20` B).
+pub const LINUX_WMI_PEER_STATS_SIZE: usize = 20;
+
+/// Zero-allocation representation of Linux `struct wmi_vdev_stats` (`164` bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxWmiVdevStats {
+    pub vdev_id: u32,
+    pub beacon_snr: u32,
+    pub data_snr: u32,
+    pub num_tx_frames: [u32; 4],
+    pub num_rx_frames: u32,
+    pub num_tx_frames_retries: [u32; 4],
+    pub num_tx_frames_failures: [u32; 4],
+    pub num_rts_fail: u32,
+    pub num_rts_success: u32,
+    pub num_rx_err: u32,
+    pub num_rx_discard: u32,
+    pub num_tx_not_acked: u32,
+    pub tx_rate_history: [u32; 10],
+    pub beacon_rssi_history: [u32; 10],
+}
+
+impl LinuxWmiVdevStats {
+    pub const fn empty(vdev_id: u32) -> Self {
+        Self {
+            vdev_id,
+            beacon_snr: 0,
+            data_snr: 0,
+            num_tx_frames: [0; 4],
+            num_rx_frames: 0,
+            num_tx_frames_retries: [0; 4],
+            num_tx_frames_failures: [0; 4],
+            num_rts_fail: 0,
+            num_rts_success: 0,
+            num_rx_err: 0,
+            num_rx_discard: 0,
+            num_tx_not_acked: 0,
+            tx_rate_history: [0; 10],
+            beacon_rssi_history: [0; 10],
+        }
+    }
+
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if out.len() < LINUX_WMI_VDEV_STATS_SIZE {
+            return None;
+        }
+        write_u32(out, 0x00, self.vdev_id);
+        write_u32(out, 0x04, self.beacon_snr);
+        write_u32(out, 0x08, self.data_snr);
+        let mut i = 0usize;
+        while i < 4 {
+            write_u32(out, 0x0c + i * 4, self.num_tx_frames[i]);
+            write_u32(out, 0x20 + i * 4, self.num_tx_frames_retries[i]);
+            write_u32(out, 0x30 + i * 4, self.num_tx_frames_failures[i]);
+            i += 1;
+        }
+        write_u32(out, 0x1c, self.num_rx_frames);
+        write_u32(out, 0x40, self.num_rts_fail);
+        write_u32(out, 0x44, self.num_rts_success);
+        write_u32(out, 0x48, self.num_rx_err);
+        write_u32(out, 0x4c, self.num_rx_discard);
+        write_u32(out, 0x50, self.num_tx_not_acked);
+        let mut h = 0usize;
+        while h < 10 {
+            write_u32(out, 0x54 + h * 4, self.tx_rate_history[h]);
+            write_u32(out, 0x7c + h * 4, self.beacon_rssi_history[h]);
+            h += 1;
+        }
+        Some(LINUX_WMI_VDEV_STATS_SIZE)
+    }
+}
+
+/// Zero-allocation representation of Linux `struct wmi_bcn_stats` (`12` bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxWmiBcnStats {
+    pub vdev_id: u32,
+    pub tx_bcn_succ_cnt: u32,
+    pub tx_bcn_outage_cnt: u32,
+}
+
+impl LinuxWmiBcnStats {
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if out.len() < LINUX_WMI_BCN_STATS_SIZE {
+            return None;
+        }
+        write_u32(out, 0x00, self.vdev_id);
+        write_u32(out, 0x04, self.tx_bcn_succ_cnt);
+        write_u32(out, 0x08, self.tx_bcn_outage_cnt);
+        Some(LINUX_WMI_BCN_STATS_SIZE)
+    }
+}
+
+/// Zero-allocation representation of Linux `struct wmi_peer_stats` (`20` bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxWmiPeerStats {
+    pub peer_macaddr: [u8; 6],
+    /// Peer RSSI in dB above noise floor (`0` if unknown).
+    pub peer_rssi: u32,
+    /// Last TX rate to peer in kbps.
+    pub peer_tx_rate_kbps: u32,
+    /// Last RX rate from peer in kbps.
+    pub peer_rx_rate_kbps: u32,
+}
+
+impl LinuxWmiPeerStats {
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if out.len() < LINUX_WMI_PEER_STATS_SIZE {
+            return None;
+        }
+        out[0..6].copy_from_slice(&self.peer_macaddr);
+        out[6] = 0;
+        out[7] = 0;
+        write_u32(out, 0x08, self.peer_rssi);
+        write_u32(out, 0x0c, self.peer_tx_rate_kbps);
+        write_u32(out, 0x10, self.peer_rx_rate_kbps);
+        Some(LINUX_WMI_PEER_STATS_SIZE)
+    }
+}
+
+#[inline]
+fn write_u32(out: &mut [u8], offset: usize, value: u32) {
+    out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {

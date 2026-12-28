@@ -9,8 +9,8 @@ use std::vec::Vec;
 use ath11k_wcss_hw::lmac::WmacId;
 use ath11k_wcss_hw::umac_lmac_hw::{
     build_hwsch_cmd_type2_tx, diagnose_rxdma_local_pkt_reject, drain_hwsch_aux_status_srng,
-    drain_hwsch_status_ring, drain_hwsch_status_ring_events, hw_tlv_header, init_umac_datapath, pack_mac_addr_lo_hi,
-    parse_rxdma_local_pkt_buffer, reo_reg, rx_local_pkt_off, tcl_reg, tqm_reg,
+    drain_hwsch_status_ring, drain_hwsch_status_ring_events, hw_tlv_header, init_umac_datapath,
+    pack_mac_addr_lo_hi, parse_rxdma_local_pkt_buffer, reo_reg, rx_local_pkt_off, tcl_reg, tqm_reg,
     unpack_mac_addr_lo_hi, wbm_umcmn_reg, CryptoController, FesResponseType, HwCipherType,
     HwPeerEntry, HwschAuxStatusEntry, HwschController, HwschSchedulerCmd, HwschTxFrameParams,
     OleTranslationMode, PdgFesBuilder, PdgFesSetupDesc, PpduBw, PpduPktType, RegIo, ReoController,
@@ -74,7 +74,6 @@ impl RegIo for MockRegIo {
 
     fn barrier(&self) {}
 }
-
 
 /// Stateful mock for testing bounded polling registers that set bit 0 after `set_on_read_count` reads.
 struct SetBitPollingMockIo {
@@ -477,7 +476,7 @@ fn init_umac_datapath_runs_exact_sequence_and_preserves_host_reo_regs() {
     io.preload(WbmController::reg(0x012c), 0x0001_0000); // TQM_RELEASE
     io.preload(WbmController::reg(0x05a4), 0x0001_0000); // WBM2TQM
     for offset in [0x0914, 0x096c, 0x09c4] {
-        io.preload(WbmController::reg(offset), 32768 * 8 << 8);
+        io.preload(WbmController::reg(offset), (32768 * 8) << 8);
     }
     io.preload(WbmController::reg(0x0a1c), 0x0010_0000); // WBM2SW3
     io.preload(TclController::reg(tcl_reg::CONS_RING_CMN_CTRL), 0x0002_00b8);
@@ -756,7 +755,10 @@ fn hwsch_fes_tsf_tbtt_edca_and_crypto_flush() {
 
     let crypto = CryptoController::new(WmacId::Wmac0);
     crypto.enable_key_cache(&mut io);
-    assert_eq!(io.last_write(crypto.reg(CryptoController::FIPS_CONTROL)), None);
+    assert_eq!(
+        io.last_write(crypto.reg(CryptoController::FIPS_CONTROL)),
+        None
+    );
 }
 
 #[test]
@@ -1013,7 +1015,10 @@ fn scheduler_success_with_data_underrun_never_retires_as_delivered() {
     assert!(!entry.was_paused);
     for needs_ack in [true, false] {
         let mut pending = PendingHwschTx::new(0x4901, needs_ack);
-        assert_eq!(pending.observe(entry.command_event()), Some(HWSCH_TX_UNDERRUN));
+        assert_eq!(
+            pending.observe(entry.command_event()),
+            Some(HWSCH_TX_UNDERRUN)
+        );
     }
 
     let mut ring = [0u32; 32];
@@ -1036,13 +1041,22 @@ fn su_ack_must_match_the_pending_exchange_across_polls_and_wrap() {
     };
 
     let id = 0x4901;
-    let command = HwschTxEvent::Command { schedule_id: id, status: 0 };
+    let command = HwschTxEvent::Command {
+        schedule_id: id,
+        status: 0,
+    };
     let mut group = PendingHwschTx::new(id, false);
     assert_eq!(group.observe(command), Some(0));
 
     let mut retry = PendingHwschTx::new(id, true);
     for acked in [false, true] {
-        assert_eq!(retry.observe(HwschTxEvent::Exchange { schedule_id: id, acked }), None);
+        assert_eq!(
+            retry.observe(HwschTxEvent::Exchange {
+                schedule_id: id,
+                acked
+            }),
+            None
+        );
     }
     assert_eq!(retry.observe(command), Some(0));
 
@@ -1054,7 +1068,7 @@ fn su_ack_must_match_the_pending_exchange_across_polls_and_wrap() {
     assert_eq!((tp, current), (30, Some(id)));
 
     for (word, expected) in [
-        (0x0090_0000, 0),                // SU basic ACK
+        (0x0090_0000, 0),               // SU basic ACK
         (0x0080_0000, HWSCH_TX_NO_ACK), // PHY end only
         (0x0080_1000, HWSCH_TX_NO_ACK), // observed data underrun
         (0x0090_1000, HWSCH_TX_NO_ACK), // data underrun with stale ACK
@@ -1247,7 +1261,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(cmd.tlv_chain_paddr_lo, 0x4b96_a000);
     assert_eq!(cmd.flags0, 1 << 22);
     assert_eq!(cmd.flags1, 0x3fff_0080);
-                                          // Check leading 0x07b & trailing 0x183 TLV headers
+    // Check leading 0x07b & trailing 0x183 TLV headers
     let hdr_start = u32::from_le_bytes([tlv_buf[0], tlv_buf[1], tlv_buf[2], tlv_buf[3]]);
     assert_eq!(hdr_start, hw_tlv_header(0x07b, 0x047c, 0));
     let hdr_end = u32::from_le_bytes([
@@ -1289,11 +1303,12 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(read_u32(0x0f0), 0x0fu32 << 8);
     assert_eq!(read_u32(0x124), 0x0000_0030); // 11a OFDM 6M extra flags
     assert_eq!(read_u32(0x17c), 0);
-    assert_eq!(read_u32(0x180), 0x1040);
+    assert_eq!(read_u32(0x180), 0x1440);
     assert_eq!(read_u32(0x184), 0x001c_0018);
     assert_eq!(read_u32(0x194), (0x0fu32 << 24) | (40u32 << 8)); // nss=0 (bits[6:4])!
     assert_eq!(read_u32(0x19c), 0x0000_1000);
     assert_eq!(read_u32(0x1f0), 0);
+    assert_eq!(read_u32(0x1f4), 0x0000_02c0);
     assert_eq!(read_u32(0x1f8), 0);
 
     // Type 2 uses an inline MPDU_INFO followed by a single-MPDU bitmap.
@@ -1361,11 +1376,12 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(cmd.flags1, 0x3fff_0000);
     assert_eq!(word(0x01c), 1 << 19);
     assert_eq!(word(0x0e4), 0x0200_0002);
-    assert_eq!(word(0x124), 0x21); // 2 Mbps long-preamble CCK
+    assert_eq!(word(0x124), 0x31); // stock 0x4b1b07b8: CCK mandatory response (1M CCK)
     assert_eq!((word(0x06c) >> 8) & 0x0f, 2);
     assert_eq!((word(0x198) >> 10) & 0x0f, 2);
     assert_eq!(word(0x17c), 1 << 3);
-    assert_eq!(word(0x180), 0x40);
+    assert_eq!(word(0x180), 0x0440);
+    assert_eq!(word(0x1f4), 0x02c0);
     assert_eq!(word(0x184), 0);
     assert_eq!(word(0x260), 0x0002_0002);
 
@@ -1382,7 +1398,7 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     assert_eq!(tx_io.last_write(0x0ca8_925c), Some(0x0000_0003));
     assert_eq!(tx_io.last_write(0x0ca8_926c), Some(0x0003_ffff));
     assert_eq!(tx_io.last_write(0x0ca8_9278), Some(0x0000_7fff));
-    assert_eq!(tx_io.last_write(0x0ca8_f008), Some(0x0014_0038));
+    assert_eq!(tx_io.last_write(0x0ca8_f008), None);
     assert_eq!(tx_io.last_write(0x0ca9_e010), Some(0x0000_0000));
     assert_eq!(tx_io.last_write(0x0caa_a26c), Some(0x0000_000f));
     assert_eq!(tx_io.last_write(0x0ca8_f038), Some(0x0000_ffff));
@@ -1648,13 +1664,27 @@ fn protected_management_rx_requires_hardware_authentication_and_the_current_ptk(
     }
 
     for (offset, bit) in [
-        (0x12, 7), (0x15, 2), (0x1d, 5), (0x25, 1), (0x26, 2),
-        (0x2c, 0), (0x4c, 6), (0x4d, 1), (0x54, 4), (0xf1, 4),
-        (0xf2, 2), (0xf3, 1), (payload + 22, 0), (payload + 27, 5),
+        (0x12, 7),
+        (0x15, 2),
+        (0x1d, 5),
+        (0x25, 1),
+        (0x26, 2),
+        (0x2c, 0),
+        (0x4c, 6),
+        (0x4d, 1),
+        (0x54, 4),
+        (0xf1, 4),
+        (0xf2, 2),
+        (0xf3, 1),
+        (payload + 22, 0),
+        (payload + 27, 5),
     ] {
         let mut bad = buf;
         bad[offset] ^= 1 << bit;
-        assert!(parse_rxdma_local_pkt_buffer(&bad, 112).is_none(), "offset {offset:#x}");
+        assert!(
+            parse_rxdma_local_pkt_buffer(&bad, 112).is_none(),
+            "offset {offset:#x}"
+        );
     }
 }
 
@@ -1735,14 +1765,62 @@ fn ipq8074_rx_links_share_memory_and_cross_wire_hardware_pointers() {
     assert_eq!(io.read32(reo::BASE) & 0x0000_0f00, 0x0d00);
 
     let pairs = [
-        (wbm::BASE + 0x5f8, wbm::BASE + 0x3078, reo::BASE + 0x13c, reo::BASE + 0x3018, 2),
-        (reo::BASE + 0x4ac, reo::BASE + 0x3068, wbm::BASE + 0x180, wbm::BASE + 0x3010, 8),
-        (wbm::BASE + 0x700, wbm::BASE + 0x3090, mac0 + 0x61ac, mac0 + 0x8020, 2),
-        (mac0 + 0x6264, mac0 + 0x8030, reo::BASE + 0x34, reo::BASE + 0x3000, 8),
-        (mac0 + 0x636c, mac0 + 0x8048, wbm::BASE + 0x288, wbm::BASE + 0x3028, 8),
-        (wbm::BASE + 0x7b0, wbm::BASE + 0x30a0, mac2 + 0x61ac, mac2 + 0x8020, 2),
-        (mac2 + 0x6264, mac2 + 0x8030, reo::BASE + 0xe4, reo::BASE + 0x3010, 8),
-        (mac2 + 0x636c, mac2 + 0x8048, wbm::BASE + 0x338, wbm::BASE + 0x3038, 8),
+        (
+            wbm::BASE + 0x5f8,
+            wbm::BASE + 0x3078,
+            reo::BASE + 0x13c,
+            reo::BASE + 0x3018,
+            2,
+        ),
+        (
+            reo::BASE + 0x4ac,
+            reo::BASE + 0x3068,
+            wbm::BASE + 0x180,
+            wbm::BASE + 0x3010,
+            8,
+        ),
+        (
+            wbm::BASE + 0x700,
+            wbm::BASE + 0x3090,
+            mac0 + 0x61ac,
+            mac0 + 0x8020,
+            2,
+        ),
+        (
+            mac0 + 0x6264,
+            mac0 + 0x8030,
+            reo::BASE + 0x34,
+            reo::BASE + 0x3000,
+            8,
+        ),
+        (
+            mac0 + 0x636c,
+            mac0 + 0x8048,
+            wbm::BASE + 0x288,
+            wbm::BASE + 0x3028,
+            8,
+        ),
+        (
+            wbm::BASE + 0x7b0,
+            wbm::BASE + 0x30a0,
+            mac2 + 0x61ac,
+            mac2 + 0x8020,
+            2,
+        ),
+        (
+            mac2 + 0x6264,
+            mac2 + 0x8030,
+            reo::BASE + 0xe4,
+            reo::BASE + 0x3010,
+            8,
+        ),
+        (
+            mac2 + 0x636c,
+            mac2 + 0x8048,
+            wbm::BASE + 0x338,
+            wbm::BASE + 0x3038,
+            8,
+        ),
     ];
     let mut end = ap_rx::RINGS_BASE;
     for (producer, hp, consumer, remote_hp, words) in pairs {
@@ -1757,7 +1835,7 @@ fn ipq8074_rx_links_share_memory_and_cross_wire_hardware_pointers() {
         assert_ne!(io.read32(producer + 0x10) & 0x40, 0);
         assert_ne!(io.read32(consumer + 0x10) & 0x40, 0);
         let size = io.read32(producer + 4) >> 8;
-        assert!(size > words && size % words == 0);
+        assert!(size > words && size.is_multiple_of(words));
         assert!(io.read32(producer) >= end);
         end = io.read32(producer) + size * 4;
     }
@@ -1985,4 +2063,296 @@ fn coupled_rx_times_out_a_frozen_multilane_sample_only_after_one_second() {
     assert!(!guard.needs_restart(3_000_000, 2, 5, 0xf4ce_cd00));
     assert!(!guard.needs_restart(4_000_000, 2, 5, latched));
     assert!(guard.needs_restart(5_000_000, 2, 5, latched));
+}
+
+#[test]
+fn pmf_igtk_keys_are_accepted_without_corrupting_gtk_slots() {
+    use ath11k_wcss_hw::umac_lmac_hw::HwIgtkEntry;
+
+    let mut gtk = HwPeerEntry::new_open([2; 6], 1, 7, 7, 7);
+    assert!(gtk.apply_linux_key(4, 1, false, &[0x11; 16], [0; 8]));
+    let snapshot = gtk;
+
+    // Group IGTK (key_id 4/5) with BIP-CMAC-128/256 (cipher 7) and BIP-GMAC-128/256 (cipher 10).
+    for (cipher, len) in [(7, 16), (7, 32), (10, 16), (10, 32)] {
+        assert!(HwCipherType::is_bip_linux_wmi(cipher, len));
+        for key_id in [4u8, 5u8] {
+            assert!(gtk.apply_linux_key(cipher, key_id, false, &[0xaa; 32][..len], [0; 8]));
+            assert_eq!(gtk, snapshot);
+            // Deleting IGTK must also leave GTK slots untouched.
+            assert!(gtk.apply_linux_key(0, key_id, false, &[], [0; 8]));
+            assert_eq!(gtk, snapshot);
+            // Pairwise key_id 4/5 or wrong cipher/length must be rejected.
+            assert!(!gtk.apply_linux_key(cipher, key_id, true, &[0xaa; 32][..len], [0; 8]));
+            assert!(!gtk.apply_linux_key(4, key_id, false, &[0xaa; 16], [0; 8]));
+            assert!(!gtk.apply_linux_key(cipher, key_id, false, &[0xaa; 15], [0; 8]));
+        }
+    }
+    // key_id > 5 remains rejected.
+    assert!(!gtk.apply_linux_key(7, 6, false, &[0xaa; 16], [0; 8]));
+    assert_eq!(gtk, snapshot);
+
+    // Dedicated HwIgtkEntry storage tracks IGTK install & delete cleanly.
+    let mut igtk = HwIgtkEntry::zeroed();
+    assert!(igtk.apply_linux_igtk(1, 7, 4, false, &[0x5c; 16], [9, 8, 7, 6, 5, 4, 0, 0]));
+    assert!(igtk.valid);
+    assert_eq!(igtk.vdev_id, 1);
+    assert_eq!(igtk.key_id, 4);
+    assert_eq!(igtk.cipher, 7);
+    assert_eq!(igtk.key_len, 16);
+    assert_eq!(&igtk.key[..16], &[0x5c; 16]);
+    assert_eq!(igtk.ipn, [9, 8, 7, 6, 5, 4]);
+    // Deleting the other slot (key_id 5) keeps slot 4 intact.
+    assert!(igtk.apply_linux_igtk(1, 0, 5, false, &[], [0; 8]));
+    assert!(igtk.valid);
+    // Deleting slot 4 clears the entry.
+    assert!(igtk.apply_linux_igtk(1, 0, 4, false, &[], [0; 8]));
+    assert_eq!(igtk, HwIgtkEntry::zeroed());
+}
+
+#[test]
+fn legacy_2g_ofdm_and_cck_rates_and_fallback_series_encode_exact_pdg_fields() {
+    use ath11k_wcss_hw::umac_lmac_hw::{
+        build_hwsch_cmd_type2_tx_with_rate, LegacyRateSeries, LegacyTxRate, PpduPktType,
+        TxRateAttempt,
+    };
+
+    // Verify all 12 standard IEEE 0.5 Mbps rate bytes and kbps round-trips.
+    let cases = [
+        (
+            0x82u8,
+            1_000u32,
+            LegacyTxRate::Cck1M,
+            PpduPktType::Dot11b,
+            3u8,
+        ),
+        (0x84, 2_000, LegacyTxRate::Cck2M, PpduPktType::Dot11b, 2),
+        (0x8b, 5_500, LegacyTxRate::Cck5_5M, PpduPktType::Dot11b, 1),
+        (0x96, 11_000, LegacyTxRate::Cck11M, PpduPktType::Dot11b, 0),
+        (0x8c, 6_000, LegacyTxRate::Ofdm6M, PpduPktType::Dot11a, 3),
+        (0x12, 9_000, LegacyTxRate::Ofdm9M, PpduPktType::Dot11a, 7),
+        (0x98, 12_000, LegacyTxRate::Ofdm12M, PpduPktType::Dot11a, 2),
+        (0x24, 18_000, LegacyTxRate::Ofdm18M, PpduPktType::Dot11a, 6),
+        (0xb0, 24_000, LegacyTxRate::Ofdm24M, PpduPktType::Dot11a, 1),
+        (0x48, 36_000, LegacyTxRate::Ofdm36M, PpduPktType::Dot11a, 5),
+        (0x60, 48_000, LegacyTxRate::Ofdm48M, PpduPktType::Dot11a, 0),
+        (0x6c, 54_000, LegacyTxRate::Ofdm54M, PpduPktType::Dot11a, 4),
+    ];
+    for (ieee, kbps, rate, pkt, code) in cases {
+        assert_eq!(LegacyTxRate::from_ieee_rate_500kbps(ieee), Some(rate));
+        assert_eq!(LegacyTxRate::from_kbps(kbps), Some(rate));
+        assert_eq!(rate.kbps(), kbps);
+        assert_eq!(rate.pkt_type(), pkt);
+        assert_eq!(rate.hw_rate_code(), code);
+        assert!(rate.is_valid_for_band(false));
+        assert_eq!(rate.is_valid_for_band(true), pkt == PpduPktType::Dot11a);
+    }
+
+    // Verify 2.4 GHz OFDM -> CCK fallback series.
+    let series = LegacyRateSeries::for_2g_ofdm(LegacyTxRate::Ofdm54M);
+    assert_eq!(series.len(), 4);
+    assert_eq!(
+        series.stage(0),
+        Some(TxRateAttempt::new(LegacyTxRate::Ofdm54M, 2))
+    );
+    assert_eq!(
+        series.stage(1),
+        Some(TxRateAttempt::new(LegacyTxRate::Ofdm24M, 2))
+    );
+    assert_eq!(
+        series.stage(2),
+        Some(TxRateAttempt::new(LegacyTxRate::Ofdm6M, 2))
+    );
+    assert_eq!(
+        series.stage(3),
+        Some(TxRateAttempt::new(LegacyTxRate::Cck2M, 2))
+    );
+    assert_eq!(series.stage(4), None);
+
+    // Verify explicit 2.4 GHz 54 Mbps OFDM TX TLV encoding and retry count.
+    let mut tlv_buf = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let params = HwschTxFrameParams {
+        tlv_base_paddr: 0x4b96_a000,
+        frame_paddr: 0x4b96_0000,
+        frame_len_no_fcs: 1400,
+        ppdu_id: 9,
+        ring_idx: 9,
+        mac_id: 1,
+        vdev_id: 1,
+        is_5ghz: false,
+        is_beacon: false,
+        no_ack: false,
+        frame_ctl: 0x0288,
+        seq_num: 100,
+        ra_mac: [2; 6],
+        ta_mac: [1; 6],
+        tx_chain_mask: 1,
+        tx_power_half_dbm: 20,
+    };
+    let cmd = build_hwsch_cmd_type2_tx_with_rate(
+        &mut tlv_buf,
+        &params,
+        TxRateAttempt::new(LegacyTxRate::Ofdm54M, 4),
+    )
+    .expect("2.4 GHz 11g 54M OFDM TX");
+    let word = |off: usize| u32::from_le_bytes(tlv_buf[off..off + 4].try_into().unwrap());
+    assert_eq!((cmd.flags0 >> 25) & 0xf, 4);
+    assert_eq!(word(0x0e4), 1 << 1); // pkt_type = 0 (OFDM), chain_mask = 1
+    assert_eq!(word(0x124), 1 << 4); // stock 0x4b4307c0[4]: 24M OFDM mandatory response for 54M OFDM
+    assert_eq!((word(0x06c) >> 4) & 0x07, 0);
+    assert_eq!((word(0x06c) >> 8) & 0x0f, 4);
+    assert_eq!((word(0x198) >> 10) & 0x0f, 1); // 24M OFDM mandatory response rate
+    assert_eq!(word(0x260), 0x0004_0004);
+
+    // Broadcast/no_ack forces 0 retries even if attempt specifies retries.
+    let bcast = HwschTxFrameParams {
+        no_ack: true,
+        ra_mac: [0xff; 6],
+        ..params
+    };
+    let bcast_cmd = build_hwsch_cmd_type2_tx_with_rate(
+        &mut tlv_buf,
+        &bcast,
+        TxRateAttempt::new(LegacyTxRate::Ofdm6M, 7),
+    )
+    .unwrap();
+    assert_eq!((bcast_cmd.flags0 >> 25) & 0xf, 0);
+
+    // 5 GHz rejects 11b CCK rate.
+    let params_5g = HwschTxFrameParams {
+        is_5ghz: true,
+        mac_id: 0,
+        ..params
+    };
+    assert!(build_hwsch_cmd_type2_tx_with_rate(
+        &mut tlv_buf,
+        &params_5g,
+        TxRateAttempt::new(LegacyTxRate::Cck11M, 2),
+    )
+    .is_err());
+}
+
+#[test]
+fn ht20_1ss_mcs0_to_mcs7_pdg_tlvs_and_fallback_series_encode_exact_fields() {
+    use ath11k_wcss_hw::umac_lmac_hw::{
+        build_hwsch_cmd_type2_tx_with_tx_rate, HtRateSeries, HtTxRate, LegacyTxRate, TxRate,
+        TxRateSpec,
+    };
+
+    assert!(HtTxRate::new(8, false, false).is_none());
+    let lgi_kbps = [
+        6_500, 13_000, 19_500, 26_000, 39_000, 52_000, 58_500, 65_000,
+    ];
+    let sgi_kbps = [
+        7_200, 14_400, 21_700, 28_900, 43_300, 57_800, 65_000, 72_200,
+    ];
+    for mcs in 0u8..=7 {
+        let lgi = HtTxRate::new(mcs, false, false).unwrap();
+        let sgi = HtTxRate::new(mcs, true, true).unwrap();
+        assert_eq!(lgi.mcs(), mcs);
+        assert_eq!(lgi.nss(), 1);
+        assert_eq!(lgi.pkt_type(), PpduPktType::Dot11nHt);
+        assert_eq!(lgi.hw_rate_code(), mcs);
+        assert_eq!(lgi.kbps(), lgi_kbps[mcs as usize]);
+        assert_eq!(sgi.kbps(), sgi_kbps[mcs as usize]);
+        assert!(sgi.estimated_ppdu_us(1500) <= lgi.estimated_ppdu_us(1500));
+        assert!(TxRate::Ht20(lgi).is_valid_for_band(false));
+        assert!(TxRate::Ht20(lgi).is_valid_for_band(true));
+    }
+    assert_eq!(
+        TxRate::Ht20(HtTxRate::mcs0()).fallback(false),
+        Some(TxRate::Legacy(LegacyTxRate::Ofdm6M))
+    );
+
+    let series = HtRateSeries::for_2g_ht20(HtTxRate::mcs7().with_short_gi(true));
+    assert_eq!(series.len(), 4);
+    assert_eq!(
+        series.stage(0),
+        Some(TxRateSpec::ht20(HtTxRate::mcs7().with_short_gi(true), 2))
+    );
+    assert_eq!(series.stage(1), Some(TxRateSpec::ht20(HtTxRate::mcs4(), 2)));
+    assert_eq!(series.stage(2), Some(TxRateSpec::ht20(HtTxRate::mcs1(), 2)));
+    assert_eq!(
+        series.stage(3),
+        Some(TxRateSpec::legacy(LegacyTxRate::Ofdm6M, 2))
+    );
+
+    let mut tlv_buf = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let params = HwschTxFrameParams {
+        tlv_base_paddr: 0x4b96_a000,
+        frame_paddr: 0x4b96_0000,
+        frame_len_no_fcs: 1480,
+        ppdu_id: 21,
+        ring_idx: 9,
+        mac_id: 1,
+        vdev_id: 1,
+        is_5ghz: false,
+        is_beacon: false,
+        no_ack: false,
+        frame_ctl: 0x0288,
+        seq_num: 42,
+        ra_mac: [2; 6],
+        ta_mac: [1; 6],
+        tx_chain_mask: 1,
+        tx_power_half_dbm: 20,
+    };
+    let word = |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+
+    // HT20 MCS 7, Short GI, LDPC on 2.4 GHz (1-chain, 10 dBm = 20 half-dBm).
+    let mcs7_sgi_ldpc = HtTxRate::mcs7().with_short_gi(true).with_ldpc(true);
+    let cmd = build_hwsch_cmd_type2_tx_with_tx_rate(
+        &mut tlv_buf,
+        &params,
+        TxRateSpec::ht20(mcs7_sgi_ldpc, 5),
+    )
+    .expect("2.4 GHz HT20 MCS7 SGI LDPC");
+    assert_eq!((cmd.flags0 >> 25) & 0xf, 5);
+    // Protection entry stays legacy 6 Mbps OFDM (`pkt_type=0, rate_code=3`).
+    assert_eq!((word(&tlv_buf, 0x06c) >> 4) & 0x07, 0);
+    assert_eq!((word(&tlv_buf, 0x06c) >> 8) & 0x0f, 3);
+    // Data entry encodes `pkt_type=2 (Dot11nHt)`, `bit[29]=1 (HT mixed)`, `bit[30]=1 (LDPC)`, `chain_mask=1`.
+    assert_eq!(
+        word(&tlv_buf, 0x0e4),
+        (1 << 30) | (1 << 29) | (2 << 25) | (1 << 1)
+    );
+    // `+0x0e8`: bit[0]=1, bit[1]=1 (SGI), tpc=20<<3, chain_mask=1<<19.
+    assert_eq!(word(&tlv_buf, 0x0e8), 1 | (1 << 1) | (20 << 3) | (1 << 19));
+    // Stock 0x4b430ab0[7]: HT20 MCS 7 expects 24 Mbps OFDM ACK (`pkt_type=0, rate_code=1`).
+    assert_eq!(word(&tlv_buf, 0x124), 1 << 4);
+    assert_eq!(word(&tlv_buf, 0x18c), 1 << 1);
+    assert_eq!((word(&tlv_buf, 0x198) >> 10) & 0x0f, 1);
+    assert_eq!(word(&tlv_buf, 0x260), 0x0007_0007);
+    assert_eq!(word(&tlv_buf, 0x264), 1 << 12); // BW20 SGI
+    assert_eq!(word(&tlv_buf, 0x268), 1 << 2); // BW20 LDPC
+
+    // HT20 MCS 0, Long GI, BCC clears SGI and LDPC bits while keeping HT mixed-mode bit[29].
+    build_hwsch_cmd_type2_tx_with_tx_rate(
+        &mut tlv_buf,
+        &params,
+        TxRateSpec::ht20(HtTxRate::mcs0(), 3),
+    )
+    .expect("2.4 GHz HT20 MCS0 LGI BCC");
+    assert_eq!(word(&tlv_buf, 0x0e4), (1 << 29) | (2 << 25) | (1 << 1));
+    assert_eq!(word(&tlv_buf, 0x0e8), 1 | (20 << 3) | (1 << 19));
+    // Stock 0x4b430ab0[0]: HT20 MCS 0 expects 6 Mbps OFDM ACK (`pkt_type=0, rate_code=3`).
+    assert_eq!(word(&tlv_buf, 0x124), 3 << 4);
+    assert_eq!(word(&tlv_buf, 0x18c), 1 << 1);
+    assert_eq!((word(&tlv_buf, 0x198) >> 10) & 0x0f, 3);
+    assert_eq!(word(&tlv_buf, 0x260), 0);
+    assert_eq!(word(&tlv_buf, 0x264), 0);
+    assert_eq!(word(&tlv_buf, 0x268), 0);
+
+    // Beacons must reject HT rates (802.11 mandates legacy rates for beacons).
+    let beacon = HwschTxFrameParams {
+        is_beacon: true,
+        no_ack: true,
+        frame_ctl: 0x0080,
+        ..params
+    };
+    assert!(build_hwsch_cmd_type2_tx_with_tx_rate(
+        &mut tlv_buf,
+        &beacon,
+        TxRateSpec::ht20(HtTxRate::mcs0(), 0),
+    )
+    .is_err());
 }

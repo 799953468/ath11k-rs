@@ -142,8 +142,30 @@ pub struct PcssPdmemHeader {
     pub reserved_944: u32,
     /// `+0x4C8` (`0x0948`): VREG `phyOff` request (`bit 24` = Q6 req -> M3 clears).
     pub vreg_phy_off: u32,
-    /// `+0x4CC..+0x54B` (`0x094C..0x09CB`): Tail padding up to `0x09CC`.
-    pub reserved_94c: [u32; 32],
+    /// `+0x4CC..+0x52B` (`0x094C..0x09AB`): Tail padding up to OFDM RX & TX descriptor X-rays.
+    pub reserved_94c: [u32; 24],
+    /// `+0x52C` (`0x09AC`): Live M3 `OfdmRxEngine` diagnostic counts (`0.5tx163`):
+    /// `((ofdm_irq27_cnt & 0xFF) << 24) | ((ofdm_lsig_ok_cnt & 0xFF) << 16) | ((ofdm_len14_cnt & 0xFF) << 8) | (ofdm_done_cnt & 0xFF)`.
+    pub rx_xray_ofdm_counts: u32,
+    /// `+0x530` (`0x09B0`): Live M3 `OfdmRxEngine` detail counts (`0.5tx163`):
+    /// `((ofdm_len30_cnt & 0xFF) << 24) | ((ofdm_bad_lsig_cnt & 0xFF) << 16) | ((ofdm_post_tx_sig_cnt & 0xFF) << 8) | (ofdm_abort_cnt & 0xFF)`.
+    pub rx_xray_ofdm_detail: u32,
+    /// `+0x534` (`0x09B4`): Live M3 `TXTD` IRQ 40 hardware detail word:
+    /// `((TXTD_0040 & 0xFFFF) << 16) | ((TXFD_FA0 & 0xFF) << 8) | (TXFD_1098 & 0xFF)`.
+    pub tx_xray_txtd_detail: u32,
+    /// `+0x538` (`0x09B8`): Last raw `MACTX_PHY_DESC` word 1 captured by Stage C M3 TX.
+    pub tx_phy_desc_w1: u32,
+    /// `+0x53C` (`0x09BC`): Last raw `MACTX_PHY_DESC` word 2 captured by Stage C M3 TX.
+    pub tx_phy_desc_w2: u32,
+    /// `+0x540` (`0x09C0`): Live M3 opt-in `ota_tx_1chain` `TXTD` IRQ 40 & TLV progress word:
+    /// `((last_txtd_irq40_stat & 0xFF) << 24) | ((last_txtd_underrun & 0xFF) << 16) | ((tx_lsig_a_seen & 0xFF) << 8) | (tx_common_seen & 0xFF)`.
+    pub tx_xray_txtd_err: u32,
+    /// `+0x544` (`0x09C4`): Live M3 opt-in `ota_tx_1chain` per-mode TX diagnostic word:
+    /// `((last_tx_mode & 0xF) << 28) | ((last_tx_symbols & 0xFFF) << 16) | ((tx_ofdm_starts & 0xFF) << 8) | (tx_ht_starts & 0xFF)`.
+    pub tx_xray_mode_diag: u32,
+    /// `+0x548` (`0x09C8`): Live M3 opt-in `ota_tx_1chain` abort/error diagnostic word:
+    /// `((last_txfd_abort_status & 0xFFFF) << 16) | ((txtd_err_cnt & 0xFF) << 8) | (tx_cck_starts & 0xFF)`.
+    pub tx_xray_abort_diag: u32,
     /// `+0x54C` (`0x09CC`): Live M3 opt-in `ota_tx_1chain` TX status word (disjoint from `0x09D8..0x09FC`):
     /// `(tx_armed << 31) | (pa_muted << 30) | ((wdog_trips & 0x3F) << 24) | ((tx_abort & 0xFF) << 16) | ((tx_done & 0xFF) << 8) | (tx_start & 0xFF)`.
     pub tx_xray_status: u32,
@@ -197,6 +219,14 @@ const _: () = assert!(offset_of!(PcssPdmemHeader, dfs_det1_cnt) == 0x404);
 const _: () = assert!(offset_of!(PcssPdmemHeader, dfs_det2_cnt) == 0x444);
 const _: () = assert!(offset_of!(PcssPdmemHeader, feature_enable_mask) == 0x4C0);
 const _: () = assert!(offset_of!(PcssPdmemHeader, vreg_phy_off) == 0x4C8);
+const _: () = assert!(offset_of!(PcssPdmemHeader, rx_xray_ofdm_counts) == 0x52C);
+const _: () = assert!(offset_of!(PcssPdmemHeader, rx_xray_ofdm_detail) == 0x530);
+const _: () = assert!(offset_of!(PcssPdmemHeader, tx_xray_txtd_detail) == 0x534);
+const _: () = assert!(offset_of!(PcssPdmemHeader, tx_phy_desc_w1) == 0x538);
+const _: () = assert!(offset_of!(PcssPdmemHeader, tx_phy_desc_w2) == 0x53C);
+const _: () = assert!(offset_of!(PcssPdmemHeader, tx_xray_txtd_err) == 0x540);
+const _: () = assert!(offset_of!(PcssPdmemHeader, tx_xray_mode_diag) == 0x544);
+const _: () = assert!(offset_of!(PcssPdmemHeader, tx_xray_abort_diag) == 0x548);
 const _: () = assert!(offset_of!(PcssPdmemHeader, tx_xray_status) == 0x54C);
 const _: () = assert!(offset_of!(PcssPdmemHeader, tx_xray_counts) == 0x550);
 const _: () = assert!(offset_of!(PcssPdmemHeader, rxtd_irq_abort_xray) == 0x554);
@@ -249,7 +279,15 @@ impl PcssPdmemHeader {
             feature_enable_mask: 0,
             reserved_944: 0,
             vreg_phy_off: 0,
-            reserved_94c: [0; 32],
+            reserved_94c: [0; 24],
+            rx_xray_ofdm_counts: 0,
+            rx_xray_ofdm_detail: 0,
+            tx_xray_txtd_detail: 0,
+            tx_phy_desc_w1: 0,
+            tx_phy_desc_w2: 0,
+            tx_xray_txtd_err: 0,
+            tx_xray_mode_diag: 0,
+            tx_xray_abort_diag: 0,
             tx_xray_status: 0x4000_0000, // pa_muted = 1 at cold reset
             tx_xray_counts: 0,
             rxtd_irq_abort_xray: 0,
@@ -846,6 +884,116 @@ pub fn update_ota_tx_xray_pdmem(
     unsafe {
         write_volatile(addr_of_mut!((*hdr).tx_xray_status), status);
         write_volatile(addr_of_mut!((*hdr).tx_xray_counts), counts);
+    }
+}
+
+/// Mirror compact per-mode TX, abort, and `TXTD` IRQ 40 diagnostics into `PDMEM + 0x09B4`,
+/// `PDMEM + 0x09C0`, `PDMEM + 0x09C4`, and `PDMEM + 0x09C8` (zero stock references).
+#[cfg(feature = "ota_tx_1chain")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn update_ota_tx_diag_pdmem(
+    last_tx_mode: u32,
+    last_tx_symbols: u32,
+    tx_ofdm_starts: u32,
+    tx_ht_starts: u32,
+    last_txfd_abort_status: u32,
+    txtd_err_cnt: u32,
+    tx_cck_starts: u32,
+    last_txtd_irq40_stat: u32,
+    last_txtd_underrun: u32,
+    tx_lsig_a_seen: u32,
+    tx_common_seen: u32,
+    last_txtd_irq40_detail: u32,
+    last_txfd_fa0: u32,
+    last_txfd_1098: u32,
+) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    let txtd_detail = ((last_txtd_irq40_detail & 0xFFFF) << 16)
+        | ((last_txfd_fa0 & 0xFF) << 8)
+        | (last_txfd_1098 & 0xFF);
+    let txtd_err = ((last_txtd_irq40_stat & 0xFF) << 24)
+        | ((last_txtd_underrun & 0xFF) << 16)
+        | ((tx_lsig_a_seen & 0xFF) << 8)
+        | (tx_common_seen & 0xFF);
+    let mode_diag = ((last_tx_mode & 0xF) << 28)
+        | ((last_tx_symbols & 0xFFF) << 16)
+        | ((tx_ofdm_starts & 0xFF) << 8)
+        | (tx_ht_starts & 0xFF);
+    let abort_diag = ((last_txfd_abort_status & 0xFFFF) << 16)
+        | ((txtd_err_cnt & 0xFF) << 8)
+        | (tx_cck_starts & 0xFF);
+    unsafe {
+        write_volatile(addr_of_mut!((*hdr).tx_xray_txtd_detail), txtd_detail);
+        write_volatile(addr_of_mut!((*hdr).tx_xray_txtd_err), txtd_err);
+        write_volatile(addr_of_mut!((*hdr).tx_xray_mode_diag), mode_diag);
+        write_volatile(addr_of_mut!((*hdr).tx_xray_abort_diag), abort_diag);
+    }
+}
+
+/// Mirror the raw `MACTX_PHY_DESC` words needed to decode its PPDU mode/rate fields.
+#[cfg(all(feature = "ota_tx_1chain", not(feature = "cck_rx")))]
+#[inline]
+pub fn update_ota_tx_phy_desc_xray_pdmem(phy_desc_w1: u32, phy_desc_w2: u32) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    unsafe {
+        write_volatile(addr_of_mut!((*hdr).tx_phy_desc_w1), phy_desc_w1);
+        write_volatile(addr_of_mut!((*hdr).tx_phy_desc_w2), phy_desc_w2);
+    }
+}
+
+/// Mirror `0.5tx170` post-TX OFDM `IRQ 178` X-ray into `PDMEM + 0x09B8` (`HW filtered`) and
+/// `PDMEM + 0x09BC` (`truncated`):
+/// - `+0x09B8`: `((dt_us.min(255)) << 24) | (lsig & 0x00FF_FFFF)`
+/// - `+0x09BC`: `((chk_delta & 0xFF) << 24) | ((fcs_pass_delta & 0x0F) << 20) | ((robe_c0 & 0x0F) << 16) | ((end_src & 0xFF) << 8) | (end_sym & 0xFF)`
+#[cfg(feature = "cck_rx")]
+#[inline]
+pub fn update_ofdm_post_tx_xray_pdmem(sig_word: u32, end_word: u32) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    unsafe {
+        write_volatile(addr_of_mut!((*hdr).tx_phy_desc_w1), sig_word);
+        write_volatile(addr_of_mut!((*hdr).tx_phy_desc_w2), end_word);
+    }
+}
+
+/// Mirror `0.5tx196` live 2x2 `post-TX` vs `idle 14 B @ 6M` truth matrix into unused
+/// `PDMEM + 0x099C..0x09A8` (`reserved_94c[20..23]`, read by Q6 into `Extra frags on rings 0..3`):
+/// - `0x099C`: `(post_tx_pass << 24) | (post_tx_fail << 16) | (idle_14b6m_pass << 8) | idle_14b6m_fail`
+/// - `0x09A0`: `(post_tx_non14_pass << 24) | (post_tx_non14_fail << 16) | (len14_6m_fcs_pass << 8) | fail_14b6m_c0_at_sig`
+/// - `0x09A4`: `(end_sym << 24) | (last_post_tx_pass_or_idle_14b6m_fail_lsig & 0x00FF_FFFF)`
+/// - `0x09A8`: `(len14_6m_pass << 24) | (len14_6m_fail << 16) | (post_tx_14b6m_pass << 8) | post_tx_14b6m_fail`
+#[cfg(feature = "cck_rx")]
+#[inline]
+pub fn update_ofdm_truth_table_pdmem(w99c: u32, w9a0: u32, w9a4: u32, w9a8: u32) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    unsafe {
+        write_volatile(addr_of_mut!((*hdr).reserved_94c[20]), w99c);
+        write_volatile(addr_of_mut!((*hdr).reserved_94c[21]), w9a0);
+        write_volatile(addr_of_mut!((*hdr).reserved_94c[22]), w9a4);
+        write_volatile(addr_of_mut!((*hdr).reserved_94c[23]), w9a8);
+    }
+}
+
+/// Mirror live M3 `OfdmRxEngine` diagnostic counters into `PDMEM + 0x09AC` & `PDMEM + 0x09B0`
+/// (zero stock references; read by Q6 into `MSDU queued` / `MPDU queued` `pdev_stats` slots).
+#[cfg(feature = "cck_rx")]
+#[inline]
+pub fn update_ofdm_rx_xray_pdmem(counts: u32, detail: u32) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    unsafe {
+        write_volatile(addr_of_mut!((*hdr).rx_xray_ofdm_counts), counts);
+        write_volatile(addr_of_mut!((*hdr).rx_xray_ofdm_detail), detail);
+    }
+}
+
+/// Mirror live 2.4 GHz M3 main-loop RX health heartbeat into `PDMEM + 0x09B4` (`pdev_stats +0x74`):
+/// `(systick_ticks[7:0] << 24) | (RXTD_LIVE_CCA[31:24] << 16) | (RXTD_IRQ_MASK[11:4] << 8) | flags`.
+#[cfg(all(feature = "cck_rx", feature = "ota_tx_1chain"))]
+#[inline]
+pub fn update_rx_health_xray_pdmem(word: u32) {
+    let hdr = PCSS_PDMEM_HDR.as_ptr();
+    unsafe {
+        write_volatile(addr_of_mut!((*hdr).tx_xray_txtd_detail), word);
     }
 }
 

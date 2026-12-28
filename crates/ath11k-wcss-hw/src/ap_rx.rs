@@ -50,7 +50,10 @@ impl HostIndex {
 
     fn sync(&mut self, io: &mut impl RegIo) {
         let index = io.read32(self.shadow);
-        if index != self.published && index < self.ring_size && index % self.entry_size == 0 {
+        if index != self.published
+            && index < self.ring_size
+            && index.is_multiple_of(self.entry_size)
+        {
             io.barrier();
             io.write32_barrier(self.doorbell, index);
             self.published = index;

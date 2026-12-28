@@ -477,3 +477,113 @@ fn invalid_dma_and_malformed_eapol_are_rejected() {
     let group = ethernet([0xff; 6], 0x888e, &[2, 1, 0, 0]);
     assert!(ApTxPacket::parse(BSS, &exit(&group, 2), &group).is_none());
 }
+
+#[test]
+fn ap_tx_build_with_rate_programs_2g_ofdm_and_rejects_cck_on_5g() {
+    use ath11k_wcss_hw::umac_lmac_hw::{LegacyTxRate, TxRateAttempt};
+
+    let mut frame = [0; FRAME_CAPACITY];
+    let mut tlvs = [0; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let mut peer = associated();
+    assert!(peer.apply_linux_key(4, 0, true, &[0x5a; 16], [0; 8]));
+    peer.set_authorized(true);
+
+    let ip = ethernet(STA, 0x0800, &[0x33; 1200]);
+    let data = ApTxPacket::parse(BSS, &exit(&ip, 2), &ip).unwrap();
+    let (cmd, len) = data
+        .build_with_rate(
+            SCHEDULE,
+            TxRateAttempt::new(LegacyTxRate::Ofdm54M, 3),
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs,
+        )
+        .unwrap();
+    assert_eq!(len, 26 + 8 + 8 + 1200 + 8);
+    assert_eq!((cmd.flags0 >> 25) & 0xf, 3);
+    assert_eq!(word(&tlvs, 0x0e4), 2); // pkt_type = 0 (OFDM), chain_mask = 1
+    assert_eq!(word(&tlvs, 0x124), 1 << 4); // stock 0x4b4307c0[4]: 24M OFDM mandatory response for 54M OFDM
+    assert_eq!(word(&tlvs, 0x260), 0x0004_0004);
+    assert_eq!(u64::from_le_bytes(peer.tx_pn), 2);
+
+    // 5 GHz schedule rejects CCK without consuming PN.
+    let sched_5g = ApTxSchedule {
+        mac_id: 0,
+        ..SCHEDULE
+    };
+    assert!(data
+        .build_with_rate(
+            sched_5g,
+            TxRateAttempt::new(LegacyTxRate::Cck11M, 2),
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs,
+        )
+        .is_err());
+    assert_eq!(u64::from_le_bytes(peer.tx_pn), 2);
+}
+
+#[test]
+fn ap_tx_build_with_tx_rate_programs_2g_ht20_and_preserves_rf_safety_caps() {
+    use ath11k_wcss_hw::umac_lmac_hw::{HtTxRate, TxRateSpec};
+
+    let mut frame = [0; FRAME_CAPACITY];
+    let mut tlvs = [0; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let mut peer = associated();
+    assert!(peer.apply_linux_key(4, 0, true, &[0x5a; 16], [0; 8]));
+    peer.set_authorized(true);
+
+    let ip = ethernet(STA, 0x0800, &[0x44; 1400]);
+    let data = ApTxPacket::parse(BSS, &exit(&ip, 2), &ip).unwrap();
+    let ht_mcs7 = HtTxRate::mcs7().with_short_gi(true).with_ldpc(true);
+    let (cmd, len) = data
+        .build_with_tx_rate(
+            SCHEDULE,
+            TxRateSpec::ht20(ht_mcs7, 4),
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs,
+        )
+        .unwrap();
+    assert_eq!(len, 26 + 8 + 8 + 1400 + 8);
+    assert_eq!((cmd.flags0 >> 25) & 0xf, 4);
+    assert_eq!(
+        word(&tlvs, 0x0e4),
+        (1 << 30) | (1 << 29) | (2 << 25) | (1 << 1)
+    );
+    assert_eq!(word(&tlvs, 0x0e8), 1 | (1 << 1) | (20 << 3) | (1 << 19));
+    assert_eq!(word(&tlvs, 0x124), 1 << 4); // stock 0x4b430ab0[7]: 24M OFDM ACK (pkt_type=0)
+    assert_eq!(word(&tlvs, 0x260), 0x0007_0007);
+    assert_eq!(word(&tlvs, 0x264), (7 << 16) | (1 << 12));
+    assert_eq!(word(&tlvs, 0x268), 1 << 2);
+    assert_eq!(u64::from_le_bytes(peer.tx_pn), 2);
+
+    // RF safety invariants remain strictly enforced on HT20 TX: reject >1 chain or >10 dBm.
+    let bad_chain = ApTxSchedule {
+        chain_mask: 3,
+        ..SCHEDULE
+    };
+    assert!(data
+        .build_with_tx_rate(
+            bad_chain,
+            TxRateSpec::ht20(HtTxRate::mcs3(), 2),
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs,
+        )
+        .is_err());
+    let bad_power = ApTxSchedule {
+        power_half_dbm: 22,
+        ..SCHEDULE
+    };
+    assert!(data
+        .build_with_tx_rate(
+            bad_power,
+            TxRateSpec::ht20(HtTxRate::mcs3(), 2),
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs,
+        )
+        .is_err());
+    assert_eq!(u64::from_le_bytes(peer.tx_pn), 2);
+}

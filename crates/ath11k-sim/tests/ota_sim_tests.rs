@@ -25,8 +25,8 @@ use ath11k_wcss_hw::rf_cal::{
 use ath11k_wcss_hw::srng_hw::r0_field;
 use ath11k_wcss_hw::umac_lmac_hw::{
     init_umac_datapath, read_lmac_rx_xray, reo_reg, CryptoController, HttRxRingSelectionCfg,
-    HttSringSetupParams, HwCipherType, RegIo, ReoQdescLutEntry, RxLocalPktSrcDesc,
-    RxPcuController, RxdmaController, RxdmaRingConfig, RxdmaRingKind, SfmController, TclAstEntry,
+    HttSringSetupParams, HwCipherType, RegIo, ReoQdescLutEntry, RxLocalPktSrcDesc, RxPcuController,
+    RxdmaController, RxdmaRingConfig, RxdmaRingKind, SfmController, TclAstEntry,
     TqmTxMpduQueueDesc, TqmTxMsduFlowDesc, TxPcuController,
 };
 

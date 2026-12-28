@@ -1194,11 +1194,46 @@ pub fn enable_txtd_only<B: RfMmio>(bus: &mut B, phy: PhyId, chain_mask: u8) {
         phy.reg(phy_regs::TXTD_IRQ_MASK_POST_INI),
         cur_mask & 0x0000_fec2,
     );
-    let cur_cm = bus.read32(phy.reg(phy_regs::TXTD_CHAINMASK_CTRL));
-    bus.write32(
-        phy.reg(phy_regs::TXTD_CHAINMASK_CTRL),
-        (cur_cm & !0x000f_0000) | (cm << 16),
-    );
+    // Match stock `txtd_setup` (`q6_fw.elf 0x4b37c368..0x4b37c5e4`) while keeping strict
+    // hardware safety order: program the 2G delay/tone tables and restrict `TXTD_CHAINMASK_CTRL`
+    // (`+0x88090`) BEFORE energizing `TXTD_CLK_PATH_EN` (`+0x88098`) or `TXTD_DFE_OUT_EN` (`+0x880cc`).
+    if phy.is_2g() {
+        let mut i = 0usize;
+        while i < crate::txfd_tx_ini::TXTD_SETUP_DELAY_2G.len() {
+            bus.write32(
+                phy.reg(crate::txfd_tx_ini::TXTD_SETUP_DELAY_BASE + (i as u32) * 4),
+                crate::txfd_tx_ini::TXTD_SETUP_DELAY_2G[i],
+            );
+            i += 1;
+        }
+        let mut k = 0usize;
+        while k < crate::txfd_tx_ini::TXFD_SETUP_TONE_MASK_2G.len() {
+            bus.write32(
+                phy.reg(crate::txfd_tx_ini::TXFD_SETUP_TONE_MASK_BASE + (k as u32) * 4),
+                crate::txfd_tx_ini::TXFD_SETUP_TONE_MASK_2G[k],
+            );
+            k += 1;
+        }
+        let cur_cm = bus.read32(phy.reg(phy_regs::TXTD_CHAINMASK_CTRL));
+        bus.write32(
+            phy.reg(phy_regs::TXTD_CHAINMASK_CTRL),
+            (cur_cm & 0x0000_7f7f) | (cm << 16),
+        );
+    } else {
+        let mut k = 0u32;
+        while k < 16 {
+            bus.write32(
+                phy.reg(crate::txfd_tx_ini::TXFD_SETUP_TONE_MASK_BASE + k * 4),
+                0,
+            );
+            k += 1;
+        }
+        let cur_cm = bus.read32(phy.reg(phy_regs::TXTD_CHAINMASK_CTRL));
+        bus.write32(
+            phy.reg(phy_regs::TXTD_CHAINMASK_CTRL),
+            (cur_cm & !0x000f_0000) | (cm << 16),
+        );
+    }
     let cur_clk = bus.read32(phy.reg(phy_regs::TXTD_CLK_PATH_EN));
     bus.write32(
         phy.reg(phy_regs::TXTD_CLK_PATH_EN),
@@ -1221,14 +1256,64 @@ pub fn enable_txtd_and_phyrf_tx<B: RfMmio>(bus: &mut B, phy: PhyId, chain_mask: 
     bus.barrier();
 }
 
-/// Load the opt-in stock `TXFD` filter/FFT coefficient INI tables (`0x4b4fb5d8..0x4b4fc8f0`)
-/// into `phy`:
-/// - `PHYB` (2.4 GHz): Tables 0..=3 (`+0x1182a8..=+0x1189a4`, 448 registers).
-/// - `PHYA0` / `PHYA1` (5 GHz): All 6 tables (`+0x1182a8..=+0x118da4`, 704 registers).
+/// Load the opt-in stock `TXTD` + `TXFD` + `TXFD_MAC` digital baseband TX INI tables
+/// (`BB_INIT_0 desc[3..=5]` `0x4b4f4388..0x4b4f4cff`, `BB_MODE desc[3]` `0x4b4f4fb0`, and
+/// `TXFD` filter/FFT tables `0x4b4fb5d8..0x4b4fc8f0`) into `phy`:
+/// - `BB_INIT_0 desc[3]` (`+0x088064..+0x0884d0`, 209 `TXTD` control, windowing, and OFDM
+///   interpolator FIR filter taps — required for 802.11a/g/n/ax OFDM TX).
+/// - `BB_INIT_0 desc[4]` (`+0x118dd0..+0x118eac`, 9 `TXFD` baseband control registers).
+/// - `BB_INIT_0 desc[5]` (`+0x0e8068..+0x0e82f0`, 85 `TXFD_MAC` tone/pilot mapper registers).
+/// - `BB_MODE desc[3]` (`+0x0e81e0..+0x0e9064`, 901 `TXFD_MAC` tone/spectral-mask LUT entries:
+///   col 0 for 2.4 GHz `PHYB`, col 2 for 5 GHz `PHYA0`/`PHYA1`).
+/// - `TXFD` FFT/filter Tables 0..=3 (`+0x1182a8..=+0x1189a4`, 448 registers; plus Tables 4..=5
+///   `+0x1189a8..=+0x118da4` on 5 GHz).
 ///
-/// **STRICT RF SAFETY**: Only invoked from opt-in calibrated 1-chain TX bring-up, NEVER in
-/// default `v0.2` or `safe_passive_rx` passive RX paths.
+/// **STRICT RF SAFETY**: Only invoked from opt-in calibrated TX bring-up while `PHYRF + 0x1A1B4C`
+/// PA mute is asserted; NEVER in default `v0.2` or `safe_passive_rx` Zero-PA passive RX paths.
 pub fn apply_txfd_tx_ini<B: RfMmio>(bus: &mut B, phy: PhyId) {
+    // 1. `BB_INIT_0 desc[3]`: 209 TXTD OFDM interpolator FIR & windowing registers.
+    let mut i = 0usize;
+    while i < crate::txfd_tx_ini::TXTD_BB_INIT_209.len() {
+        let (off, val) = crate::txfd_tx_ini::TXTD_BB_INIT_209[i];
+        bus.write32(
+            phy.reg(crate::txfd_tx_ini::TXTD_BB_INIT_BASE + u32::from(off)),
+            val,
+        );
+        i += 1;
+    }
+
+    // 2. `BB_INIT_0 desc[4]`: 9 TXFD baseband control registers.
+    i = 0;
+    while i < crate::txfd_tx_ini::TXFD_BB_INIT_CTRL_9.len() {
+        let (reg, val) = crate::txfd_tx_ini::TXFD_BB_INIT_CTRL_9[i];
+        bus.write32(phy.reg(reg), val);
+        i += 1;
+    }
+
+    // 3. `BB_INIT_0 desc[5]`: 85 TXFD_MAC tone/pilot mapper registers.
+    i = 0;
+    while i < crate::txfd_tx_ini::TXFD_MAC_BB_INIT_85.len() {
+        let (off, val) = crate::txfd_tx_ini::TXFD_MAC_BB_INIT_85[i];
+        bus.write32(
+            phy.reg(crate::txfd_tx_ini::TXFD_MAC_BB_BASE + u32::from(off)),
+            val,
+        );
+        i += 1;
+    }
+
+    // 4. `BB_MODE desc[3]`: 901 TXFD_MAC OFDM/HT/HE tone & spectral-mask LUT registers.
+    let is_2g = phy.is_2g();
+    i = 0;
+    while i < crate::txfd_tx_ini::TXFD_MAC_TONE_LUT_901.len() {
+        let (off, val_2g, val_5g) = crate::txfd_tx_ini::TXFD_MAC_TONE_LUT_901[i];
+        bus.write32(
+            phy.reg(crate::txfd_tx_ini::TXFD_MAC_BB_BASE + u32::from(off)),
+            if is_2g { val_2g } else { val_5g },
+        );
+        i += 1;
+    }
+
+    // 5. `TXFD` FFT/filter coefficient tables (`0x4b4fb5d8..0x4b4fc8f0`).
     let tables_common: [(u32, &[u32]); 4] = [
         (
             crate::txfd_tx_ini::TXFD_INI_TBL0_BASE,
@@ -1250,15 +1335,15 @@ pub fn apply_txfd_tx_ini<B: RfMmio>(bus: &mut B, phy: PhyId) {
     let mut t = 0usize;
     while t < tables_common.len() {
         let (base, vals) = tables_common[t];
-        let mut i = 0usize;
-        while i < vals.len() {
-            bus.write32(phy.reg(base + (i as u32) * 4), vals[i]);
-            i += 1;
+        let mut idx = 0usize;
+        while idx < vals.len() {
+            bus.write32(phy.reg(base + (idx as u32) * 4), vals[idx]);
+            idx += 1;
         }
         t += 1;
     }
 
-    if !phy.is_2g() {
+    if !is_2g {
         let tables_5g: [(u32, &[u32]); 2] = [
             (
                 crate::txfd_tx_ini::TXFD_INI_TBL4_BASE,
@@ -1272,10 +1357,10 @@ pub fn apply_txfd_tx_ini<B: RfMmio>(bus: &mut B, phy: PhyId) {
         let mut t5 = 0usize;
         while t5 < tables_5g.len() {
             let (base, vals) = tables_5g[t5];
-            let mut i = 0usize;
-            while i < vals.len() {
-                bus.write32(phy.reg(base + (i as u32) * 4), vals[i]);
-                i += 1;
+            let mut idx = 0usize;
+            while idx < vals.len() {
+                bus.write32(phy.reg(base + (idx as u32) * 4), vals[idx]);
+                idx += 1;
             }
             t5 += 1;
         }
@@ -3589,7 +3674,10 @@ impl TxGlut2g {
             let start = 16 + pier * (4 * 16 * 4 + 4);
             let samples = data.get(start..start + 32)?;
             let mut previous_power = 256;
-            for (entry, sample) in result.entries[pier].iter_mut().zip(samples.chunks_exact(4)) {
+            for (entry, sample) in result.entries[pier]
+                .iter_mut()
+                .zip(samples.as_chunks::<4>().0.iter())
+            {
                 let gain = sample[0];
                 let power = i16::from_le_bytes([sample[1], sample[2]]);
                 if gain > 63 || power < -256 || power >= previous_power {

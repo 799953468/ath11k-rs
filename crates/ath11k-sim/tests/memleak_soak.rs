@@ -678,3 +678,231 @@ fn soak_100k_hwsch_cmd_and_status_tlv_ring_wraparound() {
     assert_eq!(total_ok, (SOAK_ITERS as u64) - total_corrupt_resync);
     assert!(total_fes_end > 5_000);
 }
+
+#[test]
+fn soak_100k_2g_ap_tx_tcl2fw_fw2wbm_ps_expiry_and_host_rx_rings_wraparound() {
+    use ath11k_wcss_hw::ap_rx::{self, HostRxRings};
+    use ath11k_wcss_hw::ap_tx::{
+        ApTxRings, TclExit, FW_RELEASE_BASE, TCL_EXIT_BASE, TCL_EXIT_DWORDS, WBM_RELEASE_DWORDS,
+    };
+    use ath11k_wcss_hw::srng_hw::{tcl, wbm};
+    use ath11k_wcss_hw::umac_lmac_hw::{HttSringSetupParams, RegIo};
+
+    const EXIT_ENTRIES: u32 = 16;
+    const RELEASE_ENTRIES: u32 = 32;
+    const RELEASE_SIZE: u32 = RELEASE_ENTRIES * WBM_RELEASE_DWORDS as u32;
+    const PDEV_2G: u8 = 2;
+    const REFILL_SHADOW: u32 = 0x5100_003c;
+    const DEST_SHADOW: u32 = 0x5100_0040;
+    const REFILL_RING_DW: u32 = 4096;
+    const DEST_RING_DW: u32 = 4096;
+
+    let mut bus = WcssSimBus::new();
+    bus.seed_host_umac_rings();
+    ap_rx::init_common(&mut bus);
+    ap_rx::init_mac(&mut bus, WmacId::Wmac2);
+
+    let rx2 = RxdmaController::new(WmacId::Wmac2);
+    let mut host_rx = HostRxRings::new();
+    let refill_params = HttSringSetupParams {
+        pdev_id: PDEV_2G,
+        ring_type: 1,
+        ring_id: 0,
+        base_paddr: 0x6110_0000,
+        ring_size_dwords: REFILL_RING_DW as u16,
+        entry_size_dwords: 2,
+        ring_misc_cfg: 0x02,
+        head_off32_remote_paddr: u64::from(REFILL_SHADOW),
+        tail_off32_remote_paddr: 0x5200_003c,
+        msi_paddr: 0,
+        msi_data: 0,
+        intr_timer_thres_us: 64,
+        intr_batch_cntr_thres: 8,
+        low_threshold: 16,
+        ring_misc_cfg_2: 0,
+    };
+    let refill_kind = rx2
+        .setup_ring_from_htt(&mut bus, &refill_params)
+        .expect("setup WMAC2 RemotePktBuf");
+    host_rx.bind(&rx2, refill_kind, &refill_params);
+
+    let dest_params = HttSringSetupParams {
+        pdev_id: PDEV_2G,
+        ring_type: 0,
+        ring_id: 7,
+        base_paddr: 0x6120_0000,
+        ring_size_dwords: DEST_RING_DW as u16,
+        entry_size_dwords: 8,
+        ring_misc_cfg: 0x02,
+        head_off32_remote_paddr: 0x5200_0040,
+        tail_off32_remote_paddr: u64::from(DEST_SHADOW),
+        msi_paddr: 0,
+        msi_data: 0,
+        intr_timer_thres_us: 64,
+        intr_batch_cntr_thres: 8,
+        low_threshold: 0,
+        ring_misc_cfg_2: 0,
+    };
+    let dest_kind = rx2
+        .setup_ring_from_htt(&mut bus, &dest_params)
+        .expect("setup WMAC2 HostDest");
+    host_rx.bind(&rx2, dest_kind, &dest_params);
+    let (refill_hp_reg, _) = rx2.ring_r2_hp_tp(RxdmaRingKind::RemotePktBuf);
+    let (_, dest_tp_reg) = rx2.ring_r2_hp_tp(RxdmaRingKind::HostDest);
+
+    let mut tx_rings = ApTxRings::new();
+    tx_rings.init(&mut bus);
+
+    let mut inflight_cookies: HashSet<u32> = HashSet::new();
+    let mut wbm_consumer_tp: u32 = 0;
+    let mut total_enqueued: usize = 0;
+    let mut total_released: usize = 0;
+    let mut backpressure_stalls: usize = 0;
+    let mut ps_deferred: usize = 0;
+    let mut ps_expired: usize = 0;
+    let mut last_valid_refill_hp: u32 = 0;
+    let mut last_valid_dest_tp: u32 = 0;
+
+    let drain_wbm = |bus: &mut WcssSimBus,
+                     wbm_tp: &mut u32,
+                     inflight: &mut HashSet<u32>,
+                     released: &mut usize| {
+        let hp = RegIo::read32(bus, wbm::FW2WBM_RELEASE.r2_hp_phys());
+        while *wbm_tp != hp {
+            let cookie = RegIo::read32(bus, FW_RELEASE_BASE + 4 * (*wbm_tp + 1));
+            assert!(
+                inflight.remove(&cookie),
+                "unexpected or duplicate WBM release cookie 0x{cookie:08x}"
+            );
+            *released += 1;
+            *wbm_tp = (*wbm_tp + WBM_RELEASE_DWORDS as u32) % RELEASE_SIZE;
+            RegIo::write32(bus, wbm::FW2WBM_RELEASE.r2_tp_phys(), *wbm_tp);
+        }
+    };
+
+    for iter in 0..SOAK_ITERS {
+        let slot = (iter as u32) % EXIT_ENTRIES;
+        let cookie = (((iter as u32) + 1) << 11) | (4 << 8);
+        let mut words = [0u32; TCL_EXIT_DWORDS];
+        words[0] = 0x6724_2000 + ((iter as u32) & 0x3f) * 64;
+        words[1] = cookie;
+        words[2] = (2u32 << 17) | (u32::from(PDEV_2G) << 10) | (1u32 << 2) | 1;
+        words[25] = (128u32 << 9) | (1 << 30);
+        let exit = TclExit { words };
+        for (w_idx, &w) in exit.words.iter().enumerate() {
+            RegIo::write32(
+                &mut bus,
+                TCL_EXIT_BASE + 4 * (slot * TCL_EXIT_DWORDS as u32 + w_idx as u32),
+                w,
+            );
+        }
+        let next_hp = ((slot + 1) % EXIT_ENTRIES) * TCL_EXIT_DWORDS as u32;
+        RegIo::write32(&mut bus, tcl::TCL2FW.r2_hp_phys(), next_hp);
+        assert!(inflight_cookies.insert(cookie));
+        total_enqueued += 1;
+
+        // Drain any ready buffered PS retries first, then handle the newly enqueued entry.
+        while let Some(front) = tx_rings.front(&bus).copied() {
+            let is_new = front.words[1] == cookie;
+            if is_new && (iter % 17 == 0) {
+                let peer_id = 7 + ((iter / 17) % 3) as u16;
+                let aid = 20 + peer_id;
+                if tx_rings.defer_filtered(&mut bus, peer_id, aid) {
+                    ps_deferred += 1;
+                    break;
+                }
+            }
+            if tx_rings.retry_expired() {
+                ps_expired += 1;
+            }
+            let delivered = !tx_rings.retry_expired();
+            if !tx_rings.finish(&mut bus, delivered, 7) {
+                // WBM ring full -> exercise backpressure stall, drain consumer, then retry.
+                backpressure_stalls += 1;
+                drain_wbm(
+                    &mut bus,
+                    &mut wbm_consumer_tp,
+                    &mut inflight_cookies,
+                    &mut total_released,
+                );
+                assert!(tx_rings.finish(&mut bus, delivered, 7));
+            }
+        }
+
+        // Every 23 iterations simulate TBTT: wake sleeping peers on odd beats, let even beats age.
+        if iter % 23 == 0 {
+            tx_rings.beacon_tick(PDEV_2G);
+            if (iter / 23) % 4 != 0 {
+                tx_rings.after_beacon(PDEV_2G);
+            }
+        }
+        // Every 199 iterations simulate peer teardown discarding remaining buffered frames.
+        if iter % 199 == 0 {
+            tx_rings.discard_buffered(PDEV_2G, Some(9));
+        }
+
+        // Only drain WBM periodically (every 47 iters > 31 usable slots) so FW2WBM_RELEASE fills
+        // and genuinely exercises WBM backpressure stalls.
+        if iter % 47 == 0 {
+            drain_wbm(
+                &mut bus,
+                &mut wbm_consumer_tp,
+                &mut inflight_cookies,
+                &mut total_released,
+            );
+        }
+
+        // Drive HostRxRings refill/release wraparound + invalid shadow rejection probes.
+        if iter % 101 == 0 {
+            // Unaligned & out-of-range shadows must be ignored without corrupting R2 doorbells.
+            bus.ddr_write_u32(REFILL_SHADOW, REFILL_RING_DW + 2);
+            bus.ddr_write_u32(DEST_SHADOW, 7);
+            host_rx.sync(&mut bus);
+            assert_eq!(bus.peek_reg(refill_hp_reg), last_valid_refill_hp);
+            assert_eq!(bus.peek_reg(dest_tp_reg), last_valid_dest_tp);
+        } else {
+            let next_refill = (((iter as u32) + 1) * 2) % REFILL_RING_DW;
+            let next_dest = (((iter as u32) + 1) * 8) % DEST_RING_DW;
+            bus.ddr_write_u32(REFILL_SHADOW, next_refill);
+            bus.ddr_write_u32(DEST_SHADOW, next_dest);
+            host_rx.sync(&mut bus);
+            assert_eq!(bus.peek_reg(refill_hp_reg), next_refill);
+            assert_eq!(bus.peek_reg(dest_tp_reg), next_dest);
+            last_valid_refill_hp = next_refill;
+            last_valid_dest_tp = next_dest;
+        }
+    }
+
+    // Flush all remaining buffered PS descriptors and WBM completions at soak end.
+    tx_rings.discard_buffered(PDEV_2G, None);
+    while tx_rings.front(&bus).is_some() {
+        if !tx_rings.finish(&mut bus, false, 7) {
+            drain_wbm(
+                &mut bus,
+                &mut wbm_consumer_tp,
+                &mut inflight_cookies,
+                &mut total_released,
+            );
+            assert!(tx_rings.finish(&mut bus, false, 7));
+        }
+    }
+    drain_wbm(
+        &mut bus,
+        &mut wbm_consumer_tp,
+        &mut inflight_cookies,
+        &mut total_released,
+    );
+
+    assert_eq!(total_enqueued, SOAK_ITERS);
+    assert_eq!(total_released, SOAK_ITERS);
+    assert!(
+        inflight_cookies.is_empty(),
+        "{} host skb descriptor(s) leaked!",
+        inflight_cookies.len()
+    );
+    assert!(!tx_rings.has_buffered(PDEV_2G));
+    assert!(backpressure_stalls > 100);
+    assert!(ps_deferred > 5_000);
+    assert!(ps_expired > 100);
+    assert_eq!(bus.verify_steady_state_safety(), Ok(()));
+}

@@ -263,7 +263,10 @@ impl Nvic {
         let mut bank: u32 = 0;
         while bank < 8 {
             unsafe {
-                write_mmio(NVIC_ICPR_BASE.wrapping_add(bank.wrapping_mul(4)), 0xFFFF_FFFF);
+                write_mmio(
+                    NVIC_ICPR_BASE.wrapping_add(bank.wrapping_mul(4)),
+                    0xFFFF_FFFF,
+                );
             }
             bank += 1;
         }
@@ -437,5 +440,20 @@ pub fn enable_irqs() {
 pub fn disable_irqs() {
     unsafe {
         asm!("cpsid i", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Set Cortex-M3 `BASEPRI` mask (`0` = unmask all; `0x80` = mask priority `>= 0x80` RX IRQs
+/// while keeping priority `0x00` TX IRQs unblocked for real-time 4 us symbol deadlines).
+#[inline(always)]
+#[allow(dead_code)]
+pub fn set_basepri(prio: u8) {
+    unsafe {
+        asm!(
+            "msr basepri, {0}",
+            "isb sy",
+            in(reg) u32::from(prio),
+            options(nomem, nostack, preserves_flags),
+        );
     }
 }

@@ -16,8 +16,8 @@ use ath11k_wcss_hw::rf_cal::{
     phy_regs, rfa_clk_regs, PhyId, RfMmio, TpcOlpcController, RFA_CHIP_ID_FAULT_SENTINEL,
 };
 use ath11k_wcss_hw::umac_lmac_hw::{
-    reo_reg, tcl_reg, wbm_umcmn_reg, HwschController, RegIo, RxPcuController,
-    RxdmaController, RxdmaRingKind, SfmController, TxPcuController,
+    reo_reg, tcl_reg, wbm_umcmn_reg, HwschController, RegIo, RxPcuController, RxdmaController,
+    RxdmaRingKind, SfmController, TxPcuController,
 };
 
 // ============================================================================
@@ -868,7 +868,6 @@ impl WcssSimBus {
         &self.m3_phys[phy as usize]
     }
 
-
     /// Drain recorded `HWSCH` CMD ring kick events since the last drain.
     pub fn drain_hwsch_kicks(&mut self) -> Vec<HwschKickEvent> {
         let mut out = Vec::new();
@@ -1001,6 +1000,59 @@ impl WcssSimBus {
         let aging_end = reo_reg::BASE + reo_reg::HOST_AGING_THRESHOLD_IX_3;
         (phys_addr >= dest_start && phys_addr <= dest_end)
             || (phys_addr >= aging_start && phys_addr <= aging_end)
+    }
+
+    fn is_internal_hwio_doorbell_wb_reg(phys_addr: u32) -> bool {
+        if let Some((_mac, wmac_off)) = Self::classify_wmac(phys_addr) {
+            for kind in [
+                RxdmaRingKind::WbmLink,
+                RxdmaRingKind::WbmDest,
+                RxdmaRingKind::ReoDest,
+            ] {
+                let ring_lsb = kind.sub_block().offset() + kind.r0_base_lsb_offset();
+                let wb_lsb = if kind.is_dst_ring() {
+                    ring_lsb + 0x14
+                } else {
+                    ring_lsb + 0x1c
+                };
+                if wmac_off == wb_lsb {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn is_host_owned_rxdma_dma_reg(phys_addr: u32) -> bool {
+        if let Some((_mac, wmac_off)) = Self::classify_wmac(phys_addr) {
+            for kind in [
+                RxdmaRingKind::RemotePktBuf,
+                RxdmaRingKind::HostDest,
+                RxdmaRingKind::MonitorPktBuf,
+                RxdmaRingKind::MonitorStatus,
+                RxdmaRingKind::MonitorDesc,
+                RxdmaRingKind::MonitorDest,
+            ] {
+                let ring_lsb = kind.sub_block().offset() + kind.r0_base_lsb_offset();
+                let wb_lsb = if kind.is_dst_ring() {
+                    ring_lsb + 0x14
+                } else {
+                    ring_lsb + 0x1c
+                };
+                if wmac_off == ring_lsb || wmac_off == wb_lsb {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `paddr` lies in valid Linux host DDR (`0x4000_0000..0x8000_0000`)
+    /// outside the Q6 WCSS reserved window (`0x4b00_0000..0x4ba0_0000`).
+    pub const fn is_in_linux_host_ddr(paddr: u32) -> bool {
+        paddr >= 0x4000_0000
+            && paddr < 0x8000_0000
+            && !(paddr >= 0x4b00_0000 && paddr < 0x4ba0_0000)
     }
 
     fn is_dma_base_lsb_reg(phys_addr: u32) -> bool {
@@ -1443,15 +1495,26 @@ impl WcssSimBus {
         // CRYPTO FIPS_CONTROL is outside normal peer and key setup.
         // Leave the actual register value visible so invalid writes fail tests.
         // HWSCH CMD ring HP kick detection (WMAC + 0x2f000 + ring * 4).
+        // Detect any HP change (including wraparound `N-1 -> 0`) while ignoring initial `0 -> 0`
+        // ring setup writes.
         let hwsch_hp_start = WmacSubBlock::Hwsch.offset() + HwschController::R2_CMD_RING_HP_BASE;
         let hwsch_hp_end = hwsch_hp_start + u32::from(HwschController::MAX_FES_RINGS) * 4;
-        if wmac_off >= hwsch_hp_start && wmac_off < hwsch_hp_end && val != 0 {
-            let ring_idx = ((wmac_off - hwsch_hp_start) / 4) as u8;
-            self.hwsch_kicks.push(HwschKickEvent {
-                mac,
-                ring_idx,
-                new_hp: (val & 0xffff) as u16,
-            });
+        if wmac_off >= hwsch_hp_start && wmac_off < hwsch_hp_end {
+            let prev_hp = self
+                .write_log
+                .iter()
+                .rev()
+                .skip(1)
+                .find(|&&(addr, _)| addr == phys_addr)
+                .map_or(0, |&(_, prev)| prev);
+            if val != prev_hp {
+                let ring_idx = ((wmac_off - hwsch_hp_start) / 4) as u8;
+                self.hwsch_kicks.push(HwschKickEvent {
+                    mac,
+                    ring_idx,
+                    new_hp: (val & 0xffff) as u16,
+                });
+            }
         }
 
         // 6b. WMAC -> AMPI -> M3 TXFD TLV -> PHY_STATE_ACK (`0x0011_90B8`) -> WMAC handshake:
@@ -1713,6 +1776,9 @@ impl WcssSimBus {
     }
 
     fn internal_read32(&self, phys_addr: u32) -> u32 {
+        if phys_addr >= 0x4000_0000 {
+            return self.ddr_read_u32(phys_addr);
+        }
         if let Some(violation) = self.check_unclocked_mmio(phys_addr, false) {
             self.read_violations.borrow_mut().push(violation);
             return RFA_CHIP_ID_FAULT_SENTINEL;
@@ -1781,6 +1847,19 @@ impl WcssSimBus {
     }
 
     fn internal_write32(&mut self, phys_addr: u32, val: u32) {
+        if phys_addr >= 0x4000_0000 {
+            if Self::is_in_tz_locked_elf_ddr(phys_addr) {
+                self.violations
+                    .push(SafetyViolation::TzLockedDdrDmaAddress {
+                        reg_addr: phys_addr,
+                        dma_paddr: phys_addr,
+                    });
+                return;
+            }
+            self.ddr_write_u32(phys_addr, val);
+            return;
+        }
+
         self.write_log.push((phys_addr, val));
 
         // Safety Gate 0 (`#150` root cause): Reject unclocked `PHYA1` (`0x0c60_0000`) /
@@ -1818,14 +1897,27 @@ impl WcssSimBus {
 
         // Safety Gate 2: DMA ring/table base address registers MUST NOT target TZ-locked ELF DDR
         // or escape the proven stock 512 KiB CE DMA pool window (`0x4b90_0000..=0x4b97_ffff`)!
+        // Exceptions matching real IPQ8074 hardware:
+        // - Internal cross-wired `WbmLink`/`ReoDest`/`WbmDest` writeback pointers (`ap_rx::connect`)
+        //   target WCSS HWIO doorbells (`< 0x0200_0000`, paired with MSB `0x10`).
+        // - Linux host-owned RXDMA rings (`RemotePktBuf`, `HostDest`, `Monitor*`) may live in
+        //   Linux host DDR (`0x4000_0000..0x8000_0000` outside Q6's `0x4b00_0000..0x4ba0_0000`).
         if Self::is_dma_base_lsb_reg(phys_addr) && val != 0 {
+            let is_internal_hwio_wb =
+                Self::is_internal_hwio_doorbell_wb_reg(phys_addr) && val < 0x0200_0000;
+            let is_host_ddr_ok =
+                Self::is_host_owned_rxdma_dma_reg(phys_addr) && Self::is_in_linux_host_ddr(val);
             if Self::is_in_tz_locked_elf_ddr(val) {
                 self.violations
                     .push(SafetyViolation::TzLockedDdrDmaAddress {
                         reg_addr: phys_addr,
                         dma_paddr: val,
                     });
-            } else if self.enforce_stock_dma_window && !Self::is_in_stock_dma_pool(val) {
+            } else if self.enforce_stock_dma_window
+                && !Self::is_in_stock_dma_pool(val)
+                && !is_internal_hwio_wb
+                && !is_host_ddr_ok
+            {
                 self.violations
                     .push(SafetyViolation::OutOfStockDmaPoolWindow {
                         reg_addr: phys_addr,
