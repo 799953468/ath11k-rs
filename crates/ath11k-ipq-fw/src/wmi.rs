@@ -2480,11 +2480,25 @@ impl Rate2gChoice {
         }
     }
 
-    /// Hardware rate code (`0..=7`) for OFDM/CCK or MCS (`0..=7`) for HT20.
+    /// Hardware rate code (`0..=7`) for OFDM/CCK or HT20 MCS (`0..=15`).
     pub const fn mcs_or_rate_code(self) -> u8 {
         match self {
             Self::Legacy(r) => r.hw_rate_code,
-            Self::Ht20 { mcs, .. } => mcs & 0x07,
+            Self::Ht20 { mcs, .. } => mcs & 0x0f,
+        }
+    }
+
+    /// Spatial stream count (`1` for legacy/1SS HT20 `MCS 0..=7`, `2` for 2SS HT20 `MCS 8..=15`).
+    pub const fn nss(self) -> u8 {
+        match self {
+            Self::Legacy(_) => 1,
+            Self::Ht20 { mcs, .. } => {
+                if (mcs & 0x0f) >= 8 {
+                    2
+                } else {
+                    1
+                }
+            }
         }
     }
 
@@ -2496,16 +2510,21 @@ impl Rate2gChoice {
         }
     }
 
-    /// Nominal PHY bitrate in kbps.
+    /// Nominal PHY bitrate in kbps (1SS `6.5..72.2 Mbps`, 2SS `13.0..144.4 Mbps`).
     pub const fn rate_kbps(self) -> u32 {
         match self {
             Self::Legacy(r) => r.rate_kbps,
             Self::Ht20 { mcs, short_gi, .. } => {
                 let idx = (mcs & 0x07) as usize;
-                if short_gi {
+                let base = if short_gi {
                     HT20_1SS_SGI_KBPS[idx]
                 } else {
                     HT20_1SS_LGI_KBPS[idx]
+                };
+                if (mcs & 0x0f) >= 8 {
+                    base * 2
+                } else {
+                    base
                 }
             }
         }
@@ -2712,6 +2731,10 @@ pub struct Adaptive2gRateControl {
     pub ht_supported: bool,
     /// Peer supported 1SS HT MCS bitmask (`bit 0..7` = MCS `0..7`).
     pub ht_mcs_mask: u8,
+    /// Peer supported 2SS HT MCS bitmask (`bit 0..7` = MCS `8..15`), gated by `max_tx_nss >= 2`.
+    pub ht_mcs_mask_2ss: u8,
+    /// Effective max HT20 spatial streams (`1` or `2`).
+    pub ht_max_nss: u8,
     /// Peer advertised HT20 Short GI (`ht_caps & BIT(5)`).
     pub ht_sgi_20: bool,
     /// Peer advertised HT LDPC (`(flags & LDPC) != 0 && (ht_caps & BIT(0)) != 0`).
@@ -2772,9 +2795,30 @@ impl Adaptive2gRateControl {
     const HE_PHY_CAP0_LDPC_BIT: u32 = 1 << 13;
 
     /// Construct an adaptive 2.4 GHz controller from full peer association capabilities
-    /// with `he_enabled = false` (100% backward-compatible HT20 -> OFDM -> CCK behavior).
+    /// with `he_enabled = false` and `max_tx_nss = 1` (100% backward-compatible 1SS HT20 -> OFDM -> CCK).
     pub const fn from_capabilities(caps: &LinuxPeerCapabilities) -> Self {
         Self::build_from_capabilities(caps, false, 1)
+    }
+
+    /// Construct an adaptive 2.4 GHz HT20 controller honoring `max_tx_nss` (`1` for 1x1 Stage C,
+    /// `2` for Wave 3B-1 2x2 MIMO enabling 2SS `MCS 8..=15` up to `144.4 Mbps`).
+    pub const fn from_capabilities_with_nss(caps: &LinuxPeerCapabilities, max_tx_nss: u8) -> Self {
+        Self::build_from_capabilities(caps, false, max_tx_nss)
+    }
+
+    /// Construct an adaptive 5 GHz controller (11a OFDM `6..54 Mbps` + HT20 `MCS 0..=7/15`,
+    /// strictly disallowing 11b CCK rates on 5 GHz).
+    pub const fn from_capabilities_5g(caps: &LinuxPeerCapabilities, max_tx_nss: u8) -> Self {
+        let mut rc = Self::build_from_capabilities(caps, false, max_tx_nss);
+        rc.legacy.supported_mask &= LEGACY_2G_RATE_OFDM_MASK;
+        if rc.legacy.supported_mask == 0 {
+            rc.legacy.supported_mask = LEGACY_2G_RATE_OFDM_MASK;
+        }
+        if rc.legacy.current_idx < 4 {
+            rc.legacy.current_idx =
+                Legacy2gRateControl::highest_supported_at_or_below(rc.legacy.supported_mask, 4);
+        }
+        rc
     }
 
     /// Construct an adaptive 2.4 GHz controller with the 802.11ax HE20 SU tier opted in
@@ -2837,6 +2881,17 @@ impl Adaptive2gRateControl {
             max_tx_nss
         };
         let peer_nss_cap = if caps.nss < 1 { 1 } else { caps.nss };
+        let ht_mcs_mask_2ss = if ht_supported && peer_nss_cap >= 2 && tx_nss_cap >= 2 {
+            let raw = ((caps.ht_mcs_mask >> 8) & 0xff) as u8;
+            if raw == 0 && caps.ht_caps != 0 {
+                0xff
+            } else {
+                raw
+            }
+        } else {
+            0
+        };
+        let ht_max_nss = if ht_mcs_mask_2ss != 0 { 2 } else { 1 };
         let (he_max_mcs_2ss, he_nss) = match he_2ss {
             Some(m2) if he_supported && peer_nss_cap >= 2 && tx_nss_cap >= 2 => (m2, 2),
             _ if he_supported => (0, 1),
@@ -2856,6 +2911,8 @@ impl Adaptive2gRateControl {
             legacy,
             ht_supported,
             ht_mcs_mask,
+            ht_mcs_mask_2ss,
+            ht_max_nss,
             ht_sgi_20,
             ht_ldpc,
             allow_sgi: true,
@@ -2889,6 +2946,8 @@ impl Adaptive2gRateControl {
             legacy: Legacy2gRateControl::default_2g(),
             ht_supported: false,
             ht_mcs_mask: 0,
+            ht_mcs_mask_2ss: 0,
+            ht_max_nss: 1,
             ht_sgi_20: false,
             ht_ldpc: false,
             allow_sgi: true,
@@ -3116,7 +3175,7 @@ impl Adaptive2gRateControl {
         }
         if self.ht_supported && self.in_ht {
             return Rate2gChoice::Ht20 {
-                mcs: self.current_mcs & 0x07,
+                mcs: self.current_mcs & 0x0f,
                 short_gi: self.active_sgi && self.ht_sgi_20 && self.allow_sgi,
                 ldpc: self.active_ldpc && self.ht_ldpc && self.allow_ldpc,
             };
@@ -3314,22 +3373,64 @@ impl Adaptive2gRateControl {
                     self.current_he_ltf = HeLtf::Ltf2x;
                     return;
                 }
-                // Find next supported higher MCS.
-                let mut next = self.current_mcs + 1;
-                while next < 8 {
-                    if (self.ht_mcs_mask & (1u8 << next)) != 0 {
-                        self.current_mcs = next;
+                // Find next supported higher MCS (1SS `0..=7` or 2SS `8..=15`).
+                if self.current_mcs < 8 {
+                    let mut next = self.current_mcs + 1;
+                    while next < 8 {
+                        if (self.ht_mcs_mask & (1u8 << next)) != 0 {
+                            self.current_mcs = next;
+                            return;
+                        }
+                        next += 1;
+                    }
+                    // At highest 1SS MCS: enable SGI first (e.g. MCS 7 -> 72.2 Mbps), then
+                    // promote cleanly into 2SS HT20 (e.g. MCS 12 = 78 Mbps) when 2x2 is enabled.
+                    if self.current_mcs == Self::highest_mcs(self.ht_mcs_mask)
+                        && self.ht_sgi_20
+                        && self.allow_sgi
+                        && !self.active_sgi
+                    {
+                        self.active_sgi = true;
                         return;
                     }
-                    next += 1;
-                }
-                // Already at highest supported MCS: step up into Short GI (e.g. MCS 7 -> 72.2 Mbps).
-                if self.current_mcs == Self::highest_mcs(self.ht_mcs_mask)
-                    && self.ht_sgi_20
-                    && self.allow_sgi
-                    && !self.active_sgi
-                {
-                    self.active_sgi = true;
+                    if self.ht_max_nss >= 2 && self.ht_mcs_mask_2ss != 0 {
+                        // Promote to lowest 2SS MCS >= 12 (78 Mbps LGI) if supported, else lowest 2SS MCS.
+                        let mut cand = 4u8; // MCS 12
+                        while cand < 8 {
+                            if (self.ht_mcs_mask_2ss & (1u8 << cand)) != 0 {
+                                self.current_mcs = 8 + cand;
+                                self.active_sgi = false;
+                                return;
+                            }
+                            cand += 1;
+                        }
+                        let mut lo = 0u8;
+                        while lo < 8 {
+                            if (self.ht_mcs_mask_2ss & (1u8 << lo)) != 0 {
+                                self.current_mcs = 8 + lo;
+                                self.active_sgi = false;
+                                return;
+                            }
+                            lo += 1;
+                        }
+                    }
+                } else {
+                    let sub = self.current_mcs - 8;
+                    let mut next = sub + 1;
+                    while next < 8 {
+                        if (self.ht_mcs_mask_2ss & (1u8 << next)) != 0 {
+                            self.current_mcs = 8 + next;
+                            return;
+                        }
+                        next += 1;
+                    }
+                    if sub == Self::highest_mcs(self.ht_mcs_mask_2ss)
+                        && self.ht_sgi_20
+                        && self.allow_sgi
+                        && !self.active_sgi
+                    {
+                        self.active_sgi = true;
+                    }
                 }
             }
         } else {
@@ -3346,7 +3447,26 @@ impl Adaptive2gRateControl {
                     self.active_sgi = false;
                     return;
                 }
-                // Step 2: Drop down one supported MCS.
+                // Step 2: Drop down one supported MCS (2SS -> 1SS cleanly on underflow).
+                if self.current_mcs >= 8 {
+                    let sub = self.current_mcs - 8;
+                    if sub > 0 {
+                        let mut prev = sub - 1;
+                        loop {
+                            if (self.ht_mcs_mask_2ss & (1u8 << prev)) != 0 {
+                                self.current_mcs = 8 + prev;
+                                return;
+                            }
+                            if prev == 0 {
+                                break;
+                            }
+                            prev -= 1;
+                        }
+                    }
+                    // Step down from 2SS to 1SS cleanly (`MCS 5` or highest supported <= 5).
+                    self.current_mcs = Self::highest_mcs_at_or_below(self.ht_mcs_mask, 5);
+                    return;
+                }
                 if self.current_mcs > 0 {
                     let mut prev = self.current_mcs - 1;
                     loop {

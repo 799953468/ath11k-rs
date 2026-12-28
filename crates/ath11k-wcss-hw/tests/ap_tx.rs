@@ -559,9 +559,10 @@ fn ap_tx_build_with_tx_rate_programs_2g_ht20_and_preserves_rf_safety_caps() {
     assert_eq!(word(&tlvs, 0x268), 1 << 2);
     assert_eq!(u64::from_le_bytes(peer.tx_pn), 2);
 
-    // RF safety invariants remain strictly enforced on HT20 TX: reject >1 chain or >10 dBm.
+    // RF safety invariants remain strictly enforced on HT20 TX: reject unsupported chain masks
+    // (outside 0x01 / Wave 3B-1 0x03) or >10 dBm on 1-chain.
     let bad_chain = ApTxSchedule {
-        chain_mask: 3,
+        chain_mask: 7,
         ..SCHEDULE
     };
     assert!(data
@@ -683,7 +684,7 @@ fn ap_tx_build_ampdu_batch_stages_6_ccmp_mpdus_and_enforces_invariants() {
     assert!(ApTxPacket::build_ampdu_batch(
         &parsed[..2],
         ApTxSchedule {
-            chain_mask: 3,
+            chain_mask: 7,
             ..sched
         },
         spec,
@@ -788,4 +789,118 @@ fn ap_tx_rings_peek_batch_and_finish_batch_wrap_selective_ack_and_backpressure()
     queue_sleeping_frame(&mut bus, &mut rings, 4, 7, 1);
     rings.after_beacon(2);
     assert_eq!(rings.peek_batch(&bus, &mut batch), 0);
+}
+
+#[test]
+fn wave_3b1_2chain_14dbm_and_2ss_ampdu_enforcement() {
+    use ath11k_wcss_hw::umac_lmac_hw::{HtTxRate, TxRateSpec};
+
+    let bss = ApBss {
+        vdev_id: 1,
+        bssid: [0x60, 0x38, 0xe0, 0x11, 0x22, 0x33],
+        privacy: false,
+    };
+    let sta = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01];
+    let mut peer = HwPeerEntry::new_open(sta, 1, 7, 1, 0);
+    peer.flags |= HwPeerEntry::FLAG_ASSOCIATED | HwPeerEntry::FLAG_AUTHORIZED;
+
+    let mut msdu = vec![0u8; 64];
+    msdu[..6].copy_from_slice(&sta);
+    msdu[6..12].copy_from_slice(&bss.bssid);
+    msdu[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    let mut exit = TclExit {
+        words: [0; TCL_EXIT_DWORDS],
+    };
+    exit.words[0] = 0x4500_0000;
+    exit.words[1] = (1 << 11) | (4 << 8);
+    exit.words[2] = 1 | (1 << 2) | (2 << 17);
+    exit.words[25] = ((msdu.len() as u32) << 9) | (1 << 30);
+
+    let pkt = ApTxPacket::parse(bss, &exit, &msdu).expect("parse QoS Ethernet MSDU");
+    let mut frame = [0u8; 256];
+    let mut stage = [0u8; 1024];
+    let mut tlvs = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let spec_2ss = TxRateSpec::ht20(HtTxRate::mcs15().with_short_gi(true), 2);
+    let spec_1ss = TxRateSpec::ht20(HtTxRate::mcs7(), 2);
+
+    let base_sched = ApTxSchedule {
+        tlv_paddr: DATA_TLV_BASE,
+        frame_paddr: DATA_FRAME_BASE,
+        ppdu_id: 5,
+        ring_idx: 0,
+        mac_id: 1,
+        seq_num: 10,
+        chain_mask: 0x03,
+        power_half_dbm: 28,
+    };
+
+    // Valid 2-chain (0x03) <= 14.0 dBm (28 half-dBm) with 2SS MCS 15 (single & A-MPDU).
+    pkt.build_with_tx_rate(base_sched, spec_2ss, Some(&mut peer), &mut frame, &mut tlvs)
+        .expect("2x2 14 dBm 2SS single TX");
+    assert_eq!(
+        u32::from_le_bytes(tlvs[0x248..0x24c].try_into().unwrap()),
+        1 << 11
+    );
+    let pkt2 = ApTxPacket::parse(bss, &exit, &msdu).expect("second MSDU");
+    ApTxPacket::build_ampdu_batch(
+        &[pkt, pkt2],
+        base_sched,
+        spec_2ss,
+        Some(&mut peer),
+        &mut stage,
+        &mut tlvs,
+    )
+    .expect("2x2 14 dBm 2SS A-MPDU batch");
+
+    // Re-parse packet for negative RF-safety boundary checks.
+    let pkt_check = ApTxPacket::parse(bss, &exit, &msdu).expect("check MSDU");
+    // Reject > 14.0 dBm on 0x03 (29 half-dBm).
+    let over_2chain = ApTxSchedule {
+        power_half_dbm: 29,
+        ..base_sched
+    };
+    assert!(pkt_check
+        .build_with_tx_rate(
+            over_2chain,
+            spec_2ss,
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs
+        )
+        .is_err());
+    // Reject > 10.0 dBm on 0x01 (21 half-dBm).
+    let over_1chain = ApTxSchedule {
+        chain_mask: 0x01,
+        power_half_dbm: 21,
+        ..base_sched
+    };
+    assert!(pkt_check
+        .build_with_tx_rate(
+            over_1chain,
+            spec_1ss,
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs
+        )
+        .is_err());
+    // Reject 2SS on 1-chain (0x01).
+    let one_chain = ApTxSchedule {
+        chain_mask: 0x01,
+        power_half_dbm: 20,
+        ..base_sched
+    };
+    assert!(pkt_check
+        .build_with_tx_rate(one_chain, spec_2ss, Some(&mut peer), &mut frame, &mut tlvs)
+        .is_err());
+    // Reject unsupported chain masks (0x02, 0x07, 0x0f).
+    for bad_mask in [0x00, 0x02, 0x07, 0x0f] {
+        let bad_sched = ApTxSchedule {
+            chain_mask: bad_mask,
+            power_half_dbm: 20,
+            ..base_sched
+        };
+        assert!(pkt_check
+            .build_with_tx_rate(bad_sched, spec_1ss, Some(&mut peer), &mut frame, &mut tlvs)
+            .is_err());
+    }
 }

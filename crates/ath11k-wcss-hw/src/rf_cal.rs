@@ -70,8 +70,14 @@ pub const CALDB_CHECKSUM_OFFSET: usize = 0x08;
 /// Maximum safe single-chain (`chain 0`) TX power ceiling in quarter-dBm (`40` = `10.0 dBm`).
 pub const MAX_SAFE_1CHAIN_TX_POWER_QDBM: u8 = 40;
 
+/// Maximum safe 2-chain (`chains 0 & 1`, `0x03`) TX power ceiling in quarter-dBm (`56` = `14.0 dBm`).
+pub const MAX_SAFE_2CHAIN_TX_POWER_QDBM: u8 = 56;
+
 /// Single-chain (`chain 0` only) RF chain mask for low-power calibrated TX bring-up.
 pub const SINGLE_CHAIN_0_MASK: u8 = 0x01;
+
+/// 2-chain (`chains 0 & 1`) RF chain mask for Wave 3B-1 2.4 GHz `2x2` calibrated TX.
+pub const TWO_CHAIN_01_MASK: u8 = 0x03;
 
 /// `ZINC_RFA_CMN`, `WCMN` & `PMM` / `CC` physical MMIO register addresses.
 pub mod rfa_clk_regs {
@@ -3638,18 +3644,18 @@ struct TxGainSample {
     gain: u8,
 }
 
-/// Open-loop gain measurements for PHYB chain 0, indexed by the board's
+/// Open-loop gain measurements for PHYB chains `0..4`, indexed by the board's
 /// calibration frequencies. The 2 GHz half of section 8 has 14 piers.
 /// Each pier holds 4 chains of 16 records, followed by 4 thermal samples.
 #[derive(Debug, Clone, Copy)]
 pub struct TxGlut2g {
     frequencies: [u16; 14],
-    entries: [[TxGainSample; 8]; 14],
+    entries: [[[TxGainSample; 8]; CHAINS_PER_PHY as usize]; 14],
     count: usize,
 }
 
 impl TxGlut2g {
-    /// Only complete, ordered curves may be selected for transmission.
+    /// Only complete, ordered curves across all 4 chains may be selected for transmission.
     pub fn from_bdf(bdf: &BdfImage<'_>) -> Option<Self> {
         if bdf.raw().len() != crate::bdf::IPQ8074_BDF_SIZE {
             return None;
@@ -3658,7 +3664,7 @@ impl TxGlut2g {
         let data = section.data;
         let mut result = Self {
             frequencies: [0; 14],
-            entries: [[TxGainSample::default(); 8]; 14],
+            entries: [[[TxGainSample::default(); 8]; CHAINS_PER_PHY as usize]; 14],
             count: 0,
         };
         for (pier, &bin) in data.get(..14)?.iter().enumerate() {
@@ -3671,23 +3677,26 @@ impl TxGlut2g {
             {
                 return None;
             }
-            let start = 16 + pier * (4 * 16 * 4 + 4);
-            let samples = data.get(start..start + 32)?;
-            let mut previous_power = 256;
-            for (entry, sample) in result.entries[pier]
-                .iter_mut()
-                .zip(samples.as_chunks::<4>().0.iter())
-            {
-                let gain = sample[0];
-                let power = i16::from_le_bytes([sample[1], sample[2]]);
-                if gain > 63 || power < -256 || power >= previous_power {
-                    return None;
+            let pier_base = 16 + pier * (4 * 16 * 4 + 4);
+            for (ch, chain_entries) in result.entries[pier].iter_mut().enumerate() {
+                let start = pier_base + ch * 64;
+                let samples = data.get(start..start + 32)?;
+                let mut previous_power = 256;
+                for (entry, sample) in chain_entries
+                    .iter_mut()
+                    .zip(samples.as_chunks::<4>().0.iter())
+                {
+                    let gain = sample[0];
+                    let power = i16::from_le_bytes([sample[1], sample[2]]);
+                    if gain > 63 || power < -256 || power >= previous_power {
+                        return None;
+                    }
+                    *entry = TxGainSample {
+                        measured: power,
+                        gain,
+                    };
+                    previous_power = power;
                 }
-                *entry = TxGainSample {
-                    measured: power,
-                    gain,
-                };
-                previous_power = power;
             }
             result.frequencies[pier] = frequency;
             result.count += 1;
@@ -3695,14 +3704,34 @@ impl TxGlut2g {
         (result.count != 0).then_some(result)
     }
 
-    /// Program the active bank while the PA is muted. Upper words contain
-    /// accumulated closed-loop error, which is zero for a new open-loop curve.
+    /// Program the active open-loop GLUT bank for `chain 0` while the PA is muted.
     fn program<B: RfMmio>(
         &self,
         bus: &mut B,
         frequency_mhz: u16,
         target_qdbm: u8,
     ) -> RfCalResult<u8> {
+        self.program_chains(bus, frequency_mhz, target_qdbm, SINGLE_CHAIN_0_MASK)
+    }
+
+    /// Program the active open-loop GLUT bank for every chain set in `chain_mask` (`0x01..=0x0f`)
+    /// while the PA is muted.
+    ///
+    /// Verified verbatim from stock `q6_fw.elf` (`0x4b3a0730..0x4b3a08d4`):
+    /// - Per-chain `PHYRF` GLUT RAM base is `0x001a_0558 + ch * 0x80 + index * 8`
+    ///   (`ch0 = 0x1a0558`, `ch1 = 0x1a05d8`, `ch2 = 0x1a0658`, `ch3 = 0x1a06d8`).
+    /// - Upper words (`+4`) hold closed-loop error (zeroed for open-loop curves).
+    /// - `0x001a_01f0` byte `ch` is cleared for every enabled chain.
+    pub fn program_chains<B: RfMmio>(
+        &self,
+        bus: &mut B,
+        frequency_mhz: u16,
+        target_qdbm: u8,
+        chain_mask: u8,
+    ) -> RfCalResult<u8> {
+        if chain_mask == 0 || (chain_mask & !0x0f) != 0 {
+            return Err(RfCalError::InvalidChainMask(chain_mask));
+        }
         if !(2400..=2500).contains(&frequency_mhz) {
             return Err(RfCalError::UnsupportedFrequencyMhz(frequency_mhz));
         }
@@ -3710,16 +3739,33 @@ impl TxGlut2g {
             .min_by_key(|&i| self.frequencies[i].abs_diff(frequency_mhz))
             .ok_or(RfCalError::UnsupportedFrequencyMhz(frequency_mhz))?;
         let phy = PhyId::PhyB_2g;
-        for index in 0..16 {
-            let address = phy.reg(0x001a_0558 + index * 8);
-            // 9-bit signed measured power, valid flag and a 6-bit RFA gain index.
-            let value = self.entries[pier].get(index as usize).map_or(0, |sample| {
-                (u32::from(sample.measured as u16) & 0x1ff)
-                    | (1 << 16)
-                    | (u32::from(sample.gain) << 17)
-            });
-            bus.write32(address + 4, 0);
-            bus.write32(address, value);
+        let mut clear_settings_mask = 0u32;
+        let mut ref_chain = 0usize;
+        let mut found_ref = false;
+
+        for ch in 0..CHAINS_PER_PHY {
+            if (chain_mask & (1 << ch)) == 0 {
+                continue;
+            }
+            if !found_ref {
+                ref_chain = usize::from(ch);
+                found_ref = true;
+            }
+            clear_settings_mask |= 0xffu32 << (u32::from(ch) * 8);
+            let ch_base = 0x001a_0558 + u32::from(ch) * 0x80;
+            for index in 0..16u32 {
+                let address = phy.reg(ch_base + index * 8);
+                // 9-bit signed measured power, valid flag and a 6-bit RFA gain index.
+                let value = self.entries[pier][usize::from(ch)]
+                    .get(index as usize)
+                    .map_or(0, |sample| {
+                        (u32::from(sample.measured as u16) & 0x1ff)
+                            | (1 << 16)
+                            | (u32::from(sample.gain) << 17)
+                    });
+                bus.write32(address + 4, 0);
+                bus.write32(address, value);
+            }
         }
 
         // Measurements use eighths of a dBm. Select four adjacent points
@@ -3727,7 +3773,7 @@ impl TxGlut2g {
         let target = i16::from(target_qdbm) * 2;
         let mut last = 3usize;
         while last < 7 {
-            if self.entries[pier][last].measured <= target {
+            if self.entries[pier][ref_chain][last].measured <= target {
                 break;
             }
             last += 1;
@@ -3746,7 +3792,181 @@ impl TxGlut2g {
         bus.write32(ctrl, gen | TpcOlpcController::OLPC_MODE_BIT);
         let settings = phy.reg(0x001a_01f0);
         let current = bus.read32(settings);
-        bus.write32(settings, current & !0xff);
+        bus.write32(settings, current & !clear_settings_mask);
+        bus.barrier();
+        Ok(first as u8)
+    }
+}
+
+/// Open-loop 5 GHz gain measurements (`QCN5054` / `PHYA0` / `PHYA1`) parsed from IPQ8074 BDF
+/// Section 8 (`CalPierData` offset `+0x14d8` pier list, `+0x14f8` 4-chain curves).
+///
+/// Supports up to `32` calibration piers across UNII-1/2A/2C/3 (`4900..=5925 MHz`) and all 4
+/// RF chains (`7..=8` monotonically decreasing gain/power points per pier/chain, verified on
+/// all 11 real IPQ8074 BDFs).
+#[derive(Debug, Clone, Copy)]
+pub struct TxGlut5g {
+    frequencies: [u16; Self::MAX_PIERS],
+    entries: [[[TxGainSample; 8]; CHAINS_PER_PHY as usize]; Self::MAX_PIERS],
+    point_counts: [[u8; CHAINS_PER_PHY as usize]; Self::MAX_PIERS],
+    count: usize,
+}
+
+impl TxGlut5g {
+    /// Maximum 5 GHz calibration piers in IPQ8074 BDF Section 8 (`+0x14d8..+0x14f8`).
+    pub const MAX_PIERS: usize = 32;
+    /// Byte offset of the 32-byte 5 GHz pier frequency array inside Section 8 (`CalPierData`).
+    pub const SEC8_5G_PIER_OFFSET: usize = 0x14d8;
+    /// Byte offset of the 5 GHz per-pier 4-chain curve array inside Section 8 (`CalPierData`).
+    pub const SEC8_5G_DATA_OFFSET: usize = Self::SEC8_5G_PIER_OFFSET + Self::MAX_PIERS;
+
+    /// Parse and validate all 5 GHz calibration piers and all 4 chains from an IPQ8074 BDF.
+    /// Returns `None` if any pier frequency or chain curve is malformed or non-monotonic.
+    pub fn from_bdf(bdf: &BdfImage<'_>) -> Option<Self> {
+        if bdf.raw().len() != crate::bdf::IPQ8074_BDF_SIZE {
+            return None;
+        }
+        let section = bdf.section_by_kind(BdfSectionId::CalPierData).ok()?;
+        let data = section.data;
+        let pier_bins = data.get(Self::SEC8_5G_PIER_OFFSET..Self::SEC8_5G_DATA_OFFSET)?;
+        let mut result = Self {
+            frequencies: [0; Self::MAX_PIERS],
+            entries: [[[TxGainSample::default(); 8]; CHAINS_PER_PHY as usize]; Self::MAX_PIERS],
+            point_counts: [[0; CHAINS_PER_PHY as usize]; Self::MAX_PIERS],
+            count: 0,
+        };
+        for (pier, &bin) in pier_bins.iter().enumerate() {
+            if bin == 0 || bin == 0xff {
+                break;
+            }
+            let frequency = 4800 + 5 * u16::from(bin);
+            if !(4900..=5925).contains(&frequency)
+                || (pier > 0 && frequency <= result.frequencies[pier - 1])
+            {
+                return None;
+            }
+            let pier_base = Self::SEC8_5G_DATA_OFFSET + pier * (4 * 16 * 4 + 4);
+            for (ch, chain_entries) in result.entries[pier].iter_mut().enumerate() {
+                let start = pier_base + ch * 64;
+                let samples = data.get(start..start + 32)?;
+                let mut previous_power = 256;
+                let mut valid_pts = 0usize;
+                for (entry, sample) in chain_entries
+                    .iter_mut()
+                    .zip(samples.as_chunks::<4>().0.iter())
+                {
+                    let gain = sample[0];
+                    let power = i16::from_le_bytes([sample[1], sample[2]]);
+                    if gain == 0 && power == 0 && valid_pts >= 4 {
+                        break;
+                    }
+                    if gain > 63 || power < -256 || power >= previous_power {
+                        return None;
+                    }
+                    *entry = TxGainSample {
+                        measured: power,
+                        gain,
+                    };
+                    previous_power = power;
+                    valid_pts += 1;
+                }
+                if valid_pts < 4 {
+                    return None;
+                }
+                result.point_counts[pier][ch] = valid_pts as u8;
+            }
+            result.frequencies[pier] = frequency;
+            result.count += 1;
+        }
+        (result.count != 0).then_some(result)
+    }
+
+    /// Number of valid 5 GHz calibration piers parsed from the BDF.
+    pub const fn pier_count(&self) -> usize {
+        self.count
+    }
+
+    /// Slice of valid 5 GHz pier center frequencies in MHz.
+    pub fn frequencies(&self) -> &[u16] {
+        &self.frequencies[..self.count]
+    }
+
+    /// Program the active 5 GHz open-loop GLUT bank on `phy` (`PHYA0` or `PHYA1`) for every
+    /// chain set in `chain_mask` (`0x01..=0x0f`) while the PA is muted.
+    pub fn program_chains<B: RfMmio>(
+        &self,
+        bus: &mut B,
+        phy: PhyId,
+        frequency_mhz: u16,
+        target_qdbm: u8,
+        chain_mask: u8,
+    ) -> RfCalResult<u8> {
+        if phy.is_2g() {
+            return Err(RfCalError::InvalidPhyIndex(phy as u8));
+        }
+        if chain_mask == 0 || (chain_mask & !0x0f) != 0 {
+            return Err(RfCalError::InvalidChainMask(chain_mask));
+        }
+        if !(4900..=5925).contains(&frequency_mhz) {
+            return Err(RfCalError::UnsupportedFrequencyMhz(frequency_mhz));
+        }
+        let pier = (0..self.count)
+            .min_by_key(|&i| self.frequencies[i].abs_diff(frequency_mhz))
+            .ok_or(RfCalError::UnsupportedFrequencyMhz(frequency_mhz))?;
+        let mut clear_settings_mask = 0u32;
+        let mut ref_chain = 0usize;
+        let mut found_ref = false;
+
+        for ch in 0..CHAINS_PER_PHY {
+            if (chain_mask & (1 << ch)) == 0 {
+                continue;
+            }
+            let ch_idx = usize::from(ch);
+            if !found_ref {
+                ref_chain = ch_idx;
+                found_ref = true;
+            }
+            clear_settings_mask |= 0xffu32 << (u32::from(ch) * 8);
+            let ch_base = 0x001a_0558 + u32::from(ch) * 0x80;
+            let n_pts = usize::from(self.point_counts[pier][ch_idx]);
+            for index in 0..16u32 {
+                let address = phy.reg(ch_base + index * 8);
+                let value = if (index as usize) < n_pts {
+                    let sample = self.entries[pier][ch_idx][index as usize];
+                    (u32::from(sample.measured as u16) & 0x1ff)
+                        | (1 << 16)
+                        | (u32::from(sample.gain) << 17)
+                } else {
+                    0
+                };
+                bus.write32(address + 4, 0);
+                bus.write32(address, value);
+            }
+        }
+
+        // Select four adjacent calibration points bracketing `target` (in eighth-dBm).
+        let target = i16::from(target_qdbm) * 2;
+        let max_last = usize::from(self.point_counts[pier][ref_chain]).saturating_sub(1);
+        let mut last = 3usize;
+        while last < max_last {
+            if self.entries[pier][ref_chain][last].measured <= target {
+                break;
+            }
+            last += 1;
+        }
+        let first = (last - 3) as u32;
+        let last = last as u32;
+        for pair in 0..4 {
+            let address = phy.reg(phy_regs::PHYRF_TPC_GLUT_RANGE_BASE + pair * 16);
+            bus.write32(address, first * 0x0101_0101);
+            bus.write32(address + 8, last * 0x0101_0101);
+        }
+        let ctrl = phy.reg(phy_regs::PHYRF_TPC_GEN_CTRL_L);
+        let gen = bus.read32(ctrl);
+        bus.write32(ctrl, gen | TpcOlpcController::OLPC_MODE_BIT);
+        let settings = phy.reg(0x001a_01f0);
+        let current = bus.read32(settings);
+        bus.write32(settings, current & !clear_settings_mask);
         bus.barrier();
         Ok(first as u8)
     }
@@ -5433,18 +5653,137 @@ pub fn enable_single_chain_tx_with_glut<B: RfMmio>(
     })
 }
 
-/// Stage C HK09 (`BDF 658`, QNAP 301w) coupled 5 GHz 1-chain (`<= 10 dBm`) calibrated TX bring-up:
+/// Wave 3B-1 2.4 GHz (`PHYB`) 2-chain (`chains 0 & 1`, `0x03`) BDF-calibrated TX bring-up
+/// with strict `<= 14.0 dBm` (`<= 56` qdBm / `<= 28` half-dBm) hardware safety cap:
 ///
-/// - **Master `PHYA0` (`0x0c40_0000`)**: loads all 6 `TXFD` INI tables, bypasses DPD, enables
-///   1-chain `TXTD` (`+0x088090/+0x088098/+0x0880CC`, `mask = 0x01`) while keeping
-///   `PHYA0 + 0x1A1B4C` muted (no external RFIC on `PHYA0`!).
-/// - **Slave `PHYA1` (`0x0c60_0000`, QCN5054)**: loads all 6 `TXFD` INI tables, bypasses DPD,
-///   programs BDF-clamped `<= 10 dBm` (`<= 40` qdBm / `20` half-dBm) 1-chain OLPC/TPC LUT + CH0
-///   RFA PA ramp/bias, runs 1-chain cal, enables `TXTD` 1-chain, and unmutes `PHYA1 + 0x1A1B4C = 0`.
-pub fn enable_hk09_5g_1chain_calibrated_tx_with_params<B: RfMmio>(
+/// 1. Keeps `PHYRF + 0x1A1B4C` PA muted and DPD bypassed on all 4 chains throughout setup.
+/// 2. Loads `TXFD`/`TXTD` INI tables (`apply_txfd_tx_ini`).
+/// 3. Programs per-chain Section 8 BDF `TxGlut2g` into BOTH chain 0 (`0x001a_0558`) and
+///    chain 1 (`0x001a_05d8`) plus TXB pulse-shaping FIR (or conservative OLPC fallback).
+/// 4. Broadcasts the 32-step RFA PA ramp, 8-word PA bias, and mixer setup strictly to
+///    `IRON2G_CH_BROADCAST_MASK = 0x03` (`chains 0 & 1`), then clears broadcast to `0`.
+/// 5. Triggers bounded 2-chain `CalHwTrigger`, enables `TXTD` (`chain_mask = 0x03`), and
+///    releases `PHYRF + 0x1A1B4C = 0` strictly AFTER all tables commit.
+pub fn enable_2g_2chain_calibrated_tx_with_glut<B: RfMmio>(
     bus: &mut B,
     tpc_agc: BdfTpcAgcParams,
     max_power_qdbm: u8,
+    calibration: Option<(&TxGlut2g, u16)>,
+) -> RfCalResult<SingleChainTxArmReport> {
+    let phy = PhyId::PhyB_2g;
+    let power_cap = max_power_qdbm.clamp(4, MAX_SAFE_2CHAIN_TX_POWER_QDBM);
+    let clamped_qdbm = tpc_agc.effective_power_qdbm.min(power_cap).max(4);
+
+    // Keep PA strictly muted and DPD bypassed on all 4 chains throughout TX programming.
+    bus.write32(
+        phy.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL),
+        phy_regs::PHYRF_PA_MUTE_BIT,
+    );
+    DpdController::bypass_all_chains(bus, phy)?;
+
+    apply_txfd_tx_ini(bus, phy);
+    let clamped_gain = match calibration {
+        Some((glut, channel)) => {
+            let gain = glut.program_chains(bus, channel, clamped_qdbm, TWO_CHAIN_01_MASK)?;
+            let filter = if channel == 2484 {
+                [0xf9fb_0104, 0xe504_1005, 0xb183_23e5]
+            } else {
+                [0, 0x0e05_0100, 0x8a78_4e25]
+            };
+            for (index, coefficient) in filter.into_iter().enumerate() {
+                bus.write32(phy.reg(0x0011_8db8 + index as u32 * 4), coefficient);
+            }
+            bus.barrier();
+            gain
+        }
+        None => {
+            let clamped_gain = (clamped_qdbm / 2).clamp(1, 28);
+            TpcOlpcController::configure_olpc(
+                bus,
+                phy,
+                clamped_qdbm,
+                clamped_gain,
+                TWO_CHAIN_01_MASK,
+            )?;
+            clamped_gain
+        }
+    };
+
+    // Open-loop TPC path on 2.4 GHz PHYB (`force_clpc = 0`).
+    bus.write32(phy.reg(0x1a0250), 0);
+    let glut_ctrl = bus.read32(phy.reg(0x1a0170)) & 0x0067_ffff;
+    bus.write32(phy.reg(0x1a0170), glut_ctrl);
+    let bb_gain = 0x0000_0100u32 | (1 << 13);
+    let cur_158 = bus.read32(phy.reg(0x1a0158));
+    bus.write32(phy.reg(0x1a0158), (cur_158 & !0x0000_7fc0) | bb_gain);
+
+    // Program 32-step RFA TX PA gain ramp, 8-word bias, and mixer strictly on chains 0 & 1 (`0x03`).
+    bus.write32(
+        phy.reg(phy_regs::IRON2G_CH_BROADCAST_MASK),
+        u32::from(TWO_CHAIN_01_MASK),
+    );
+    let mut step = 0usize;
+    while step < crate::phya_5g_160_ini::RFA_TX_PA_GAIN_RAMP_32.len() {
+        bus.write32(
+            phy.reg(0x1e1300 + (step as u32) * 4),
+            crate::phya_5g_160_ini::RFA_TX_PA_GAIN_RAMP_32[step],
+        );
+        step += 1;
+    }
+    let mut bias_idx = 0u32;
+    while bias_idx < 8 {
+        bus.write32(
+            phy.reg(0x1e1040 + bias_idx * 4),
+            crate::phya_5g_160_ini::RFA_TX_PA_BIAS_VAL,
+        );
+        bias_idx += 1;
+    }
+    bus.write32(phy.reg(0x1e1098), 0xfa90_d400);
+    bus.write32(phy.reg(0x1e2170), 0x0000_0001);
+    bus.write32(phy.reg(0x1e2084), 0x00f8_0101);
+    bus.write32(phy.reg(0x1e2080), 0x8600_e8b6);
+    bus.write32(phy.reg(0x1e209c), 0x0000_1010);
+    bus.write32(phy.reg(phy_regs::IRON2G_CH_BROADCAST_MASK), 0x0000_0000);
+
+    let cal_polls = match CalHwTrigger::trigger_and_poll(
+        bus,
+        phy,
+        TWO_CHAIN_01_MASK,
+        10,
+        CalHwTrigger::DEFAULT_COMBCAL_POLLS,
+    ) {
+        Ok(polls) => polls,
+        Err(RfCalError::CalTimeout { .. }) => 0,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    enable_txtd_and_phyrf_tx(bus, phy, TWO_CHAIN_01_MASK);
+
+    Ok(SingleChainTxArmReport {
+        tx_chain_mask: TWO_CHAIN_01_MASK,
+        target_power_qdbm: clamped_qdbm,
+        olpc_init_gain_idx: clamped_gain,
+        cal_polls,
+    })
+}
+
+/// Wave 4A HK09 (`BDF 658`, QNAP 301w) coupled 5 GHz 1-chain (`<= 10 dBm`) calibrated TX
+/// bring-up with optional channel-specific Section 8 [`TxGlut5g`] calibration curve:
+///
+/// - **Master `PHYA0` (`0x0c40_0000`)**: loads all 6 `TXFD` INI tables, bypasses DPD, enables
+///   1-chain `TXTD` (`+0x088090/+0x088098/+0x0880CC`, `mask = 0x01`) while keeping
+///   `PHYA0 + 0x1A1B4C` strictly muted (no external RFIC on `PHYA0`!).
+/// - **Slave `PHYA1` (`0x0c60_0000`, QCN5054)**: loads all 6 `TXFD` INI tables, bypasses DPD,
+///   programs BDF-clamped `<= 10 dBm` (`<= 40` qdBm / `20` half-dBm) open-loop `TxGlut5g`
+///   (`force_clpc = 0`) or conservative OLPC fallback + CH0 RFA 5G PA ramp/bias/mixer, skips raw
+///   `DO_CALIBRATE` (protecting 5 GHz `RX_CLEAR`), enables `TXTD` 1-chain, and unmutes
+///   `PHYA1 + 0x1A1B4C = 0` strictly last.
+pub fn enable_hk09_5g_1chain_tx_with_glut<B: RfMmio>(
+    bus: &mut B,
+    tpc_agc: BdfTpcAgcParams,
+    max_power_qdbm: u8,
+    calibration: Option<(&TxGlut5g, u16)>,
 ) -> RfCalResult<SingleChainTxArmReport> {
     let phya0 = PhyId::PhyA0_5gHi;
     let phya1 = PhyId::PhyA1_5gLo;
@@ -5458,8 +5797,94 @@ pub fn enable_hk09_5g_1chain_calibrated_tx_with_params<B: RfMmio>(
     apply_txfd_tx_ini(bus, phya0);
     enable_txtd_only(bus, phya0, SINGLE_CHAIN_0_MASK);
 
-    // Slave `PHYA1`: full 1-chain BDF-clamped <=10 dBm OLPC + RFA CH0 PA ramp + TXFD + TXTD + unmute.
-    enable_single_chain_calibrated_tx_with_params(bus, phya1, tpc_agc, max_power_qdbm)
+    // Slave `PHYA1`: full 1-chain BDF-clamped <= 10 dBm open-loop TxGlut5g or OLPC + RFA CH0 PA ramp.
+    let power_cap = max_power_qdbm.clamp(4, MAX_SAFE_1CHAIN_TX_POWER_QDBM);
+    let clamped_qdbm = tpc_agc.effective_power_qdbm.min(power_cap).max(4);
+
+    bus.write32(
+        phya1.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL),
+        phy_regs::PHYRF_PA_MUTE_BIT,
+    );
+    DpdController::bypass_all_chains(bus, phya1)?;
+    apply_txfd_tx_ini(bus, phya1);
+
+    let (clamped_gain, use_open_loop_glut) = match calibration {
+        Some((glut, channel_mhz)) => {
+            let gain =
+                glut.program_chains(bus, phya1, channel_mhz, clamped_qdbm, SINGLE_CHAIN_0_MASK)?;
+            (gain, true)
+        }
+        None => {
+            let clamped_gain = (clamped_qdbm / 2).clamp(1, 20);
+            TpcOlpcController::configure_olpc(
+                bus,
+                phya1,
+                clamped_qdbm,
+                clamped_gain,
+                SINGLE_CHAIN_0_MASK,
+            )?;
+            (clamped_gain, false)
+        }
+    };
+
+    // Open-loop `TxGlut5g` MUST keep `force_clpc = 0` so `TPC_GEN_CTRL.OLPC_MODE` selects our
+    // calibrated GLUT curve instead of closed-loop PDET feedback.
+    bus.write32(phya1.reg(0x1a0250), 0);
+    let glut_ctrl = bus.read32(phya1.reg(0x1a0170)) & 0x0067_ffff;
+    let force_clpc = if use_open_loop_glut { 0 } else { 1 << 19 };
+    bus.write32(phya1.reg(0x1a0170), glut_ctrl | force_clpc);
+    let bb_gain = 0x0000_0080u32 | (1 << 14);
+    let cur_158 = bus.read32(phya1.reg(0x1a0158));
+    bus.write32(phya1.reg(0x1a0158), (cur_158 & !0x0000_7fc0) | bb_gain);
+
+    // CH0-only (`+0x1d4008 = 0x01`) 5 GHz RFA TX PA 32-step gain ramp, 8-word bias, and mixer.
+    bus.write32(
+        phya1.reg(phy_regs::IRON2G_CH_BROADCAST_MASK),
+        u32::from(SINGLE_CHAIN_0_MASK),
+    );
+    let mut step = 0usize;
+    while step < crate::phya_5g_160_ini::RFA_TX_PA_GAIN_RAMP_32.len() {
+        bus.write32(
+            phya1.reg(0x1e1300 + (step as u32) * 4),
+            crate::phya_5g_160_ini::RFA_TX_PA_GAIN_RAMP_32[step],
+        );
+        step += 1;
+    }
+    let mut bias_idx = 0u32;
+    while bias_idx < 8 {
+        bus.write32(
+            phya1.reg(0x1e1040 + bias_idx * 4),
+            crate::phya_5g_160_ini::RFA_TX_PA_BIAS_VAL,
+        );
+        bias_idx += 1;
+    }
+    bus.write32(phya1.reg(0x1e1098), 0xf884_d400);
+    bus.write32(phya1.reg(0x1e2170), 0x0000_0001);
+    bus.write32(phya1.reg(0x1e2084), 0x00f8_0101);
+    bus.write32(phya1.reg(0x1e2080), 0x8600_e8b6);
+    bus.write32(phya1.reg(0x1e209c), 0x0000_1010);
+    bus.write32(phya1.reg(phy_regs::IRON2G_CH_BROADCAST_MASK), 0x0000_0000);
+
+    // Skip raw `DO_CALIBRATE` on coupled `PHYA1` (RXDCO LUT is pre-seeded and raw trigger
+    // without coupled `PHYA0` sync disrupts 5 GHz CCA / `RX_CLEAR`).
+    enable_txtd_and_phyrf_tx(bus, phya1, SINGLE_CHAIN_0_MASK);
+
+    Ok(SingleChainTxArmReport {
+        tx_chain_mask: SINGLE_CHAIN_0_MASK,
+        target_power_qdbm: clamped_qdbm,
+        olpc_init_gain_idx: clamped_gain,
+        cal_polls: 0,
+    })
+}
+
+/// Stage C HK09 (`BDF 658`, QNAP 301w) coupled 5 GHz 1-chain (`<= 10 dBm`) calibrated TX bring-up
+/// without a channel-specific [`TxGlut5g`] curve (conservative OLPC fallback).
+pub fn enable_hk09_5g_1chain_calibrated_tx_with_params<B: RfMmio>(
+    bus: &mut B,
+    tpc_agc: BdfTpcAgcParams,
+    max_power_qdbm: u8,
+) -> RfCalResult<SingleChainTxArmReport> {
+    enable_hk09_5g_1chain_tx_with_glut(bus, tpc_agc, max_power_qdbm, None)
 }
 
 /// Convenience wrapper for [`enable_hk09_5g_1chain_calibrated_tx_with_params`] taking an optional BDF.

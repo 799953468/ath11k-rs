@@ -27,6 +27,14 @@ use ath11k_ipq_fw::htt::{
     encode_ext_stats_conf, encode_ppdu_stats_heartbeat, encode_ppdu_stats_ind,
     parse_linux_ext_stats_cfg, parse_linux_ppdu_stats_cfg, HTT_PPDU_STATS_IND_TOTAL_LEN,
 };
+use ath11k_ipq_fw::regdomain::{
+    parse_linux_init_country, parse_linux_pdev_set_regdomain, parse_linux_set_current_country,
+    Regdomain2g, RegdomainRegion, WmiRegRule2g, REGDMN_CN_2G, REGDMN_ETSI_2G, REGDMN_FCC_2G,
+    REGDMN_MKK_2G, REGDMN_WORLD_2G,
+};
+use ath11k_ipq_fw::scan::{
+    parse_linux_start_scan_cmd, parse_linux_stop_scan_cmd, ScanAction, ScanScheduler2g,
+};
 use ath11k_ipq_fw::wmi::{
     linux_peer_param, linux_stats_id, linux_vdev_param, parse_linux_pdev_set_param,
     parse_linux_pdev_wmm_params, parse_linux_peer_assoc_full, parse_linux_peer_set_param,
@@ -100,6 +108,7 @@ const WMI_READY_EVENTID: u32 = 0x0000_0002;
 const WMI_START_SCAN_CMDID: u32 = 0x0000_3001;
 const WMI_STOP_SCAN_CMDID: u32 = 0x0000_3002;
 const WMI_SCAN_EVENTID: u32 = 0x0000_3001;
+const WMI_PDEV_SET_REGDOMAIN_CMDID: u32 = 0x0000_4001;
 const WMI_PDEV_SET_PARAM_CMDID: u32 = 0x0000_4003;
 const WMI_PDEV_SET_WMM_PARAMS_CMDID: u32 = 0x0000_4006;
 const WMI_PDEV_TEMPERATURE_EVENTID: u32 = 0x0000_4008;
@@ -133,6 +142,8 @@ const WMI_MGMT_TX_COMPLETION_EVENTID: u32 = 0x0000_7006;
 const WMI_MGMT_TX_SEND_CMDID: u32 = 0x0000_7008;
 const WMI_REQUEST_STATS_CMDID: u32 = 0x0001_6001;
 const WMI_UPDATE_STATS_EVENTID: u32 = 0x0001_d004;
+const WMI_SET_CURRENT_COUNTRY_CMDID: u32 = 0x0003_a001;
+const WMI_SET_INIT_COUNTRY_CMDID: u32 = 0x0003_a004;
 const WMI_REG_CHAN_LIST_CC_EVENTID: u32 = 0x0003_a001;
 
 /// WMI-TLV tags verified from Linux `ath11k/wmi.h` and `/lib/modules/7.3.9/ath11k.ko`.
@@ -549,6 +560,10 @@ pub struct HtcWmiHttEngine {
     srings: [HttSringRecord; 16],
     vdevs: [VdevRecord; 16],
     peers: [PeerRecord; MAX_PEERS],
+    regdomain_2g: Regdomain2g,
+    scan_2g: ScanScheduler2g,
+    scan_2g_reply_eid: u8,
+    scan_2g_tick_div: u16,
     pending_scans: [PendingScanComplete; 4],
     ppdu_stats_cfg_mask: [u32; 3],
     ppdu_stats_seq: u32,
@@ -579,6 +594,10 @@ impl HtcWmiHttEngine {
             srings: [HttSringRecord::zeroed(); 16],
             vdevs: [VdevRecord::empty(); 16],
             peers: [PeerRecord::empty(); MAX_PEERS],
+            regdomain_2g: Regdomain2g::us(),
+            scan_2g: ScanScheduler2g::new(),
+            scan_2g_reply_eid: EP_WMI1,
+            scan_2g_tick_div: 0,
             pending_scans: [PendingScanComplete::empty(); 4],
             ppdu_stats_cfg_mask: [0; 3],
             ppdu_stats_seq: 0,
@@ -1258,6 +1277,37 @@ impl HtcWmiHttEngine {
         // on every tick even during transient `CE2` backpressure; reserve `CE2_MGMT_RX_RESERVE_SLOTS`
         // strictly on the `CE2` emit so control replies are never starved.
         if self.wmi_ready_sent {
+            if self.scan_2g.is_active() {
+                self.scan_2g_tick_div = self.scan_2g_tick_div.wrapping_add(1);
+                if self.scan_2g_tick_div & 0x00ff == 0 {
+                    let mut step_delta = 20u32;
+                    let mut step_guard = 0usize;
+                    while step_guard < 4 && self.scan_2g.is_active() {
+                        match self.scan_2g.advance(step_delta) {
+                            ScanAction::None => break,
+                            ScanAction::EmitEvent(ev) => {
+                                self.emit_scan_event(
+                                    ce_dma,
+                                    self.scan_2g_reply_eid,
+                                    ev.event_type,
+                                    ev.reason,
+                                    u32::from(ev.channel_freq),
+                                    ev.scan_req_id,
+                                    ev.scan_id,
+                                    ev.vdev_id,
+                                    2,
+                                );
+                            }
+                            ScanAction::TuneChannel { .. }
+                            | ScanAction::SendProbeReq { .. }
+                            | ScanAction::ReturnHomeChannel { .. } => {}
+                        }
+                        step_delta = 0;
+                        step_guard += 1;
+                    }
+                }
+            }
+
             let mut ps_idx = 0usize;
             while ps_idx < self.pending_scans.len() {
                 if self.pending_scans[ps_idx].active {
@@ -1609,14 +1659,35 @@ impl HtcWmiHttEngine {
         let _ = self.send_t2h_with_credits(ce_dma, CE_WMI_T2H, EP_WMI0, &buf);
     }
 
-    /// Emit `WMI_REG_CHAN_LIST_CC_EVENTID (0x0003_a001)` (140 bytes total) on `CE2` (`eid=2`)
-    /// for `phy_id` (`0` = 5 GHz, `1` = 2.4 GHz), covering full non-DFS 5 GHz 160 MHz (`5170..5330`,
-    /// `5490..5730`) + UNII-3 (`5735..5835 @ 80`) so `HE160` ch 36 (`center1=5250`) is accepted.
+    /// Emit `WMI_REG_CHAN_LIST_CC_EVENTID (0x0003_a001)` (`140` or `156` bytes total) on `CE2`
+    /// (`eid=2`) for `phy_id` (`0` = 5 GHz, `1` = 2.4 GHz), reflecting the active dynamic
+    /// `self.regdomain_2g` rules plus full non-DFS 5 GHz 160 MHz + UNII-3 rules.
     fn send_wmi_reg_chan_list_cc(&mut self, ce_dma: &mut CeDmaEngine, phy_id: u32) {
-        // 8B HTC + 4B WMI + (4+56)B tag 0x0261 + 4B tag 0x0012 + 4*(4+12)B tag 0x0262 = 140B
-        let mut buf = [0u8; HTC_HDR_SIZE + 4 + 60 + 4 + 64];
-        write_htc_hdr_full(&mut buf, EP_WMI0);
+        let rd = self.regdomain_2g;
+        let mut rules_2g = [WmiRegRule2g {
+            start_freq_mhz: 2402,
+            end_freq_mhz: 2472,
+            max_bw_mhz: 40,
+            max_eirp_dbm: 30,
+            flags: 0,
+        }; 2];
+        let num_2g_rules = rd.wmi_reg_rules_2g(&mut rules_2g);
+        let total_rules = num_2g_rules + 3;
+        let total_len = HTC_HDR_SIZE + 4 + 60 + 4 + total_rules * 16;
+
+        // 8B HTC + 4B WMI + (4+56)B tag 0x0261 + 4B tag 0x0012 + (4|5)*(4+12)B tag 0x0262
+        let mut buf = [0u8; HTC_HDR_SIZE + 4 + 60 + 4 + 5 * 16];
+        write_htc_hdr(&mut buf, EP_WMI0, total_len - HTC_HDR_SIZE);
         write_u32_le(&mut buf, 8, WMI_REG_CHAN_LIST_CC_EVENTID);
+
+        let alpha2_u32 = u32::from(rd.alpha2[0]) | (u32::from(rd.alpha2[1]) << 8);
+        let (country_id, domain_code) = match rd.region {
+            RegdomainRegion::UsFcc => (840u32, REGDMN_FCC_2G),
+            RegdomainRegion::Cn => (156u32, REGDMN_CN_2G),
+            RegdomainRegion::EuEtsi => (276u32, REGDMN_ETSI_2G),
+            RegdomainRegion::JpMkk => (392u32, REGDMN_MKK_2G),
+            RegdomainRegion::World => (0u32, REGDMN_WORLD_2G),
+        };
 
         // TLV 1: WMI_TAG_REG_CHAN_LIST_CC_EVENT (0x0261), len = 56
         let mut off = 12usize;
@@ -1624,30 +1695,46 @@ impl HtcWmiHttEngine {
         off += 4;
         write_u32_le(&mut buf, off + 0x00, 0); // status_code = PASS
         write_u32_le(&mut buf, off + 0x04, phy_id); // phy_id (0 or 1)
-        write_u32_le(&mut buf, off + 0x08, 0x0000_5355); // alpha2 = "US"
+        write_u32_le(&mut buf, off + 0x08, alpha2_u32);
         write_u32_le(&mut buf, off + 0x0c, 2); // num_phy = 2
-        write_u32_le(&mut buf, off + 0x10, 840); // country_id = CTRY_UNITED_STATES
-        write_u32_le(&mut buf, off + 0x14, 0x3a); // domain_code = FCC
-        write_u32_le(&mut buf, off + 0x18, 1); // dfs_region = FCC
+        write_u32_le(&mut buf, off + 0x10, country_id);
+        write_u32_le(&mut buf, off + 0x14, domain_code);
+        write_u32_le(&mut buf, off + 0x18, rd.dfs_region);
         write_u32_le(&mut buf, off + 0x1c, 0); // phybitmap
         write_u32_le(&mut buf, off + 0x20, 5); // min_bw_2g
         write_u32_le(&mut buf, off + 0x24, 40); // max_bw_2g
         write_u32_le(&mut buf, off + 0x28, 5); // min_bw_5g
         write_u32_le(&mut buf, off + 0x2c, 160); // max_bw_5g
-        write_u32_le(&mut buf, off + 0x30, 1); // num_2g_reg_rules = 1
+        write_u32_le(&mut buf, off + 0x30, num_2g_rules as u32);
         write_u32_le(&mut buf, off + 0x34, 3); // num_5g_reg_rules = 3
         off += 56;
 
-        // TLV 2: WMI_TAG_ARRAY_STRUCT (0x0012), len = 4 * 16 = 64
-        write_u32_le(&mut buf, off, tlv_hdr(WMI_TAG_ARRAY_STRUCT, 64));
+        // TLV 2: WMI_TAG_ARRAY_STRUCT (0x0012), len = total_rules * 16
+        write_u32_le(
+            &mut buf,
+            off,
+            tlv_hdr(WMI_TAG_ARRAY_STRUCT, (total_rules * 16) as u16),
+        );
         off += 4;
 
-        // 2G Rule 0: 2402..2472 MHz, max_bw=40, reg_pwr=30 dBm, ant_gain=6, flags=0
-        write_u32_le(&mut buf, off + 0x00, tlv_hdr(WMI_TAG_REG_RULE, 12));
-        write_u32_le(&mut buf, off + 0x04, (2472u32 << 16) | 2402u32);
-        write_u32_le(&mut buf, off + 0x08, (6u32 << 24) | (30u32 << 16) | 40u32);
-        write_u32_le(&mut buf, off + 0x0c, 0);
-        off += 16;
+        let mut r2 = 0usize;
+        while r2 < num_2g_rules {
+            let rule = rules_2g[r2];
+            write_u32_le(&mut buf, off + 0x00, tlv_hdr(WMI_TAG_REG_RULE, 12));
+            write_u32_le(
+                &mut buf,
+                off + 0x04,
+                (u32::from(rule.end_freq_mhz) << 16) | u32::from(rule.start_freq_mhz),
+            );
+            write_u32_le(
+                &mut buf,
+                off + 0x08,
+                (6u32 << 24) | (u32::from(rule.max_eirp_dbm) << 16) | u32::from(rule.max_bw_mhz),
+            );
+            write_u32_le(&mut buf, off + 0x0c, rule.flags);
+            off += 16;
+            r2 += 1;
+        }
 
         // 5G Rule 0 (UNII-1 + UNII-2A): 5170..5330 MHz, max_bw=160, reg_pwr=30 dBm, ant_gain=6, flags=0
         write_u32_le(&mut buf, off + 0x00, tlv_hdr(WMI_TAG_REG_RULE, 12));
@@ -1669,7 +1756,7 @@ impl HtcWmiHttEngine {
         write_u32_le(&mut buf, off + 0x08, (6u32 << 24) | (30u32 << 16) | 80u32);
         write_u32_le(&mut buf, off + 0x0c, 0);
 
-        let _ = self.send_t2h_reliable(ce_dma, CE_WMI_T2H, &buf);
+        let _ = self.send_t2h_reliable(ce_dma, CE_WMI_T2H, &buf[..total_len]);
     }
 
     /// Emit `WMI_MGMT_RX_EVENTID (0x0000_7001)` (`tag 0x002c` 68 B + `tag 0x0011` raw 802.11 frame)
@@ -1828,6 +1915,27 @@ impl HtcWmiHttEngine {
                         chan_bw_mhz: 20,
                         mac,
                     };
+                }
+            }
+            WMI_PDEV_SET_REGDOMAIN_CMDID => {
+                if let Some(cmd) = parse_linux_pdev_set_regdomain(tlv_stream) {
+                    self.regdomain_2g = Regdomain2g::from_wmi_regdomain(&cmd);
+                    let phy_id = if cmd.pdev_id == 2 { 1 } else { 0 };
+                    self.send_wmi_reg_chan_list_cc(ce_dma, phy_id);
+                }
+            }
+            WMI_SET_CURRENT_COUNTRY_CMDID => {
+                if let Some(cmd) = parse_linux_set_current_country(tlv_stream) {
+                    self.regdomain_2g = Regdomain2g::from_alpha2(cmd.alpha2);
+                    let phy_id = if cmd.pdev_id == 2 { 1 } else { 0 };
+                    self.send_wmi_reg_chan_list_cc(ce_dma, phy_id);
+                }
+            }
+            WMI_SET_INIT_COUNTRY_CMDID => {
+                if let Some(cmd) = parse_linux_init_country(tlv_stream) {
+                    self.regdomain_2g = Regdomain2g::from_init_country(&cmd);
+                    let phy_id = if cmd.pdev_id == 2 { 1 } else { 0 };
+                    self.send_wmi_reg_chan_list_cc(ce_dma, phy_id);
                 }
             }
             WMI_PDEV_SET_PARAM_CMDID => {
@@ -2341,63 +2449,76 @@ impl HtcWmiHttEngine {
                     0
                 };
                 let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                let mut scan_freq = if pdev_id == 2 { 2412 } else { 5180 };
-                let mut cur_off = 12usize;
-                while cur_off + 4 <= payload_end {
-                    let th = read_u32_le(pkt, cur_off);
-                    let tag = ((th >> 16) & 0xffff) as u16;
-                    let len = (th & 0xffff) as usize;
-                    let body_start = cur_off + 4;
-                    let next_off = body_start.saturating_add((len + 3) & !3);
-                    if tag == WMI_TAG_ARRAY_UINT32 && len >= 4 && body_start + 4 <= payload_end {
-                        let f = read_u32_le(pkt, body_start);
-                        if (2412..=5900).contains(&f) {
-                            scan_freq = f;
+                let mut handled_2g = false;
+                if pdev_id == 2 {
+                    if let Some(cmd) = parse_linux_start_scan_cmd(tlv_stream) {
+                        let home_freq = self
+                            .vdevs
+                            .get(vdev_id as usize)
+                            .filter(|v| v.active && (2412..=2484).contains(&v.chan_freq_mhz))
+                            .map(|v| v.chan_freq_mhz)
+                            .unwrap_or(2412);
+                        match self.scan_2g.start(&cmd, home_freq, &self.regdomain_2g) {
+                            Ok(()) => {
+                                self.scan_2g_reply_eid = reply_eid;
+                                self.scan_2g_tick_div = 0;
+                                if let ScanAction::EmitEvent(ev) = self.scan_2g.advance(0) {
+                                    self.emit_scan_event(
+                                        ce_dma,
+                                        reply_eid,
+                                        ev.event_type,
+                                        ev.reason,
+                                        u32::from(ev.channel_freq),
+                                        ev.scan_req_id,
+                                        ev.scan_id,
+                                        ev.vdev_id,
+                                        2,
+                                    );
+                                }
+                            }
+                            Err(ev) => {
+                                self.emit_scan_event(
+                                    ce_dma,
+                                    reply_eid,
+                                    ev.event_type,
+                                    ev.reason,
+                                    u32::from(ev.channel_freq),
+                                    ev.scan_req_id,
+                                    ev.scan_id,
+                                    ev.vdev_id,
+                                    2,
+                                );
+                            }
                         }
-                        break;
+                        handled_2g = true;
                     }
-                    if next_off <= cur_off {
-                        break;
-                    }
-                    cur_off = next_off;
                 }
-                self.emit_scan_event(
-                    ce_dma,
-                    reply_eid,
-                    0x1, // WMI_SCAN_EVENT_STARTED
-                    0,
-                    scan_freq,
-                    scan_req_id,
-                    scan_id,
-                    vdev_id,
-                    pdev_id,
-                );
-                let mut queued = false;
-                let mut ps_idx = 0usize;
-                while ps_idx < self.pending_scans.len() {
-                    if !self.pending_scans[ps_idx].active
-                        || self.pending_scans[ps_idx].vdev_id == vdev_id
-                    {
-                        self.pending_scans[ps_idx] = PendingScanComplete {
-                            active: true,
-                            ticks_left: SCAN_COMPLETE_DELAY_TICKS,
-                            reply_eid,
-                            scan_id,
-                            scan_req_id,
-                            vdev_id,
-                            pdev_id,
-                            scan_freq,
-                        };
-                        queued = true;
-                        break;
+                if !handled_2g {
+                    let mut scan_freq = if pdev_id == 2 { 2412 } else { 5180 };
+                    let mut cur_off = 12usize;
+                    while cur_off + 4 <= payload_end {
+                        let th = read_u32_le(pkt, cur_off);
+                        let tag = ((th >> 16) & 0xffff) as u16;
+                        let len = (th & 0xffff) as usize;
+                        let body_start = cur_off + 4;
+                        let next_off = body_start.saturating_add((len + 3) & !3);
+                        if tag == WMI_TAG_ARRAY_UINT32 && len >= 4 && body_start + 4 <= payload_end
+                        {
+                            let f = read_u32_le(pkt, body_start);
+                            if (2412..=5900).contains(&f) {
+                                scan_freq = f;
+                            }
+                            break;
+                        }
+                        if next_off <= cur_off {
+                            break;
+                        }
+                        cur_off = next_off;
                     }
-                    ps_idx += 1;
-                }
-                if !queued {
                     self.emit_scan_event(
                         ce_dma,
                         reply_eid,
-                        0x2,
+                        0x1, // WMI_SCAN_EVENT_STARTED
                         0,
                         scan_freq,
                         scan_req_id,
@@ -2405,40 +2526,113 @@ impl HtcWmiHttEngine {
                         vdev_id,
                         pdev_id,
                     );
+                    let mut queued = false;
+                    let mut ps_idx = 0usize;
+                    while ps_idx < self.pending_scans.len() {
+                        if !self.pending_scans[ps_idx].active
+                            || self.pending_scans[ps_idx].vdev_id == vdev_id
+                        {
+                            self.pending_scans[ps_idx] = PendingScanComplete {
+                                active: true,
+                                ticks_left: SCAN_COMPLETE_DELAY_TICKS,
+                                reply_eid,
+                                scan_id,
+                                scan_req_id,
+                                vdev_id,
+                                pdev_id,
+                                scan_freq,
+                            };
+                            queued = true;
+                            break;
+                        }
+                        ps_idx += 1;
+                    }
+                    if !queued {
+                        self.emit_scan_event(
+                            ce_dma,
+                            reply_eid,
+                            0x2,
+                            0,
+                            scan_freq,
+                            scan_req_id,
+                            scan_id,
+                            vdev_id,
+                            pdev_id,
+                        );
+                    }
                 }
             }
             WMI_STOP_SCAN_CMDID => {
-                let requestor = if first_tlv_body.len() >= 4 {
-                    read_u32_le(first_tlv_body, 0)
-                } else {
-                    0
-                };
-                let scan_id = if first_tlv_body.len() >= 8 {
-                    read_u32_le(first_tlv_body, 4)
-                } else {
-                    0
-                };
-                let vdev_id = if first_tlv_body.len() >= 16 {
-                    read_u32_le(first_tlv_body, 12)
-                } else {
-                    0
-                };
-                let mut ps_idx = 0usize;
-                while ps_idx < self.pending_scans.len() {
-                    if self.pending_scans[ps_idx].active
-                        && self.pending_scans[ps_idx].vdev_id == vdev_id
-                    {
-                        self.pending_scans[ps_idx].active = false;
+                let mut handled_2g = false;
+                if let Some(stop_cmd) = parse_linux_stop_scan_cmd(tlv_stream) {
+                    let (pdev_id, _) = self.vdev_pdev_and_mac(stop_cmd.vdev_id, reply_eid);
+                    if pdev_id == 2 && self.scan_2g.is_active() {
+                        let target_id = if stop_cmd.scan_id != 0 {
+                            Some(stop_cmd.scan_id)
+                        } else {
+                            None
+                        };
+                        if self.scan_2g.cancel(target_id) {
+                            let mut drain = 0usize;
+                            while drain < 6 && self.scan_2g.is_active() {
+                                match self.scan_2g.advance(0) {
+                                    ScanAction::None => break,
+                                    ScanAction::EmitEvent(ev) => {
+                                        self.emit_scan_event(
+                                            ce_dma,
+                                            reply_eid,
+                                            ev.event_type,
+                                            ev.reason,
+                                            u32::from(ev.channel_freq),
+                                            ev.scan_req_id,
+                                            ev.scan_id,
+                                            ev.vdev_id,
+                                            2,
+                                        );
+                                    }
+                                    ScanAction::TuneChannel { .. }
+                                    | ScanAction::SendProbeReq { .. }
+                                    | ScanAction::ReturnHomeChannel { .. } => {}
+                                }
+                                drain += 1;
+                            }
+                            handled_2g = true;
+                        }
                     }
-                    ps_idx += 1;
                 }
-                let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
-                let scan_freq = if pdev_id == 2 { 2412 } else { 5180 };
-                self.emit_scan_event(
-                    ce_dma, reply_eid, 0x2, // WMI_SCAN_EVENT_COMPLETED
-                    1,   // reason = WMI_SCAN_REASON_CANCELLED
-                    scan_freq, requestor, scan_id, vdev_id, pdev_id,
-                );
+                if !handled_2g {
+                    let requestor = if first_tlv_body.len() >= 4 {
+                        read_u32_le(first_tlv_body, 0)
+                    } else {
+                        0
+                    };
+                    let scan_id = if first_tlv_body.len() >= 8 {
+                        read_u32_le(first_tlv_body, 4)
+                    } else {
+                        0
+                    };
+                    let vdev_id = if first_tlv_body.len() >= 16 {
+                        read_u32_le(first_tlv_body, 12)
+                    } else {
+                        0
+                    };
+                    let mut ps_idx = 0usize;
+                    while ps_idx < self.pending_scans.len() {
+                        if self.pending_scans[ps_idx].active
+                            && self.pending_scans[ps_idx].vdev_id == vdev_id
+                        {
+                            self.pending_scans[ps_idx].active = false;
+                        }
+                        ps_idx += 1;
+                    }
+                    let (pdev_id, _) = self.vdev_pdev_and_mac(vdev_id, reply_eid);
+                    let scan_freq = if pdev_id == 2 { 2412 } else { 5180 };
+                    self.emit_scan_event(
+                        ce_dma, reply_eid, 0x2, // WMI_SCAN_EVENT_COMPLETED
+                        1,   // reason = WMI_SCAN_REASON_CANCELLED
+                        scan_freq, requestor, scan_id, vdev_id, pdev_id,
+                    );
+                }
             }
             WMI_REQUEST_STATS_CMDID => {
                 // Verified from `/lib/modules/7.3.9/ath11k.ko`:

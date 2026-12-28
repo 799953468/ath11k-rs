@@ -1358,10 +1358,23 @@ fn wifi_2g_wave2_ht20_mcs0_7_encrypted_sgi_ldpc_and_safety_gate() {
             RegIo::write32(&mut bus, wbm::FW2WBM_RELEASE.r2_tp_phys(), wbm_hp);
         }
 
-        // 2. Verify RF safety caps on HT20 TX: reject >1 chain or >10 dBm without consuming PN!
+        // 2. Verify RF safety caps on HT20 TX:
+        //    - 1-chain (`0x01`) is capped at `<= 20` half-dBm (10 dBm) and 1SS only.
+        //    - Wave 3B-1 2-chain (`0x03`) is capped at `<= 28` half-dBm (14 dBm) and `<= 2SS`.
+        //    - Any unsupported chain mask (`0x00`, `0x02`, `0x0f`) or over-power or `nss > chains`
+        //      MUST be rejected without advancing `peer.tx_pn`!
         let exit = make_tcl_exit(host_ip_addr, 0x7f0 + cipher_idx as u32, msdu.len(), 0, 2, 0);
         let pkt = ApTxPacket::parse(bss, &exit, &msdu).expect("parse MSDU");
-        for (bad_chain, bad_pwr) in [(3u8, 20u8), (0x0f, 20), (1, 22), (1, 40)] {
+        for (bad_chain, bad_pwr, rate) in [
+            (0x00u8, 20u8, HtTxRate::mcs7().with_short_gi(true)),
+            (0x02, 20, HtTxRate::mcs7().with_short_gi(true)),
+            (0x0f, 20, HtTxRate::mcs7().with_short_gi(true)),
+            (0x01, 22, HtTxRate::mcs7().with_short_gi(true)),
+            (0x01, 40, HtTxRate::mcs7().with_short_gi(true)),
+            (0x03, 30, HtTxRate::mcs7().with_short_gi(true)),
+            (0x03, 40, HtTxRate::mcs15().with_short_gi(true)),
+            (0x01, 20, HtTxRate::mcs8()),
+        ] {
             let bad_sched = ApTxSchedule {
                 tlv_paddr: DATA_TLV_BASE,
                 frame_paddr: DATA_FRAME_BASE,
@@ -1375,13 +1388,14 @@ fn wifi_2g_wave2_ht20_mcs0_7_encrypted_sgi_ldpc_and_safety_gate() {
             assert!(
                 pkt.build_with_tx_rate(
                     bad_sched,
-                    TxRateSpec::ht20(HtTxRate::mcs7().with_short_gi(true), 2),
+                    TxRateSpec::ht20(rate, 2),
                     Some(&mut peer),
                     &mut frame_buf,
                     &mut tlv_buf,
                 )
                 .is_err(),
-                "HT20 TX must reject chain_mask=0x{bad_chain:x}, power_half_dbm={bad_pwr}"
+                "HT20 TX must reject chain_mask=0x{bad_chain:x}, power_half_dbm={bad_pwr}, mcs={}",
+                rate.mcs()
             );
         }
         assert_eq!(
@@ -1389,6 +1403,36 @@ fn wifi_2g_wave2_ht20_mcs0_7_encrypted_sgi_ldpc_and_safety_gate() {
             expected_pn,
             "rejected HT20 RF safety checks must not advance peer.tx_pn"
         );
+
+        // Verify Wave 3B-1 2-chain (`0x03`, 14 dBm = `28` half-dBm, 2SS `MCS 15 SGI`) builds cleanly.
+        let good_2x2_sched = ApTxSchedule {
+            tlv_paddr: DATA_TLV_BASE,
+            frame_paddr: DATA_FRAME_BASE,
+            ppdu_id: 96,
+            ring_idx: HWSCH_RING_MGMT,
+            mac_id: 1,
+            seq_num,
+            chain_mask: 0x03,
+            power_half_dbm: 28,
+        };
+        let (cmd_2x2, _) = pkt
+            .build_with_tx_rate(
+                good_2x2_sched,
+                TxRateSpec::ht20(HtTxRate::mcs15().with_short_gi(true), 2),
+                Some(&mut peer),
+                &mut frame_buf,
+                &mut tlv_buf,
+            )
+            .expect("Wave 3B-1 2x2 14 dBm MCS15 SGI must build cleanly");
+        assert_eq!(cmd_2x2.schedule_id & 0xff, 96);
+        assert_eq!(word(&tlv_buf, 0x18c), 0x03 << 1);
+        assert_eq!(
+            (word(&tlv_buf, 0x248) >> 11) & 0x7,
+            1,
+            "2SS MCS15 must set WIFIPDG_USER_SETUP_E+0x08 (+0x248) nss_minus1=1"
+        );
+        expected_pn += 1;
+        assert_eq!(u64::from_le_bytes(peer.tx_pn), expected_pn);
     }
 
     // 3. Verify `HtRateSeries::for_2g_ht20` fallback ladders (MCS 7 SGI LDPC -> MCS 4 -> MCS 1 -> 6M OFDM;

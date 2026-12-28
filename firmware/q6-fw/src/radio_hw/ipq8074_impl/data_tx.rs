@@ -22,7 +22,7 @@ use ath11k_wcss_hw::ap_tx::{
     ApBss, ApTxPacket, ApTxRings, ApTxSchedule, TclExit, DATA_FRAME_BASE, DATA_TLV_BASE,
     FRAME_CAPACITY, TCL_EXIT_BASE,
 };
-use ath11k_wcss_hw::rf_cal::SINGLE_CHAIN_0_MASK;
+use ath11k_wcss_hw::rf_cal::{SINGLE_CHAIN_0_MASK, TWO_CHAIN_01_MASK};
 use ath11k_wcss_hw::umac_lmac_hw::{
     HtTxRate, HwschTxEvent, LegacyTxRate, PendingHwschTx, TxRate, TxRateSpec,
     HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS,
@@ -76,8 +76,9 @@ fn legacy_2g_to_hw_rate(rate: Legacy2gRate) -> LegacyTxRate {
     }
 }
 
-/// Convert `Rate2gChoice` (HT20 1SS or 11g OFDM / 11b CCK) into `ath11k-wcss-hw` `TxRate`.
-fn rate_2g_to_hw_tx_rate(choice: Rate2gChoice) -> TxRate {
+/// Convert `Rate2gChoice` (HT20 1SS/2SS or 11g OFDM / 11b CCK) into `ath11k-wcss-hw` `TxRate`,
+/// clamping spatial streams strictly to `max_nss` (`chain_mask.count_ones()`).
+fn rate_2g_to_hw_tx_rate(choice: Rate2gChoice, max_nss: u8) -> TxRate {
     match choice {
         Rate2gChoice::Legacy(r) => TxRate::Legacy(legacy_2g_to_hw_rate(r)),
         Rate2gChoice::Ht20 {
@@ -85,7 +86,8 @@ fn rate_2g_to_hw_tx_rate(choice: Rate2gChoice) -> TxRate {
             short_gi,
             ldpc,
         } => {
-            let ht = HtTxRate::new(mcs & 0x07, short_gi, ldpc).unwrap_or_else(HtTxRate::mcs0);
+            let eff_mcs = if max_nss >= 2 { mcs & 0x0f } else { mcs & 0x07 };
+            let ht = HtTxRate::new(eff_mcs, short_gi, ldpc).unwrap_or_else(HtTxRate::mcs0);
             TxRate::Ht20(ht)
         }
     }
@@ -212,7 +214,7 @@ pub(super) struct State {
     cabq_last_dtim_vdev: [Option<u8>; 2],
     wake_at: [Option<u32>; 2],
     /// Per-`(peer_id, tid)` TX Immediate BlockAck session table (`Wave 3A-1`, zero heap).
-    tx_ba: TxBaSessionTable,
+    tx_ba: [TxBaSessionTable; 2],
     /// Per-`(peer_id, tid)` consecutive ACKed QoS data frame count used to trigger ADDBA.
     ba_tx_ok_streak: [[u8; 8]; MAX_PEERS + 1],
     /// Pending Q6-originated ADDBA Request awaiting Ring 9 submission on each MAC.
@@ -237,7 +239,7 @@ impl State {
             cabq: [[DtimCabqSlot::empty(); DTIM_CABQ_SLOTS]; 2],
             cabq_last_dtim_vdev: [None; 2],
             wake_at: [None; 2],
-            tx_ba: TxBaSessionTable::new(),
+            tx_ba: [TxBaSessionTable::new(), TxBaSessionTable::new()],
             ba_tx_ok_streak: [[0; 8]; MAX_PEERS + 1],
             pending_addba: [None; 2],
             last_ba_status: [None; 2],
@@ -266,15 +268,21 @@ impl State {
 
     pub(super) fn update_peer_caps(
         &mut self,
+        mac_idx: usize,
         vdev_id: u8,
         peer_id: u16,
         caps: &LinuxPeerCapabilities,
+        max_tx_nss: u8,
     ) {
         let slot = usize::from(peer_id);
         if !(1..=MAX_PEERS).contains(&slot) {
             return;
         }
-        let mut rc = Adaptive2gRateControl::from_capabilities(caps);
+        let mut rc = if mac_idx == 0 {
+            Adaptive2gRateControl::from_capabilities_5g(caps, max_tx_nss)
+        } else {
+            Adaptive2gRateControl::from_capabilities_with_nss(caps, max_tx_nss)
+        };
         let vidx = usize::from(vdev_id);
         if let Some(&short_p) = self.vdev_short_preamble.get(vidx) {
             if short_p {
@@ -426,8 +434,8 @@ impl State {
 
     pub(super) fn beacon_tick(&mut self, index: usize) {
         self.rings.beacon_tick(index as u8 + 1);
-        if index == 1 {
-            let _ = self.tx_ba.tick_all(BA_RETRY_COOLDOWN_BCNS);
+        if let Some(ba) = self.tx_ba.get_mut(index) {
+            let _ = ba.tick_all(BA_RETRY_COOLDOWN_BCNS);
         }
     }
 
@@ -436,19 +444,20 @@ impl State {
         self.pending_addba.get_mut(index)?.take()
     }
 
-    /// Feed an inbound decrypted Management Action frame from `peer_id` into the TX BA table.
-    pub(super) fn on_rx_block_ack_action(&mut self, peer_id: u16, frame: &[u8]) {
+    /// Feed an inbound decrypted Management Action frame from `peer_id` into `index`'s TX BA table.
+    pub(super) fn on_rx_block_ack_action(&mut self, index: usize, peer_id: u16, frame: &[u8]) {
+        let Some(ba) = self.tx_ba.get_mut(index) else {
+            return;
+        };
         match classify_block_ack_action_frame(frame) {
             Some(ACTION_ADDBA_RESP) => {
                 if let Some(resp) = parse_addba_resp(frame) {
-                    let _ = self
-                        .tx_ba
-                        .on_addba_resp(peer_id, &resp, BA_RETRY_COOLDOWN_BCNS);
+                    let _ = ba.on_addba_resp(peer_id, &resp, BA_RETRY_COOLDOWN_BCNS);
                 }
             }
             Some(ACTION_DELBA) => {
                 if let Some(delba) = parse_delba(frame) {
-                    let _ = self.tx_ba.on_delba(peer_id, &delba, BA_RETRY_COOLDOWN_BCNS);
+                    let _ = ba.on_delba(peer_id, &delba, BA_RETRY_COOLDOWN_BCNS);
                 }
             }
             _ => {}
@@ -464,10 +473,10 @@ impl State {
         }
     }
 
-    /// Return the negotiated TX BlockAck window size when `(peer_id, tid)` is active.
+    /// Return the negotiated TX BlockAck window size when `(peer_id, tid)` is active on `index`.
     #[allow(dead_code)]
-    pub(super) fn active_ba_win_size(&self, peer_id: u16, tid: u8) -> Option<u16> {
-        self.tx_ba.active_win_size(peer_id, tid)
+    pub(super) fn active_ba_win_size(&self, index: usize, peer_id: u16, tid: u8) -> Option<u16> {
+        self.tx_ba.get(index)?.active_win_size(peer_id, tid)
     }
 
     /// Discard PS-buffered frames for `peer` (e.g. on PTK install/rekey) while preserving
@@ -476,16 +485,14 @@ impl State {
         self.rings.discard_buffered(index as u8 + 1, Some(peer));
         let slot = usize::from(peer);
         if (1..=MAX_PEERS).contains(&slot) {
-            let mut tid = 0u8;
-            while tid < 8 {
-                let _ = self.tx_ba.teardown_local(
-                    peer,
-                    tid,
-                    DELBA_REASON_END_BA,
-                    BA_PENDING_TIMEOUT_BCNS,
-                );
-                self.ba_tx_ok_streak[slot][usize::from(tid)] = 0;
-                tid += 1;
+            if let Some(ba) = self.tx_ba.get_mut(index) {
+                let mut tid = 0u8;
+                while tid < 8 {
+                    let _ =
+                        ba.teardown_local(peer, tid, DELBA_REASON_END_BA, BA_PENDING_TIMEOUT_BCNS);
+                    self.ba_tx_ok_streak[slot][usize::from(tid)] = 0;
+                    tid += 1;
+                }
             }
         }
         if let Transfer::Scheduled {
@@ -505,7 +512,9 @@ impl State {
     /// sequence numbers, TX BlockAck sessions, and adaptive rate control state for `peer`.
     pub(super) fn retire_peer(&mut self, index: usize, peer: u16) {
         self.discard_buffered_for_peer(index, peer);
-        self.tx_ba.retire_peer(peer);
+        if let Some(ba) = self.tx_ba.get_mut(index) {
+            ba.retire_peer(peer);
+        }
         if let Some(pending) = self.pending_addba.get_mut(index) {
             if pending.is_some_and(|req| req.peer_id == peer) {
                 *pending = None;
@@ -591,7 +600,7 @@ impl State {
             }
 
             let slot = usize::from(pid);
-            if index == 1 && (1..=MAX_PEERS).contains(&slot) {
+            if (1..=MAX_PEERS).contains(&slot) {
                 let mut i = 0usize;
                 while i < cnt {
                     let ok = (acked_mask & (1u8 << i)) != 0;
@@ -600,7 +609,9 @@ impl State {
                 }
                 if mpdu_acked > 0 && tx_tid < 8 && cnt > 0 {
                     let next_ssn = seq_copy[cnt - 1].wrapping_add(1) & 0x0fff;
-                    self.tx_ba.update_active_ssn(pid, tx_tid, next_ssn);
+                    if let Some(ba) = self.tx_ba.get_mut(index) {
+                        ba.update_active_ssn(pid, tx_tid, next_ssn);
+                    }
                 }
             }
 
@@ -725,7 +736,7 @@ impl State {
         let eapol = *is_eapol;
         let cabq = *from_cabq;
         let slot = usize::from(pid);
-        if index == 1 && !group && (1..=MAX_PEERS).contains(&slot) {
+        if !group && (1..=MAX_PEERS).contains(&slot) {
             if eapol {
                 self.peer_rc[slot].on_eapol_tx_result(status == 0);
             } else {
@@ -734,30 +745,32 @@ impl State {
                     let tid_idx = usize::from(tx_tid);
                     if status == 0 {
                         let next_ssn = tx_seq.wrapping_add(1) & 0x0fff;
-                        if self.tx_ba.is_active(pid, tx_tid) {
-                            self.tx_ba.update_active_ssn(pid, tx_tid, next_ssn);
-                        } else if self.peer_rc[slot].ht_supported
-                            && self.tx_ba.can_initiate(pid, tx_tid)
-                        {
-                            let streak = self.ba_tx_ok_streak[slot][tid_idx].saturating_add(1);
-                            self.ba_tx_ok_streak[slot][tid_idx] = streak;
-                            if streak >= BA_ADDBA_TRIGGER_ACKS
-                                && self.pending_addba[index].is_none()
+                        if let Some(ba) = self.tx_ba.get_mut(index) {
+                            if ba.is_active(pid, tx_tid) {
+                                ba.update_active_ssn(pid, tx_tid, next_ssn);
+                            } else if self.peer_rc[slot].ht_supported
+                                && ba.can_initiate(pid, tx_tid)
                             {
-                                let ssn = self.peer_sequences[slot][tid_idx];
-                                if let Some(params) = self.tx_ba.begin_addba(
-                                    pid,
-                                    tx_tid,
-                                    ssn,
-                                    BA_DEFAULT_WIN_SIZE,
-                                    BA_PENDING_TIMEOUT_BCNS,
-                                ) {
-                                    self.ba_tx_ok_streak[slot][tid_idx] = 0;
-                                    self.pending_addba[index] = Some(PendingAddbaTx {
-                                        vdev_id: vid,
-                                        peer_id: pid,
-                                        params,
-                                    });
+                                let streak = self.ba_tx_ok_streak[slot][tid_idx].saturating_add(1);
+                                self.ba_tx_ok_streak[slot][tid_idx] = streak;
+                                if streak >= BA_ADDBA_TRIGGER_ACKS
+                                    && self.pending_addba[index].is_none()
+                                {
+                                    let ssn = self.peer_sequences[slot][tid_idx];
+                                    if let Some(params) = ba.begin_addba(
+                                        pid,
+                                        tx_tid,
+                                        ssn,
+                                        BA_DEFAULT_WIN_SIZE,
+                                        BA_PENDING_TIMEOUT_BCNS,
+                                    ) {
+                                        self.ba_tx_ok_streak[slot][tid_idx] = 0;
+                                        self.pending_addba[index] = Some(PendingAddbaTx {
+                                            vdev_id: vid,
+                                            peer_id: pid,
+                                            params,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -785,8 +798,10 @@ impl State {
         self.cabq[index] = [DtimCabqSlot::empty(); DTIM_CABQ_SLOTS];
         self.pending_addba[index] = None;
         self.last_ba_status[index] = None;
+        if let Some(ba) = self.tx_ba.get_mut(index) {
+            ba.reset();
+        }
         if index == 1 {
-            self.tx_ba.reset();
             self.ba_tx_ok_streak = [[0; 8]; MAX_PEERS + 1];
         }
         self.rings.discard_buffered(index as u8 + 1, None);
@@ -969,11 +984,9 @@ impl State {
             {
                 return;
             }
-            if index == 1 {
-                if let Some(transfer) = self.try_submit_ampdu_batch(io, mac, &bcn, index) {
-                    self.transfer = transfer;
-                    return;
-                }
+            if let Some(transfer) = self.try_submit_ampdu_batch(io, mac, &bcn, index) {
+                self.transfer = transfer;
+                return;
             }
             if let Some(transfer) = self.submit(io, mac, &bcn, index, &exit) {
                 self.transfer = transfer;
@@ -1027,12 +1040,13 @@ impl State {
             peer.matches_peer(bss.vdev_id, s as u16, receiver)
         })?;
         let peer_id = slot as u16;
-        let win_size = self.tx_ba.active_win_size(peer_id, tid)?;
+        let win_size = self.tx_ba.get(index)?.active_win_size(peer_id, tid)?;
         if win_size < 2 {
             return None;
         }
 
-        let choice = self.peer_rc[slot].select_rate(false, false, bcn.ofdm_only);
+        let ofdm_only = index == 0 || bcn.ofdm_only;
+        let choice = self.peer_rc[slot].select_rate(false, false, ofdm_only);
         if !matches!(choice, Rate2gChoice::Ht20 { .. }) {
             return None;
         }
@@ -1079,6 +1093,17 @@ impl State {
         let tid_idx = usize::from(tid);
         let base_seq = self.peer_sequences[slot][tid_idx];
         let ppdu_id = mac.ppdu_seq.max(1);
+        let chain_mask = if index == 1 && mac.active_tx_chain_mask == TWO_CHAIN_01_MASK {
+            TWO_CHAIN_01_MASK
+        } else {
+            SINGLE_CHAIN_0_MASK
+        };
+        let max_pwr = if chain_mask == TWO_CHAIN_01_MASK {
+            28
+        } else {
+            20
+        };
+        let max_nss = chain_mask.count_ones() as u8;
         let schedule = ApTxSchedule {
             tlv_paddr: DATA_TLV_BASE,
             frame_paddr: AMPDU_FRAME_BASE,
@@ -1086,10 +1111,10 @@ impl State {
             mac_id: index as u8,
             ring_idx: HWSCH_RING_MGMT,
             seq_num: base_seq,
-            chain_mask: SINGLE_CHAIN_0_MASK,
-            power_half_dbm: mac.tx_power_half_dbm.min(20),
+            chain_mask,
+            power_half_dbm: mac.tx_power_half_dbm.min(max_pwr),
         };
-        let spec = TxRateSpec::new(rate_2g_to_hw_tx_rate(choice), DATA_UNICAST_RETRIES);
+        let spec = TxRateSpec::new(rate_2g_to_hw_tx_rate(choice, max_nss), DATA_UNICAST_RETRIES);
         // SAFETY: Single-threaded Q6 T0 owns `PEER_KEYS[slot]`, `AMPDU_FRAME_BASE`, and `DATA_TLV_BASE`.
         let built = unsafe {
             let peer = &mut PEER_KEYS[slot];
@@ -1232,6 +1257,17 @@ impl State {
             0
         };
         let ppdu_id = mac.ppdu_seq.max(1);
+        let chain_mask = if index == 1 && mac.active_tx_chain_mask == TWO_CHAIN_01_MASK {
+            TWO_CHAIN_01_MASK
+        } else {
+            SINGLE_CHAIN_0_MASK
+        };
+        let max_pwr = if chain_mask == TWO_CHAIN_01_MASK {
+            28
+        } else {
+            20
+        };
+        let max_nss = chain_mask.count_ones() as u8;
         let schedule = ApTxSchedule {
             tlv_paddr: DATA_TLV_BASE,
             frame_paddr: DATA_FRAME_BASE,
@@ -1239,14 +1275,17 @@ impl State {
             mac_id: index as u8,
             ring_idx: HWSCH_RING_MGMT,
             seq_num,
-            chain_mask: SINGLE_CHAIN_0_MASK,
-            power_half_dbm: mac.tx_power_half_dbm.min(20),
+            chain_mask,
+            power_half_dbm: mac.tx_power_half_dbm.min(max_pwr),
         };
-        // Select adaptive 2.4 GHz 11n HT20 -> 11g OFDM -> 11b CCK TX rate (preserving 5 GHz default).
+        // Select adaptive dual-band TX rate:
+        // - 5 GHz (`index == 0`): 11n HT20 -> 11a OFDM (`ofdm_only = true`, ZERO 11b CCK!)
+        // - 2.4 GHz (`index == 1`): 11n HT20 (1SS/2SS) -> 11g OFDM -> 11b CCK
         let is_eapol = !is_group && !packet.can_buffer();
-        let (rate_spec, preamble, mcs_or_rate_code, rate_kbps, gi) = if index == 1 {
+        let ofdm_only = index == 0 || bcn.ofdm_only;
+        let (rate_spec, preamble, mcs_or_rate_code, rate_kbps, gi) = {
             let choice = if is_group {
-                if bcn.ofdm_only {
+                if ofdm_only {
                     Rate2gChoice::Legacy(ath11k_ipq_fw::wmi::LEGACY_2G_RATES[4])
                 // 6M OFDM
                 } else {
@@ -1254,14 +1293,14 @@ impl State {
                     // 2M CCK
                 }
             } else if (1..=MAX_PEERS).contains(&usize::from(peer_id)) {
-                self.peer_rc[usize::from(peer_id)].select_rate(is_eapol, false, bcn.ofdm_only)
-            } else if bcn.ofdm_only {
+                self.peer_rc[usize::from(peer_id)].select_rate(is_eapol, false, ofdm_only)
+            } else if ofdm_only {
                 Rate2gChoice::Legacy(ath11k_ipq_fw::wmi::LEGACY_2G_RATES[4])
             } else {
                 Rate2gChoice::Legacy(ath11k_ipq_fw::wmi::LEGACY_2G_RATES[1])
             };
             let retries = if is_group { 0 } else { DATA_UNICAST_RETRIES };
-            let hw_tx = rate_2g_to_hw_tx_rate(choice);
+            let hw_tx = rate_2g_to_hw_tx_rate(choice, max_nss);
             (
                 Some(TxRateSpec::new(hw_tx, retries)),
                 choice.preamble(),
@@ -1269,9 +1308,6 @@ impl State {
                 choice.rate_kbps(),
                 u8::from(choice.short_gi()),
             )
-        } else {
-            // 5 GHz default path uses 6 Mbps OFDM (`ATH11K_HW_RATE_OFDM_6M = 3`).
-            (None, 0u8, 3u8, 6_000u32, 0u8)
         };
         // SAFETY: the two reserved, non-overlapping Q6 buffers are idle
         // until the HWSCH doorbell below. No other ring uses this storage.

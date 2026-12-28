@@ -519,16 +519,36 @@ mod ipq8074_impl {
         send_ring0_opcode_arg(phy_base, 5, 0) == IPC_ST_ACK_OK
     }
 
-    /// Arm opt-in Stage C (`0.5tx1`) 1-chain `<= 10 dBm` M3 TX (`PCSS_DMAC0 ch 0/7` + TXFD/TXTD
-    /// IRQs + 2 ms `DUALTIMER0` PA-mute watchdog) via Ring 0 `opcode 6`, strictly post-`WMI_VDEV_UP`.
+    /// Arm opt-in Stage C (`0.5tx1`) 1-chain (`<= 10 dBm`) or Wave 3B-1 (`0.5tx244`) 2-chain
+    /// (`0x03`, `<= 14 dBm`) M3 TX via Ring 0 `opcode 6`, strictly post-`WMI_VDEV_UP`.
+    ///
+    /// Word1 layout: `bits[7:0]=chan_num | bits[15:8]=tx_pwr_half_dbm | bits[19:16]=tx_chain_mask`.
     #[cfg(feature = "experimental_ota_tx_1chain")]
-    pub fn arm_ota_tx_1chain(phy_base: u32, chan_num: u32, tx_pwr_half_dbm: u8) -> u32 {
+    pub fn arm_ota_tx_with_chain_mask(
+        phy_base: u32,
+        chan_num: u32,
+        tx_pwr_half_dbm: u8,
+        tx_chain_mask: u8,
+    ) -> u32 {
         if (read32(phy_base + PDMEM_BOOT_STATUS_OFF) & 0x01) == 0 {
             return IPC_ST_M3_NOT_ALIVE;
         }
-        let clamped_pwr = u32::from(tx_pwr_half_dbm.clamp(2, 20));
-        let arg = (clamped_pwr << 8) | (chan_num & 0xff);
+        let (eff_mask, max_half_dbm) = if tx_chain_mask == 0x03 {
+            (0x03u32, 28u8)
+        } else {
+            (0x01u32, 20u8)
+        };
+        let clamped_pwr = u32::from(tx_pwr_half_dbm.clamp(2, max_half_dbm));
+        let arg = (eff_mask << 16) | (clamped_pwr << 8) | (chan_num & 0xff);
         send_ring0_opcode_arg(phy_base, 6, arg)
+    }
+
+    /// Arm opt-in Stage C (`0.5tx1`) 1-chain `<= 10 dBm` M3 TX (`PCSS_DMAC0 ch 0/7` + TXFD/TXTD
+    /// IRQs + 2 ms `DUALTIMER0` PA-mute watchdog) via Ring 0 `opcode 6`, strictly post-`WMI_VDEV_UP`.
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    #[allow(dead_code)]
+    pub fn arm_ota_tx_1chain(phy_base: u32, chan_num: u32, tx_pwr_half_dbm: u8) -> u32 {
+        arm_ota_tx_with_chain_mask(phy_base, chan_num, tx_pwr_half_dbm, 0x01)
     }
 
     /// Disarm opt-in Stage C (`0.5tx1`) M3 TX and force immediate `PHYRF + 0x1A1B4C` PA re-mute
@@ -600,6 +620,18 @@ mod ipq6018_impl {
     }
 
     #[cfg(feature = "experimental_ota_tx_1chain")]
+    #[allow(dead_code)]
+    pub fn arm_ota_tx_with_chain_mask(
+        _phy_base: u32,
+        _chan_num: u32,
+        _tx_pwr_half_dbm: u8,
+        _tx_chain_mask: u8,
+    ) -> u32 {
+        0
+    }
+
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    #[allow(dead_code)]
     pub fn arm_ota_tx_1chain(_phy_base: u32, _chan_num: u32, _tx_pwr_half_dbm: u8) -> u32 {
         0
     }
@@ -679,8 +711,28 @@ pub fn disarm_cck_rx_2g(phy_base: u32) -> bool {
     }
 }
 
+/// Arm opt-in Stage C (`0.5tx1`) 1-chain (`<= 10 dBm`) or Wave 3B-1 2-chain (`0x03`, `<= 14 dBm`)
+/// M3 TX via Ring 0 `opcode 6` post-`WMI_VDEV_UP`.
+#[cfg(feature = "experimental_ota_tx_1chain")]
+pub fn arm_ota_tx_with_chain_mask(
+    phy_base: u32,
+    chan_num: u32,
+    tx_pwr_half_dbm: u8,
+    tx_chain_mask: u8,
+) -> u32 {
+    #[cfg(feature = "ipq8074")]
+    {
+        ipq8074_impl::arm_ota_tx_with_chain_mask(phy_base, chan_num, tx_pwr_half_dbm, tx_chain_mask)
+    }
+    #[cfg(feature = "ipq6018")]
+    {
+        ipq6018_impl::arm_ota_tx_with_chain_mask(phy_base, chan_num, tx_pwr_half_dbm, tx_chain_mask)
+    }
+}
+
 /// Arm opt-in Stage C (`0.5tx1`) 1-chain `<= 10 dBm` M3 TX via Ring 0 `opcode 6` post-`WMI_VDEV_UP`.
 #[cfg(feature = "experimental_ota_tx_1chain")]
+#[allow(dead_code)]
 pub fn arm_ota_tx_1chain(phy_base: u32, chan_num: u32, tx_pwr_half_dbm: u8) -> u32 {
     #[cfg(feature = "ipq8074")]
     {

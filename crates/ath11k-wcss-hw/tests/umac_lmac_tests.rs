@@ -2239,7 +2239,7 @@ fn ht20_1ss_mcs0_to_mcs7_pdg_tlvs_and_fallback_series_encode_exact_fields() {
         TxRateSpec,
     };
 
-    assert!(HtTxRate::new(8, false, false).is_none());
+    assert!(HtTxRate::new(16, false, false).is_none());
     let lgi_kbps = [
         6_500, 13_000, 19_500, 26_000, 39_000, 52_000, 58_500, 65_000,
     ];
@@ -2479,4 +2479,130 @@ fn ampdu_cmd_type2_encodes_1_2_and_6_mpdus_with_ba64_and_wraps_seq() {
         Some(spec),
     )
     .is_err());
+}
+
+#[test]
+fn ht20_2ss_mcs8_to_mcs15_pdg_and_ampdu_encoding() {
+    use ath11k_wcss_hw::umac_lmac_hw::{
+        build_hwsch_cmd_type2_tx_with_tx_rate, build_local_ampdu_tx_with_tx_rate, HtRateSeries,
+        HtTxRate, TxRate, TxRateSpec,
+    };
+
+    assert_eq!(HtTxRate::new(16, false, false), None);
+    let mcs8 = HtTxRate::mcs8();
+    assert_eq!(mcs8.nss(), 2);
+    assert_eq!(mcs8.hw_rate_code(), 0);
+    assert_eq!(mcs8.ndbps(), 52);
+    assert_eq!(mcs8.kbps(), 13_000);
+    assert_eq!(mcs8.with_short_gi(true).kbps(), 14_400);
+    assert_eq!(mcs8.fallback(), Some(HtTxRate::mcs0()));
+
+    let mcs15_sgi = HtTxRate::mcs15().with_short_gi(true).with_ldpc(true);
+    assert_eq!(mcs15_sgi.nss(), 2);
+    assert_eq!(mcs15_sgi.hw_rate_code(), 7);
+    assert_eq!(mcs15_sgi.ndbps(), 520);
+    assert_eq!(mcs15_sgi.kbps(), 144_400);
+    assert_eq!(HtTxRate::mcs15().kbps(), 130_000);
+    assert_eq!(
+        mcs15_sgi.fallback(),
+        Some(HtTxRate::mcs14().with_ldpc(true))
+    );
+
+    let series_2g = HtRateSeries::for_2g_ht20(mcs15_sgi);
+    assert_eq!(series_2g.len(), 4);
+    assert_eq!(series_2g.initial().rate, TxRate::Ht20(mcs15_sgi));
+    assert_eq!(
+        series_2g.stage(3).unwrap().rate,
+        TxRate::Ht20(HtTxRate::mcs0().with_ldpc(true))
+    );
+
+    let params_1chain = HwschTxFrameParams {
+        tlv_base_paddr: 0x4b95_6800,
+        frame_paddr: 0x4b95_7000,
+        frame_len_no_fcs: 1500,
+        ppdu_id: 9,
+        ring_idx: 0,
+        mac_id: 1,
+        vdev_id: 1,
+        is_5ghz: false,
+        is_beacon: false,
+        no_ack: false,
+        frame_ctl: 0x0288,
+        seq_num: 42,
+        ra_mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+        ta_mac: [0x60, 0x38, 0xe0, 0x11, 0x22, 0x33],
+        tx_chain_mask: 0x01,
+        tx_power_half_dbm: 20,
+    };
+    let spec_2ss = TxRateSpec::ht20(mcs15_sgi, 3);
+    let mut tlv_buf = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    // 2SS must be rejected on a 1-chain mask!
+    assert!(build_hwsch_cmd_type2_tx_with_tx_rate(&mut tlv_buf, &params_1chain, spec_2ss).is_err());
+
+    let params_2chain = HwschTxFrameParams {
+        tx_chain_mask: 0x03,
+        tx_power_half_dbm: 28,
+        ..params_1chain
+    };
+    let word = |buf: &[u8], off: usize| {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    build_hwsch_cmd_type2_tx_with_tx_rate(&mut tlv_buf, &params_2chain, spec_2ss)
+        .expect("2x2 2SS MCS 15 TX");
+    // PDG_FES_SETUP +0x0e4: HT mixed-mode + LDPC + pkt_type=2 + chain_mask=0x03<<1
+    assert_eq!(
+        word(&tlv_buf, 0x0e4),
+        (1 << 29) | (1 << 30) | (2 << 25) | (0x03 << 1)
+    );
+    // PDG_FES_SETUP +0x0e8: SGI=1 + tpc=28<<3 + chain_mask=0x03<<19
+    assert_eq!(
+        word(&tlv_buf, 0x0e8),
+        1 | (1 << 1) | (28 << 3) | (0x03 << 19)
+    );
+    // PDG_USER_SETUP +0x248: bw20_nss = nss_minus1 = 1 in bits[13:11] (`q6_fw.elf 0x4b1b022c`)
+    assert_eq!(word(&tlv_buf, 0x248), 1 << 11);
+    // PDG_USER_SETUP +0x260: per-stream MCS nibble `7` (MCS 15 % 8)
+    assert_eq!(word(&tlv_buf, 0x260), 7 | (7 << 16));
+    // PDG_USER_SETUP +0x264 / +0x268: SGI & LDPC
+    assert_eq!(word(&tlv_buf, 0x264), 1 << 12);
+    assert_eq!(word(&tlv_buf, 0x268), 1 << 2);
+
+    // 2SS A-MPDU batch also encodes `nss_minus1 = 1` cleanly.
+    let mpdus = [(0x4b95_7000, 1400), (0x4b95_7600, 1400)];
+    build_local_ampdu_tx_with_tx_rate(&mut tlv_buf, &params_2chain, &mpdus, Some(spec_2ss))
+        .expect("2x2 2SS A-MPDU");
+    assert_eq!(word(&tlv_buf, 0x248), 1 << 11);
+    assert_eq!(word(&tlv_buf, 0x25c), 0x0640_0002);
+}
+
+#[test]
+fn wave_4a_5g_responses_and_whal_timing() {
+    let mut io = MockRegIo::new();
+    let wmac0 = WmacId::Wmac0.phys_base();
+    // Pre-seed IS_2G_BAND bit[25] to verify configure_5g_responses clears it cleanly.
+    io.write32(wmac0 + 0x0c0b8, (1 << 25) | 0x0000_0055);
+    io.write32(wmac0 + 0x0c0c8, 0x0000_0020);
+
+    let txpcu = TxPcuController::new(WmacId::Wmac0);
+    txpcu.configure_5g_responses(&mut io, 30);
+
+    // Slots 7, 8, 9 = 6/12/24 Mbps OFDM with power clamped to <= 20 half-dBm (10.0 dBm).
+    let slot7 = wmac0 + 0x0f000 + 0x02b0 + 20 * 7;
+    assert_eq!(io.read32(slot7), 20 << 24);
+    assert_eq!(io.read32(slot7 + 4), (3 << 24) | (1 << 16) | (20 << 5));
+    assert_eq!(io.read32(slot7 + 16), (96 << 16) | 72);
+    let slot9 = wmac0 + 0x0f000 + 0x02b0 + 20 * 9;
+    assert_eq!(io.read32(slot9 + 4), (1 << 24) | (1 << 16) | (20 << 5));
+    assert_eq!(io.read32(slot9 + 16), (64 << 16) | 60);
+    // OFDM/HT/VHT/HE response LUTs point to slots 7..=9.
+    assert_eq!(io.read32(wmac0 + 0x0f120), 9 * 0x0020_4081);
+    assert_eq!(io.read32(wmac0 + 0x0f140), 7 * 0x0020_4081);
+    assert_eq!(io.read32(wmac0 + 0x0fe24), 7 * 0x0020_4081);
+    // Stock 5 GHz whal_set_timing registers: IS_2G_BAND=0, SIFS=16 us, slot=9 us, 320 MHz.
+    assert_eq!(io.read32(wmac0 + 0x0c0b8), 0x0000_0055);
+    assert_eq!(io.read32(wmac0 + 0x0c094), 0x5000_2008);
+    assert_eq!(io.read32(wmac0 + 0x0c0c8), (319 << 22) | 0x0000_0020);
+    assert_eq!(io.read32(wmac0), 0x0000_0010);
+    assert_eq!(io.read32(wmac0 + 0x0000c), 0x0000_0009);
+    assert_eq!(io.read32(wmac0 + 0x0001c), 0x0000_156c);
 }

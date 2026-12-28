@@ -96,6 +96,17 @@ pub struct ApBss {
     pub privacy: bool,
 }
 
+/// Enforce strict hardware RF TX safety envelopes:
+/// - 1-chain (`0x01`): `2..=20` half-dBm (`1.0..=10.0 dBm`), `nss <= 1`.
+/// - Wave 3B-1 2-chain (`0x03`): `2..=28` half-dBm (`1.0..=14.0 dBm`), `nss <= 2`.
+const fn valid_tx_rf_schedule(chain_mask: u8, power_half_dbm: u8, nss: u8) -> bool {
+    match chain_mask {
+        0x01 => power_half_dbm >= 2 && power_half_dbm <= 20 && nss <= 1,
+        0x03 => power_half_dbm >= 2 && power_half_dbm <= 28 && nss <= 2,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ApTxSchedule {
     pub tlv_paddr: u32,
@@ -316,8 +327,8 @@ impl<'a> ApTxPacket<'a> {
     }
 
     /// Unified-rate variant of [`Self::build`] supporting 802.11b CCK, 802.11a/g OFDM,
-    /// and 802.11n HT20 1SS (`MCS 0..=7`, Long/Short GI, BCC/LDPC), while preserving the
-    /// strict 1-chain (`0x01`) `<= 10 dBm` (`2..=20` half-dBm) RF safety ceiling.
+    /// and 802.11n HT20 1SS/2SS (`MCS 0..=15`, Long/Short GI, BCC/LDPC), while enforcing the
+    /// strict RF safety envelope (`0x01 <= 10 dBm`, `0x03 <= 14 dBm`).
     pub fn build_with_tx_rate(
         &self,
         schedule: ApTxSchedule,
@@ -351,8 +362,11 @@ impl<'a> ApTxPacket<'a> {
             });
         }
         if schedule.mac_id > 1
-            || schedule.chain_mask != 1
-            || !(2..=20).contains(&schedule.power_half_dbm)
+            || !valid_tx_rf_schedule(
+                schedule.chain_mask,
+                schedule.power_half_dbm,
+                spec.rate.nss(),
+            )
         {
             return Err(HwError::InvalidTxProtection);
         }
@@ -535,9 +549,9 @@ impl<'a> ApTxPacket<'a> {
         frame: &mut [u8],
         tlvs: &mut [u8],
     ) -> Result<(HwschSchedulerCmd, usize)> {
+        let nss = rate_override.map_or(1, |spec| spec.rate.nss());
         if schedule.mac_id > 1
-            || schedule.chain_mask != 1
-            || !(2..=20).contains(&schedule.power_half_dbm)
+            || !valid_tx_rf_schedule(schedule.chain_mask, schedule.power_half_dbm, nss)
         {
             return Err(HwError::InvalidTxProtection);
         }

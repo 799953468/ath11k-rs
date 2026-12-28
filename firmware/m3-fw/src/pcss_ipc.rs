@@ -1308,18 +1308,36 @@ fn process_ring0_commands() -> u32 {
                     pcss_baseband::on_ring0_ota_tx_disarm(is_coupled_secondary());
                     handled_ext = true;
                 } else if opcode == 6 {
-                    // Opt-in Stage C (`0.5tx1`) 1-chain <=10 dBm TX arm strictly post-`WMI_VDEV_UP`/`PHY_ON_ACK`.
+                    // Opt-in Stage C (`0.5tx1` / Wave 3B-1 `0.5tx244`) calibrated TX arm strictly
+                    // post-`WMI_VDEV_UP`/`PHY_ON_ACK`:
+                    // - `word1[7:0]` = `chan_num`
+                    // - `word1[15:8]` = `tx_pwr_half_dbm` (`0` -> default `20` = `10 dBm`)
+                    // - `word1[19:16]` = `tx_chain_mask` (`0`/`1` -> 1-chain `<= 10 dBm`,
+                    //                    `3` on standalone 2.4 GHz -> 2-chain `<= 14 dBm`).
                     let chan_num = if (word1 & 0xFF) != 0 {
                         word1 & 0xFF
                     } else {
                         unsafe { (read_volatile(addr_of_mut!((*hdr).op_params_3_u)) >> 24) & 0xFF }
                     };
+                    let coupled = is_coupled_secondary();
+                    let raw_mask = (word1 >> 16) & 0x0F;
+                    let tx_chain_mask = if raw_mask == 0x03 && !coupled {
+                        0x03
+                    } else {
+                        0x01
+                    };
+                    let max_pwr = if tx_chain_mask == 0x03 { 28 } else { 20 };
                     let raw_pwr = (word1 >> 8) & 0xFF;
-                    let tx_pwr_half_dbm = if raw_pwr == 0 { 20 } else { raw_pwr.min(20) };
+                    let tx_pwr_half_dbm = if raw_pwr == 0 {
+                        20
+                    } else {
+                        raw_pwr.min(max_pwr)
+                    };
                     pcss_baseband::on_ring0_ota_tx_arm(
                         chan_num,
                         tx_pwr_half_dbm,
-                        is_coupled_secondary(),
+                        tx_chain_mask,
+                        coupled,
                     );
                     handled_ext = true;
                 } else if opcode == 7 {

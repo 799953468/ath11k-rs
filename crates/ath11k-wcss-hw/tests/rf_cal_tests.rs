@@ -992,3 +992,128 @@ fn phyb_2g_ofdm_tx_ini_and_txtd_setup_tables_are_loaded_only_in_tx_arm() {
     assert_eq!(tx5_bus.get(PhyId::PhyA0_5gHi.reg(0x000e_8424)), 0x0061_8c13);
     assert_eq!(tx5_bus.get(PhyId::PhyA0_5gHi.reg(0x0011_8e68)), 0);
 }
+
+#[test]
+fn wave_3b1_2g_2chain_bdf_txglut_and_14dbm_cap() {
+    use ath11k_wcss_hw::bdf::BdfImage;
+    use ath11k_wcss_hw::rf_cal::{
+        enable_2g_2chain_calibrated_tx_with_glut, BdfTpcAgcParams, TxGlut2g,
+        MAX_SAFE_2CHAIN_TX_POWER_QDBM, TWO_CHAIN_01_MASK,
+    };
+
+    // Load real HK09 BDF 658 if unpacked in the repo (verifies all 4 chains' Section 8 curves).
+    let bdf_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../unpacked/IPQ8074/hw2.0/board/006_bdf_bus=ahb,qmi-chip-id=0,qmi-board-id=658.bin",
+    );
+    let raw = std::fs::read(&bdf_path).expect("HK09 BDF 658 fixture must exist");
+    let bdf = BdfImage::parse(&raw).expect("parse HK09 BDF 658");
+    let glut = TxGlut2g::from_bdf(&bdf).expect("HK09 BDF 658 4-chain Section 8 TxGlut2g");
+    let tpc_agc = BdfTpcAgcParams::from_bdf(&bdf, PhyId::PhyB_2g).expect("PHYB BDF TPC params");
+
+    let mut bus = MockRfMmio::new();
+    bus.write32(PhyId::PhyB_2g.reg(0x001a_01f0), 0x4433_2211);
+    let rep = enable_2g_2chain_calibrated_tx_with_glut(&mut bus, tpc_agc, 120, Some((&glut, 2437)))
+        .expect("PHYB 2x2 calibrated TX arm");
+    assert_eq!(rep.tx_chain_mask, TWO_CHAIN_01_MASK);
+    assert_eq!(
+        rep.target_power_qdbm, MAX_SAFE_2CHAIN_TX_POWER_QDBM,
+        "2-chain TX power must be hard-clamped to 56 qdBm (14.0 dBm)"
+    );
+    // Both chain 0 (+0x1a0558) and chain 1 (+0x1a05d8) GLUT banks programmed with valid bit[16].
+    assert_ne!(bus.get(PhyId::PhyB_2g.reg(0x001a_0558)) & (1 << 16), 0);
+    assert_ne!(bus.get(PhyId::PhyB_2g.reg(0x001a_05d8)) & (1 << 16), 0);
+    // Chains 2 (+0x1a0658) & 3 (+0x1a06d8) must remain untouched for 0x03 mask.
+    assert_eq!(bus.get(PhyId::PhyB_2g.reg(0x001a_0658)), 0);
+    assert_eq!(bus.get(PhyId::PhyB_2g.reg(0x001a_06d8)), 0);
+    // 0x001a_01f0 clears bytes 0 & 1 for chains 0 & 1 while preserving bytes 2 & 3.
+    assert_eq!(bus.get(PhyId::PhyB_2g.reg(0x001a_01f0)), 0x4433_0000);
+    // TXTD active chainmask = 0x03, broadcast restored to 0, DPD bypassed, PA released.
+    assert_eq!(
+        bus.get(PhyId::PhyB_2g.reg(phy_regs::TXTD_CHAINMASK_CTRL)),
+        u32::from(TWO_CHAIN_01_MASK) << 16
+    );
+    assert_eq!(
+        bus.get(PhyId::PhyB_2g.reg(phy_regs::IRON2G_CH_BROADCAST_MASK)),
+        0
+    );
+    assert_eq!(
+        bus.get(PhyId::PhyB_2g.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        0
+    );
+    for ch in 0..4u8 {
+        let paprd = PhyId::PhyB_2g
+            .phyrf_chain_reg(phy_regs::PHYRF_CH_PAPRD_CTRL_L, ch)
+            .unwrap();
+        assert_eq!(
+            bus.get(paprd) & 1,
+            0,
+            "DPD must stay bypassed on chain {ch}"
+        );
+    }
+}
+
+#[test]
+fn wave_4a_5g_txglut5g_all_11_bdfs_and_hk09_1chain_tx() {
+    use ath11k_wcss_hw::bdf::BdfImage;
+    use ath11k_wcss_hw::rf_cal::{enable_hk09_5g_1chain_tx_with_glut, BdfTpcAgcParams, TxGlut5g};
+
+    // 1. Verify ALL 11 unpacked IPQ8074 BDFs parse valid 4-chain Section 8 TxGlut5g curves.
+    let board_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../unpacked/IPQ8074/hw2.0/board");
+    let mut parsed_count = 0usize;
+    for entry in std::fs::read_dir(&board_dir).expect("read IPQ8074 board dir") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+            continue;
+        }
+        let raw = std::fs::read(&path).unwrap();
+        if raw.len() != ath11k_wcss_hw::bdf::IPQ8074_BDF_SIZE {
+            continue;
+        }
+        let bdf = BdfImage::parse(&raw).expect("parse IPQ8074 BDF");
+        let glut = TxGlut5g::from_bdf(&bdf)
+            .unwrap_or_else(|| panic!("TxGlut5g must parse {}", path.display()));
+        assert!(glut.pier_count() >= 6);
+        parsed_count += 1;
+    }
+    assert_eq!(parsed_count, 11, "all 11 real IPQ8074 BDFs must parse");
+
+    // 2. Verify HK09 BDF 658 coupled 5 GHz 1-chain <= 10 dBm TX arm with open-loop TxGlut5g.
+    let bdf_path = board_dir.join("006_bdf_bus=ahb,qmi-chip-id=0,qmi-board-id=658.bin");
+    let raw = std::fs::read(&bdf_path).expect("HK09 BDF 658");
+    let bdf = BdfImage::parse(&raw).expect("parse BDF 658");
+    let glut5g = TxGlut5g::from_bdf(&bdf).expect("HK09 BDF 658 TxGlut5g");
+    assert_eq!(glut5g.pier_count(), 15);
+    assert_eq!(glut5g.frequencies()[0], 5180);
+    assert_eq!(glut5g.frequencies()[14], 5825);
+    let tpc_agc = BdfTpcAgcParams::from_bdf(&bdf, PhyId::PhyA1_5gLo).expect("PHYA1 BDF TPC params");
+
+    let mut bus = MockRfMmio::new();
+    bus.write32(PhyId::PhyA1_5gLo.reg(0x001a_01f0), 0x4433_2211);
+    bus.write32(PhyId::PhyA1_5gLo.reg(0x001a_0170), 1 << 19);
+    let rep = enable_hk09_5g_1chain_tx_with_glut(&mut bus, tpc_agc, 100, Some((&glut5g, 5180)))
+        .expect("HK09 5G 1-chain calibrated TxGlut5g arm");
+    assert_eq!(rep.tx_chain_mask, SINGLE_CHAIN_0_MASK);
+    assert_eq!(rep.target_power_qdbm, MAX_SAFE_1CHAIN_TX_POWER_QDBM);
+    assert_eq!(rep.cal_polls, 0);
+    // Master PHYA0 PA stays strictly muted; slave PHYA1 PA released after table commit.
+    assert_eq!(
+        bus.get(PhyId::PhyA0_5gHi.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        phy_regs::PHYRF_PA_MUTE_BIT
+    );
+    assert_eq!(
+        bus.get(PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        0
+    );
+    // PHYA1 chain 0 GLUT bank (+0x1a0558) programmed with valid bit[16]; chains 1..3 untouched.
+    assert_ne!(bus.get(PhyId::PhyA1_5gLo.reg(0x001a_0558)) & (1 << 16), 0);
+    assert_eq!(bus.get(PhyId::PhyA1_5gLo.reg(0x001a_05d8)), 0);
+    // Open-loop TxGlut5g clears force_clpc bit[19] in +0x1a0170 and clears byte 0 of +0x1a01f0.
+    assert_eq!(bus.get(PhyId::PhyA1_5gLo.reg(0x001a_0170)) & (1 << 19), 0);
+    assert_eq!(bus.get(PhyId::PhyA1_5gLo.reg(0x001a_01f0)), 0x4433_2200);
+    assert_eq!(
+        bus.get(PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_CAL_CTRL)),
+        0,
+        "PHYA1 must skip raw DO_CALIBRATE"
+    );
+}

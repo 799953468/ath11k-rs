@@ -1678,3 +1678,112 @@ fn adaptive_2g_rate_control_probe_backoff_damps_sawtooth() {
         "16th ACK re-probes MCS 4 and resets backoff"
     );
 }
+
+#[test]
+fn adaptive_2g_ht20_2ss_ramps_to_144mbps_and_falls_back_cleanly() {
+    use ath11k_ipq_fw::wmi::{
+        linux_peer_flags, Adaptive2gRateControl, LinuxPeerCapabilities, Rate2gChoice,
+    };
+
+    let caps = LinuxPeerCapabilities {
+        flags: linux_peer_flags::HT | linux_peer_flags::LDPC,
+        ht_caps: (1 << 5) | (1 << 0), // SGI20 + LDPC
+        ht_mcs_mask: 0xffff,          // 1SS MCS 0..=7 + 2SS MCS 8..=15
+        nss: 2,
+        ..LinuxPeerCapabilities::empty()
+    };
+
+    // Default 1SS path stays strictly <= MCS 7 SGI (72.2 Mbps).
+    let mut rc_1ss = Adaptive2gRateControl::from_capabilities(&caps);
+    for _ in 0..80 {
+        rc_1ss.on_tx_result(true);
+    }
+    assert_eq!(
+        rc_1ss.select_rate(false, false, false),
+        Rate2gChoice::Ht20 {
+            mcs: 7,
+            short_gi: true,
+            ldpc: true,
+        }
+    );
+
+    // Wave 3B-1 2SS path ramps cleanly 1SS MCS 4 -> 7 SGI -> 2SS MCS 12 -> 15 SGI (144.4 Mbps).
+    let mut rc_2ss = Adaptive2gRateControl::from_capabilities_with_nss(&caps, 2);
+    for _ in 0..80 {
+        rc_2ss.on_tx_result(true);
+    }
+    let top = rc_2ss.select_rate(false, false, false);
+    assert_eq!(
+        top,
+        Rate2gChoice::Ht20 {
+            mcs: 15,
+            short_gi: true,
+            ldpc: true,
+        }
+    );
+    assert_eq!(top.nss(), 2);
+    assert_eq!(top.rate_kbps(), 144_400);
+
+    // Sustained failures drop SGI -> 2SS MCS 15..8 -> 1SS MCS 5..0 -> legacy OFDM cleanly.
+    for _ in 0..40 {
+        rc_2ss.on_tx_result(false);
+    }
+    assert!(matches!(
+        rc_2ss.select_rate(false, false, false),
+        Rate2gChoice::Legacy(_)
+    ));
+}
+
+#[test]
+fn adaptive_5g_rate_control_never_selects_cck_and_ramps_ofdm_and_ht20() {
+    use ath11k_ipq_fw::wmi::{
+        linux_peer_flags, Adaptive2gRateControl, LinuxPeerCapabilities, Rate2gChoice,
+    };
+
+    // Even if a peer struct carries CCK bits, 5 GHz strictly strips 11b CCK and uses 11a OFDM.
+    let caps_5g = LinuxPeerCapabilities {
+        flags: linux_peer_flags::HT | linux_peer_flags::LDPC,
+        ht_caps: (1 << 5) | (1 << 0),
+        ht_mcs_mask: 0x00ff,
+        nss: 1,
+        legacy_rates_mask: 0x0fff,
+        ..LinuxPeerCapabilities::empty()
+    };
+
+    let mut rc = Adaptive2gRateControl::from_capabilities_5g(&caps_5g, 1);
+    assert_eq!(
+        rc.select_rate(true, false, true).preamble(),
+        0,
+        "5 GHz EAPOL must use 11a OFDM (preamble=0)"
+    );
+    assert_eq!(
+        rc.select_rate(false, true, true).preamble(),
+        0,
+        "5 GHz group frames must use 11a OFDM (preamble=0)"
+    );
+
+    // Ramp HT20 to MCS 7 SGI (72.2 Mbps).
+    for _ in 0..64 {
+        rc.on_tx_result(true);
+    }
+    assert_eq!(
+        rc.select_rate(false, false, true),
+        Rate2gChoice::Ht20 {
+            mcs: 7,
+            short_gi: true,
+            ldpc: true,
+        }
+    );
+
+    // Sustained failures fall back to 6 Mbps 11a OFDM — NEVER 11b CCK!
+    for _ in 0..40 {
+        rc.on_tx_result(false);
+    }
+    match rc.select_rate(false, false, true) {
+        Rate2gChoice::Legacy(r) => {
+            assert_eq!(r.pkt_type, 0, "5 GHz fallback must stay on 11a OFDM");
+            assert_eq!(r.rate_kbps, 6_000);
+        }
+        other => panic!("expected 6 Mbps 11a OFDM fallback, got {other:?}"),
+    }
+}
