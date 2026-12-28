@@ -56,15 +56,21 @@ impl TclExit {
         Some((addr, length as usize))
     }
 
-    /// HTT firmware completions start in byte 8 of a WBM release descriptor.
+    /// Emit a `hal_wbm_release_ring` TX completion descriptor for `FW2WBM_RELEASE`:
+    /// - `info0` (`words[2]`): `HAL_WBM_REL_SRC_MODULE_TQM` (`0`) so both upstream `ath11k` and
+    ///   OpenWrt NSS `wifili` (`pstats->tx.tx_ucast_cnt`/`bytes`) account delivered frames, with
+    ///   `TQM_RELEASE_REASON` (`bits[16:13]`) = `FRAME_ACKED` (`0`) when `delivered` or
+    ///   `CMD_REMOVE_TX` (`2`) when failed/dropped.
+    /// - `info2` (`words[4]`): `FIRST_MSDU | LAST_MSDU` (`bits[10:9]`).
+    /// - `info3` (`words[7]`): `peer_id` (`bits[15:0]`) and `tid` (`bits[19:16]`).
     pub fn release(&self, delivered: bool, peer_id: u16) -> [u32; WBM_RELEASE_DWORDS] {
         let mut words = [0u32; WBM_RELEASE_DWORDS];
         words[0] = self.words[0];
         words[1] = self.words[1];
-        words[2] = 3 | (u32::from(!delivered) << 9); // FW, OK or DROP
-        if peer_id != 0 {
-            words[4] = u32::from(peer_id) | (1 << 21);
-        }
+        words[2] = if delivered { 0 } else { 2 << 13 };
+        words[4] = (1 << 9) | (1 << 10);
+        let tid = (self.words[2] >> 27) & 0xf;
+        words[7] = u32::from(peer_id) | (tid << 16);
         words
     }
 

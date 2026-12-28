@@ -1713,6 +1713,9 @@ pub struct Legacy2gRateControl {
     success_streak: u8,
     /// Consecutive un-ACKed frames at `current_idx`.
     fail_streak: u8,
+    /// Exponential probe-up hysteresis shift (`0..=2` -> `8, 16, 32` ACKs) after step-downs
+    /// to prevent rate-probe sawtooth on borderline SNR links.
+    probe_backoff: u8,
 }
 
 impl Legacy2gRateControl {
@@ -1722,6 +1725,7 @@ impl Legacy2gRateControl {
     const ORDER: [u8; 12] = [0, 1, 2, 4, 5, 3, 6, 7, 8, 9, 10, 11];
     const STEP_UP_ACKS: u8 = 8;
     const STEP_DOWN_FAILS: u8 = 2;
+    const MAX_PROBE_BACKOFF: u8 = 2;
 
     /// Construct an adaptive controller from a peer's advertised capabilities.
     pub const fn from_capabilities(caps: &LinuxPeerCapabilities) -> Self {
@@ -1748,6 +1752,7 @@ impl Legacy2gRateControl {
             fixed_idx: None,
             success_streak: 0,
             fail_streak: 0,
+            probe_backoff: 0,
         }
     }
 
@@ -1759,6 +1764,7 @@ impl Legacy2gRateControl {
             fixed_idx: None,
             success_streak: 0,
             fail_streak: 0,
+            probe_backoff: 0,
         }
     }
 
@@ -1874,8 +1880,11 @@ impl Legacy2gRateControl {
         if delivered {
             self.fail_streak = 0;
             self.success_streak = self.success_streak.saturating_add(1);
-            if self.success_streak >= Self::STEP_UP_ACKS {
+            let step_up_thresh =
+                Self::STEP_UP_ACKS << self.probe_backoff.min(Self::MAX_PROBE_BACKOFF);
+            if self.success_streak >= step_up_thresh {
                 self.success_streak = 0;
+                self.probe_backoff = 0;
                 let mut pos = Self::order_pos(self.current_idx) + 1;
                 while pos < Self::ORDER.len() {
                     let cand = Self::ORDER[pos];
@@ -1891,6 +1900,10 @@ impl Legacy2gRateControl {
             self.fail_streak = self.fail_streak.saturating_add(1);
             if self.fail_streak >= Self::STEP_DOWN_FAILS {
                 self.fail_streak = 0;
+                self.probe_backoff = self
+                    .probe_backoff
+                    .saturating_add(1)
+                    .min(Self::MAX_PROBE_BACKOFF);
                 let mut pos = Self::order_pos(self.current_idx);
                 while pos > 0 {
                     pos -= 1;
@@ -2744,11 +2757,13 @@ pub struct Adaptive2gRateControl {
     success_streak: u8,
     fail_streak: u8,
     eapol_fail_streak: u8,
+    probe_backoff: u8,
 }
 
 impl Adaptive2gRateControl {
     const STEP_UP_ACKS: u8 = 8;
     const STEP_DOWN_FAILS: u8 = 2;
+    const MAX_PROBE_BACKOFF: u8 = 2;
     const HT_CAP_LDPC_BIT: u32 = 1 << 0;
     const HT_CAP_SGI20_BIT: u32 = 1 << 5;
     /// Linux `WMI_HOST_RC_SGI_FLAG (0x04)` set in `peer_rate_caps` under default GI (`mac.c:2026-2033`).
@@ -2865,6 +2880,7 @@ impl Adaptive2gRateControl {
             success_streak: 0,
             fail_streak: 0,
             eapol_fail_streak: 0,
+            probe_backoff: 0,
         }
     }
 
@@ -2897,6 +2913,7 @@ impl Adaptive2gRateControl {
             success_streak: 0,
             fail_streak: 0,
             eapol_fail_streak: 0,
+            probe_backoff: 0,
         }
     }
 
@@ -3282,8 +3299,11 @@ impl Adaptive2gRateControl {
         if acked {
             self.fail_streak = 0;
             self.success_streak = self.success_streak.saturating_add(1);
-            if self.success_streak >= Self::STEP_UP_ACKS {
+            let step_up_thresh =
+                Self::STEP_UP_ACKS << self.probe_backoff.min(Self::MAX_PROBE_BACKOFF);
+            if self.success_streak >= step_up_thresh {
                 self.success_streak = 0;
+                self.probe_backoff = 0;
                 // If HE20 is enabled and HT20 is thriving (>= MCS 5), probe back into HE20 SU.
                 if self.he_enabled && self.he_supported && self.current_mcs >= 5 {
                     self.in_he = true;
@@ -3317,6 +3337,10 @@ impl Adaptive2gRateControl {
             self.fail_streak = self.fail_streak.saturating_add(1);
             if self.fail_streak >= Self::STEP_DOWN_FAILS {
                 self.fail_streak = 0;
+                self.probe_backoff = self
+                    .probe_backoff
+                    .saturating_add(1)
+                    .min(Self::MAX_PROBE_BACKOFF);
                 // Step 1: Drop SGI -> LGI before sacrificing MCS.
                 if self.active_sgi {
                     self.active_sgi = false;
@@ -3343,6 +3367,8 @@ impl Adaptive2gRateControl {
                 }
                 // Step 4: Clean fallback to legacy 11g OFDM (12M/6M) -> 11b CCK.
                 self.in_ht = false;
+                self.probe_backoff = 0;
+                self.legacy.probe_backoff = 0;
                 self.legacy.current_idx =
                     if (self.legacy.supported_mask & LEGACY_2G_RATE_OFDM_MASK) != 0 {
                         4 // 6 Mbps OFDM

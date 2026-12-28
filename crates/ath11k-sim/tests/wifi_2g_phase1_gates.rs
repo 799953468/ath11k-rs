@@ -585,7 +585,12 @@ fn wifi_2g_data_plane_e2e_tcl2fw_ap_tx_hwsch_fw2wbm_eapol_ccmp_gcmp_and_ps() {
     assert_eq!(bus.drain_hwsch_kicks().len(), 1);
     assert!(ap_rings.finish(&mut bus, true, sta_peer.sw_peer_id));
     assert_eq!(bus.ddr_read_u32(FW_RELEASE_BASE + 4), eapol_exit.words[1]);
-    assert_eq!(bus.ddr_read_u32(FW_RELEASE_BASE + 8), 3); // FW delivered OK
+    assert_eq!(bus.ddr_read_u32(FW_RELEASE_BASE + 8), 0); // TQM rel_src=0, FRAME_ACKED=0
+    assert_eq!(bus.ddr_read_u32(FW_RELEASE_BASE + 16), (1 << 9) | (1 << 10)); // FIRST|LAST_MSDU
+    assert_eq!(
+        bus.ddr_read_u32(FW_RELEASE_BASE + 28),
+        u32::from(sta_peer.sw_peer_id)
+    ); // info3: peer_id | (tid=0 << 16)
 
     // 2. Ordinary IPv4/UDP traffic MUST fail before PTK + AUTHORIZE, then succeed under both
     //    WPA2 CCMP-128 and WPA3 GCMP-256 (with partial IP/UDP checksum completion before crypto).

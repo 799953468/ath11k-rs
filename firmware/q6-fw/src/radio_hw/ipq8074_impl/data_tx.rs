@@ -793,7 +793,7 @@ impl State {
         self.cancel(index);
     }
 
-    fn cancel(&mut self, index: usize) {
+    pub(super) fn cancel(&mut self, index: usize) {
         match self.transfer {
             Transfer::Scheduled {
                 mac_idx,

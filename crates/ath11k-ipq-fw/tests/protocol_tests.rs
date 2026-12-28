@@ -1606,3 +1606,75 @@ fn linux_htt_ppdu_stats_cfg_4byte_wire_parser() {
     assert!(parse_linux_ppdu_stats_cfg(&[0x11, 0x02, 0x4d]).is_none());
     assert!(parse_linux_ppdu_stats_cfg(&[0x0b, 0x02, 0x4d, 0x0e]).is_none());
 }
+
+#[test]
+fn linux_htt_ext_stats_cfg_and_conf_match_dp_h_wire_layout() {
+    use ath11k_ipq_fw::htt::{
+        encode_ext_stats_conf, parse_linux_ext_stats_cfg, HTT_T2H_EXT_STATS_INFO1_DONE,
+    };
+
+    // Exact 32-byte Linux `struct htt_ext_stats_cfg_cmd`:
+    // +0=hdr (0x10, pdev_mask=0x02, stats_type=1), +4..+20=cfg_param0..3,
+    // +20=reserved, +24=cookie_lsb (pdev_id=2), +28=cookie_msb (HTT_STATS_MAGIC_VALUE=0x9a11).
+    let mut req = [0u8; 32];
+    req[0] = 0x10;
+    req[1] = 0x02;
+    req[2] = 0x01;
+    req[24..28].copy_from_slice(&0x0000_0002u32.to_le_bytes());
+    req[28..32].copy_from_slice(&0x0000_9a11u32.to_le_bytes());
+
+    let parsed = parse_linux_ext_stats_cfg(&req).expect("32-byte ext_stats_cfg");
+    assert_eq!(parsed.pdev_mask, 0x02);
+    assert_eq!(parsed.stats_type, 0x01);
+    assert_eq!(parsed.cookie_lsb, 2);
+    assert_eq!(parsed.cookie_msb, 0x9a11);
+
+    // Reject truncated (< 32 B) or wrong msg_type (e.g. old 0x0d).
+    assert!(parse_linux_ext_stats_cfg(&req[..28]).is_none());
+    let mut bad_type = req;
+    bad_type[0] = 0x0d;
+    assert!(parse_linux_ext_stats_cfg(&bad_type).is_none());
+
+    // Exact 16-byte Linux `struct ath11k_htt_extd_stats_msg`:
+    // +0=0x1c, +4=cookie_lsb, +8=cookie_msb, +12=BIT(11) (DONE) | (0 << 16) (LENGTH=0).
+    let conf = encode_ext_stats_conf(parsed.cookie_lsb, parsed.cookie_msb);
+    assert_eq!(u32::from_le_bytes(conf[0..4].try_into().unwrap()), 0x1c);
+    assert_eq!(u32::from_le_bytes(conf[4..8].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(conf[8..12].try_into().unwrap()), 0x9a11);
+    let info1 = u32::from_le_bytes(conf[12..16].try_into().unwrap());
+    assert_eq!(info1, HTT_T2H_EXT_STATS_INFO1_DONE);
+    assert_eq!(info1 & (1 << 11), 1 << 11);
+    assert_eq!(info1 >> 16, 0); // length = 0
+}
+
+#[test]
+fn adaptive_2g_rate_control_probe_backoff_damps_sawtooth() {
+    use ath11k_ipq_fw::wmi::{
+        linux_peer_flags, Adaptive2gRateControl, LinuxPeerCapabilities, LEGACY_2G_RATE_OFDM_MASK,
+    };
+
+    let mut caps = LinuxPeerCapabilities::empty();
+    caps.flags = linux_peer_flags::HT | linux_peer_flags::QOS;
+    caps.ht_mcs_mask = 0xff;
+    caps.legacy_rates_mask = LEGACY_2G_RATE_OFDM_MASK;
+
+    let mut rc = Adaptive2gRateControl::from_capabilities(&caps);
+    assert_eq!(rc.current_mcs, 4);
+
+    // 2 failures step down MCS 4 -> 3 and raise probe_backoff 0 -> 1 (16 ACKs required to re-probe).
+    rc.on_tx_result(false);
+    rc.on_tx_result(false);
+    assert_eq!(rc.current_mcs, 3);
+    for _ in 0..15 {
+        rc.on_tx_result(true);
+    }
+    assert_eq!(
+        rc.current_mcs, 3,
+        "must hold MCS 3 across 15 ACKs after step-down"
+    );
+    rc.on_tx_result(true);
+    assert_eq!(
+        rc.current_mcs, 4,
+        "16th ACK re-probes MCS 4 and resets backoff"
+    );
+}

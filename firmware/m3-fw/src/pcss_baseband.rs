@@ -4484,15 +4484,8 @@ unsafe fn handle_ofdm_sig_decoded() {
             robe_c0_sig >> 16,
         );
 
-        // Program 52-tone HT20 DEMFRONT data bank (`m3_fw.elf 0x19fdc`: start sc -28 = 0xFFE4).
-        let tones = addr_of_mut!((*ofdm).demf_tones[2]);
-        write_volatile(addr_of_mut!((*tones)[1]), 0);
-        write_volatile(addr_of_mut!((*tones)[6]), 0x0104_0034);
-        write_volatile(addr_of_mut!((*tones)[10]), 0x0302);
-        write_volatile(addr_of_mut!((*tones)[16]), (3 - ht.mod_idx) << 8);
-        write_volatile(addr_of_mut!((*tones)[20]), 0x0005_FFE4);
-        write_volatile(addr_of_mut!((*tones)[21]), 0xFFF8_0011);
-        write_volatile(addr_of_mut!((*tones)[37]), 0x0000_0034);
+        // `demf_tones[2]` is programmed for 52-tone HT-DATA at `sym == 6` (strictly AFTER
+        // `sym == 5` finishes 56-tone `HT-LTF1` channel estimation so `HT-LTF1` is never clobbered).
 
         // Program ROBE4 + 0x4068..+0x407C for 52-tone HT20 payload (`0x41420..0x4146c`, `0x2e590`).
         write_volatile(
@@ -4525,8 +4518,8 @@ unsafe fn handle_ofdm_sig_decoded() {
             ht_raw_bits
         };
         write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[4]), ht_robe4_bits);
-        // Stock `0x2e5a2` only clears `w[5][15:0]`, preserving `w[5][23:16] = 0x18`.
-        write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[5]), 0x0018_0000);
+        // Exact stock `0x3f054` (`[r4, #0x486e] = 0x34`): 52-tone HT20 data uses `0x0034_0000`.
+        write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[5]), 0x0034_0000);
         let ppdu_id = read_volatile(addr_of_mut!((*ofdm).ppdu_id)) & 0xFFFF;
         write_volatile(
             addr_of_mut!((*ofdm).rssi_tlv[1]),
@@ -4607,12 +4600,18 @@ unsafe fn handle_ofdm_sig_decoded() {
     write_volatile(addr_of_mut!((*ofdm).last_lsig), lsig);
     write_volatile(addr_of_mut!((*ofdm).last_psdu_len), psdu_len);
 
-    // Keep 2.4 GHz on the proven stall-free legacy OFDM path (`0.5tx227` zero-freeze) until
-    // `HT-STF`/`HT-LTF1` DEMFRONT banks are implemented: enabling 52-tone `expecting_ht_sig`
-    // without `HT-LTF1` channel estimation latched `DEMFRONT 0x180` and froze RX in `0.5tx228`/`229`.
-    let maybe_ht = false;
-    write_volatile(addr_of_mut!((*ofdm).ht_stage), 0);
-    write_volatile(addr_of_mut!((*ofdm).sig_parsed), 1);
+    // Exact stock `m3_fw.elf 0x481d8` + `0x3e644`: 2.4 GHz 6 Mbps frames with `len >= 15` and
+    // `len % 3 == 0` may be 802.11n mixed-mode HT20 PPDUs; defer AMPI headers across sym 3
+    // (`HT-SIG1` Q-BPSK check) and decode 48-bit `HT-SIG1+2` when `DEMF bit[4]` fires.
+    let maybe_ht = !is_5g && (lsig & 0x0f) == 0x0b && psdu_len >= 15 && (psdu_len % 3) == 0;
+    if maybe_ht {
+        write_volatile(addr_of_mut!((*ofdm).ht_stage), 1);
+        write_volatile(addr_of_mut!((*ofdm).sig_parsed), 0);
+        write_volatile(addr_of_mut!((*ofdm).deferred_dur_us), dur_us);
+    } else {
+        write_volatile(addr_of_mut!((*ofdm).ht_stage), 0);
+        write_volatile(addr_of_mut!((*ofdm).sig_parsed), 1);
+    }
 
     // `0.5tx197`/`0.5tx228` `ROBE4` 128-bit flush-boundary fix: whenever `(psdu_len << 3) + 16`
     // is a multiple of 128 (`14, 30, 46, 142, ...`), add `+8` when `raw_bits + 14 <= air_bits`
@@ -4644,9 +4643,16 @@ unsafe fn handle_ofdm_sig_decoded() {
             addr_of_mut!((*ofdm).robe4_cfg_words[2]),
             (bits << 16) | (code << 8) | 3,
         );
-        // Stock `m3_fw.elf 0x48182 -> 0x42eb8 -> 0x3e79c`: program `demf_tones[2]` &
-        // `demf_ctrl[3/4]` from the REAL validated `lsig` strictly BEFORE `DMAC2 ch 0/2` fires!
+        // Stock `m3_fw.elf 0x48182 -> 0x42eb8 -> 0x3e644/0x3e79c`: program `demf_tones[2]` &
+        // `demf_ctrl[3]` from the REAL validated `lsig` strictly BEFORE `DMAC2 ch 0/2` fires!
         prepare_legacy_data(ofdm);
+        if maybe_ht {
+            // Exact stock `0x3e6ce`/`0x3e6ee`: tag sym 3 as `0x07` (`HT-SIG1`/legacy 6M sym 1)
+            // with `0x240 = 0x0101` so Q-BPSK hardware detection (`DEMF bit[4]`) arms cleanly.
+            let ctrl3 = addr_of_mut!((*ofdm).demf_ctrl[3]);
+            write_volatile(addr_of_mut!((*ctrl3)[(0x23c - 0x178) / 4]), 7);
+            write_volatile(addr_of_mut!((*ctrl3)[(0x240 - 0x178) / 4]), 0x101);
+        }
     }
     // Stock `0x48528..0x48534` writes `robe4_bits` to `w[4]` and clears `w[5][15:0]`,
     // preserving `w[5][23:16] = 0x18`.
@@ -4737,7 +4743,7 @@ unsafe fn handle_ofdm_sig_decoded() {
         publish_cck_xray(true);
     }
     // Keep `Robe_IrqHandler` size mod-4 aligned with proven `0.5tx218` vector table.
-    core::arch::asm!("nop", options(nomem, nostack, preserves_flags));
+    core::arch::asm!("nop", "nop", options(nomem, nostack, preserves_flags));
 }
 
 /// Instant, zero-spin check whether `ROBE` has completed CRC32 for the active MPDU(s).
@@ -4754,8 +4760,8 @@ unsafe fn legacy_data_done_now(ofdm: *mut OfdmRxEngine) -> bool {
 #[cfg(feature = "cck_rx")]
 unsafe fn legacy_data_done(ofdm: *mut OfdmRxEngine) -> bool {
     let start = read_mmio(PHYRF_TS_5C10);
-    // Bounded drain used strictly at `sym >= last_sym` (`2.4 us` @ 480 MHz); bail immediately if
-    // a priority-0x00 TX ISR preempted us and gated `RXTD` so we never spin during active TX.
+    // Bounded drain used strictly at `sym >= last_sym` (`2.4 us` @ 480 MHz, proven `TXPCU = 0`
+    // in `0.5tx236`); bail immediately if a priority-0x00 TX ISR preempted us and gated `RXTD`.
     const CRC_DRAIN_TICKS: u32 = 0x480;
     for _ in 0..100 {
         if is_rxtd_gated_for_tx() {
@@ -5441,15 +5447,20 @@ pub fn arm_cck_rx_after_vdev_up(chan_num: u32) {
         // Prepare RXTD timing and the DEMFRONT/ROBE descriptor rings.
         arm_ofdm_rx_dmac2_dmac3(chan_num, is_5g);
         // Unmask `RXTD_IRQ_MASK`: bits `1` (IRQ 25 abort), `3` (IRQ 27 OFDM detect), and `11`
-        // (IRQ 35 pkt start) on both bands, plus bit `8` (IRQ 32 CCK word) strictly on 2.4 GHz!
-        // Defer the bit 4 DMA trigger until the preamble handler has armed the transfer.
+        // (IRQ 35 pkt start) on both bands, plus bit `4` (`SYM_EVENT`, stock `0x4a380` `bic #0x10`
+        // — masking bit 4 to `0x41` caused the 8-for-8 ~25s RX freeze!) and bit `8` (IRQ 32 CCK
+        // word) strictly on 2.4 GHz!
         let irq_m = read_mmio(RXTD_IRQ_MASK);
         let unmask_bits = if is_2g {
-            0x0000_090Au32
+            0x0000_091Au32
         } else {
             0x0000_080Au32
         };
-        let canonical_rxtd_mask = (irq_m | 0x0000_0010u32) & !unmask_bits;
+        let canonical_rxtd_mask = if is_2g {
+            irq_m & !unmask_bits
+        } else {
+            (irq_m | 0x0000_0010u32) & !unmask_bits
+        };
         #[cfg(feature = "ota_tx_1chain")]
         {
             let tx = OTA_TX_ENGINE.as_ptr();
@@ -6206,8 +6217,13 @@ fn handle_mactx_phy_on(coupled_secondary: bool) {
 
         write_mmio(RXTD_CCA_WINDOW_CFG, cca_win);
         let irq_m = read_mmio(RXTD_IRQ_MASK);
-        // Keep `RXTD bit[4]` (`0x0010` = `IRQ 28` HW-DMA trigger) masked (`0.4rx17`/`0.4rx18`).
-        write_mmio(RXTD_IRQ_MASK, irq_m | 0x0000_0010u32);
+        // Stock `0x4a380` (`bic r2, r2, #0x10`): clear `RXTD bit[4]` (`0x40`) on 2.4 GHz so
+        // `RXTD_SYM_EVENT` never latches masked (`0x41`); keep 5 GHz coupled mask untouched.
+        if is_2g {
+            write_mmio(RXTD_IRQ_MASK, irq_m & !0x0000_0010u32);
+        } else {
+            write_mmio(RXTD_IRQ_MASK, irq_m | 0x0000_0010u32);
+        }
         write_mmio(RXTD_AGC_STATE_CLR2, 0);
         write_mmio(RXTD_AGC_STATE_CLR0, 0);
         write_mmio(RXTD_AGC_STATE_CLR1, 0);
@@ -7118,7 +7134,7 @@ pub fn note_main_loop_progress() {
                     }
                     if read_volatile(addr_of_mut!((*tx).has_canonical_rxtd_mask)) != 0 {
                         let canon = read_volatile(addr_of_mut!((*tx).canonical_rxtd_irq_mask));
-                        if (read_mmio(RXTD_IRQ_MASK) & 0x090A) != (canon & 0x090A) {
+                        if (read_mmio(RXTD_IRQ_MASK) & 0x091A) != (canon & 0x091A) {
                             write_mmio(RXTD_IRQ_MASK, canon);
                         }
                     }
@@ -7275,6 +7291,16 @@ unsafe fn prepare_ofdm_training(ofdm: *mut OfdmRxEngine, coupled: bool) {
         write_volatile(addr_of_mut!((*ctrl3)[(0x23c - 0x178) / 4]), 6);
         write_volatile(addr_of_mut!((*ctrl3)[(0x240 - 0x178) / 4]), 0x100);
         write_volatile(addr_of_mut!((*ctrl3)[(0x244 - 0x178) / 4]), 0x0030_0000);
+        // Restore `demf_ctrl[4]` strictly if a prior PPDU entered HT20 (`deferred_lut_idx != 0`),
+        // keeping legacy OFDM 100% untouched.
+        if read_volatile(addr_of_mut!((*ofdm).deferred_lut_idx)) != 0 {
+            write_volatile(addr_of_mut!((*ofdm).deferred_lut_idx), 0);
+            let ctrl4 = addr_of_mut!((*ofdm).demf_ctrl[4]);
+            write_volatile(addr_of_mut!((*ctrl4)[(0x238 - 0x178) / 4]), 0x0604_0000);
+            write_volatile(addr_of_mut!((*ctrl4)[(0x23c - 0x178) / 4]), 6);
+            let w248 = read_volatile(addr_of_mut!((*ctrl4)[(0x248 - 0x178) / 4]));
+            write_volatile(addr_of_mut!((*ctrl4)[(0x248 - 0x178) / 4]), w248 & !0xff00);
+        }
     }
     write_volatile(addr_of_mut!((*ofdm).sym_at_sig), 0);
     write_volatile(addr_of_mut!((*ofdm).pkt_end_sent), 0);
@@ -7929,6 +7955,58 @@ pub fn handle_txtd_irq(irq_num: u32) {
     set_active_irq_dbg(0x0000_FFFF);
 }
 
+/// Advance 2.4 GHz 802.11n HT20 DEMFRONT stages (`sym == 4` `HT-STF`, `sym == 5` 56-tone
+/// `HT-LTF1`, `sym == 6` 52-tone `HT-DATA`) out-of-line so `DemFront_IrqHandler` stays compact
+/// and 2-byte aligned (`0x0a2e`). Returns `true` if `DEMFRONT` commit should be deferred (aborted).
+#[cfg(feature = "cck_rx")]
+#[inline(never)]
+unsafe fn apply_ht20_demf_stage(ofdm: *mut OfdmRxEngine, sym: u32) -> bool {
+    let ht_stage = read_volatile(addr_of_mut!((*ofdm).ht_stage));
+    if ht_stage == 0 {
+        return false;
+    }
+    let ctrl4 = addr_of_mut!((*ofdm).demf_ctrl[4]);
+    let tones = addr_of_mut!((*ofdm).demf_tones[2]);
+    if sym == 4 {
+        // Stock `0x3f338` + `0x3e974`: `HT-STF` blank/AGC symbol (clears Q-BPSK bit[0] & `0x248`).
+        write_volatile(addr_of_mut!((*ctrl4)[(0x238 - 0x178) / 4]), 0x0904_0000);
+        write_volatile(addr_of_mut!((*ctrl4)[(0x23c - 0x178) / 4]), 0x09);
+        let w248 = read_volatile(addr_of_mut!((*ctrl4)[(0x248 - 0x178) / 4]));
+        write_volatile(addr_of_mut!((*ctrl4)[(0x248 - 0x178) / 4]), w248 & !0xff00);
+        write_volatile(addr_of_mut!((*tones)[1]), 0);
+        write_volatile(addr_of_mut!((*tones)[10]), 1);
+    } else if sym == 5 {
+        // Stock `0x42444`: 56-tone `HT-LTF1` channel estimation (-28..+28).
+        write_volatile(addr_of_mut!((*ctrl4)[(0x238 - 0x178) / 4]), 0x0b04_0000);
+        write_volatile(addr_of_mut!((*ctrl4)[(0x23c - 0x178) / 4]), 0x0b);
+        write_volatile(addr_of_mut!((*tones)[6]), 0x0100_0038);
+        write_volatile(addr_of_mut!((*tones)[10]), 0x010c);
+        write_volatile(addr_of_mut!((*tones)[20]), 0x0000_ffe4);
+        write_volatile(addr_of_mut!((*tones)[21]), 0);
+        write_volatile(addr_of_mut!((*tones)[37]), 0);
+    } else if sym == 6 {
+        if ht_stage == 3 {
+            // Stock `0x3efe0` + RODATA `0x19fdc`: 52-tone `HT-DATA`
+            // (`tones[16] = mod_idx << 8`, verified stock `0x435ba`).
+            let mcs = read_volatile(addr_of_mut!((*ofdm).ht_mcs));
+            let mod_idx: u32 = ((mcs + 1) >> 1).min(3);
+            write_volatile(addr_of_mut!((*ctrl4)[(0x238 - 0x178) / 4]), 0x1d04_0000);
+            write_volatile(addr_of_mut!((*ctrl4)[(0x23c - 0x178) / 4]), 0x1d);
+            write_volatile(addr_of_mut!((*tones)[1]), 0);
+            write_volatile(addr_of_mut!((*tones)[6]), 0x0104_0034);
+            write_volatile(addr_of_mut!((*tones)[10]), 0x0302);
+            write_volatile(addr_of_mut!((*tones)[16]), mod_idx << 8);
+            write_volatile(addr_of_mut!((*tones)[20]), 0x0005_ffe4);
+            write_volatile(addr_of_mut!((*tones)[21]), 0xfff8_0011);
+            write_volatile(addr_of_mut!((*tones)[37]), 0x0000_0034);
+        } else {
+            finish_ofdm_ppdu(true, 0);
+            return true;
+        }
+    }
+    false
+}
+
 /// Handle `DEMFRONT` external IRQs (`56..=71`, `169..=176`).
 ///
 /// W1C-clears `DEMFRONT_IRQ_STATUS` (`0x0013_0018`, matching `m3_fw.elf 0x30532`), mirrors
@@ -8123,8 +8201,28 @@ pub fn handle_demfront_irq(irq_num: u32) {
                                         write_mmio(DEMFRONT_IRQ_STATUS, 0x10);
                                         // 802.11n mixed-mode HT-SIG1 confirmed; decode 48-bit HT-SIG1+2.
                                         write_volatile(addr_of_mut!((*ofdm).ht_stage), 2);
+                                        write_volatile(addr_of_mut!((*ofdm).deferred_lut_idx), 1);
                                         write_volatile(addr_of_mut!((*ofdm).robe_ready), 0);
                                         write_volatile(addr_of_mut!((*ofdm).payload_queued), 0);
+                                        let ctrl4 = addr_of_mut!((*ofdm).demf_ctrl[4]);
+                                        // Exact stock `0x2abe4`/`0x2ac14`/`0x3e91e`/`0x3f114`:
+                                        // set `0x238[7:0] = 1` (Q-BPSK 90° de-rotation for HT-SIG2!)
+                                        // and `0x248[15:8] = 1` (`[0x10e1] = 1`).
+                                        write_volatile(
+                                            addr_of_mut!((*ctrl4)[(0x238 - 0x178) / 4]),
+                                            0x0804_0001,
+                                        );
+                                        write_volatile(
+                                            addr_of_mut!((*ctrl4)[(0x23c - 0x178) / 4]),
+                                            0x2f,
+                                        );
+                                        let w248 = read_volatile(addr_of_mut!(
+                                            (*ctrl4)[(0x248 - 0x178) / 4]
+                                        ));
+                                        write_volatile(
+                                            addr_of_mut!((*ctrl4)[(0x248 - 0x178) / 4]),
+                                            (w248 & !0xff00) | 0x0100,
+                                        );
                                         write_volatile(
                                             addr_of_mut!((*ofdm).robe4_cfg_words[0]),
                                             0x0000_0030,
@@ -8140,10 +8238,10 @@ pub fn handle_demfront_irq(irq_num: u32) {
                                         write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[4]), 0);
                                         write_volatile(
                                             addr_of_mut!((*ofdm).robe4_cfg_words[5]),
-                                            0x0030_0000,
+                                            0x0018_0000,
                                         );
-                                        write_mmio(ROBE4_SIG_CTRL_4020, 1);
                                         dmac_trigger_channel(PCSS_DMAC3_BASE, 0);
+                                        dmac_wait_channel_idle(PCSS_DMAC3_BASE, 0);
                                     } else {
                                         // Plain 6 Mbps legacy OFDM (e.g. 30-byte Auth Req):
                                         // `ROBE4` payload was deferred across sym-3 (`0x481d8`), so
@@ -8168,9 +8266,11 @@ pub fn handle_demfront_irq(irq_num: u32) {
                                     write_volatile(addr_of_mut!((*ofdm).demf_tones[2][1]), 0);
                                     write_volatile(addr_of_mut!((*ofdm).demf_tones[2][10]), 0x0302);
                                 }
-                                // Keep `DemFront_IrqHandler` size mod-4 aligned with `0.5tx218`.
-                                core::arch::asm!("nop", options(nomem, nostack, preserves_flags));
+                            } else if sym <= 6 {
+                                defer_demf_commit = apply_ht20_demf_stage(ofdm, sym);
                             }
+                            // Keep `DemFront_IrqHandler` size mod-4 aligned with `0.5tx218`.
+                            core::arch::asm!("nop", options(nomem, nostack, preserves_flags));
                         }
                         // The first completion schedules L-SIG. On 2.4 GHz `sym == 2`, when
                         // `IRQ 178` has not yet arrived (`defer_demf_commit`), leave `DEMFRONT`

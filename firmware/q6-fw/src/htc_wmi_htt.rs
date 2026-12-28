@@ -24,8 +24,8 @@
 use core::cell::UnsafeCell;
 
 use ath11k_ipq_fw::htt::{
-    encode_ppdu_stats_heartbeat, encode_ppdu_stats_ind, parse_linux_ppdu_stats_cfg,
-    HTT_PPDU_STATS_IND_TOTAL_LEN,
+    encode_ext_stats_conf, encode_ppdu_stats_heartbeat, encode_ppdu_stats_ind,
+    parse_linux_ext_stats_cfg, parse_linux_ppdu_stats_cfg, HTT_PPDU_STATS_IND_TOTAL_LEN,
 };
 use ath11k_ipq_fw::wmi::{
     linux_peer_param, linux_stats_id, linux_vdev_param, parse_linux_pdev_set_param,
@@ -165,10 +165,9 @@ const WMI_TAG_REG_RULE: u16 = 0x0262;
 const HTT_H2T_MSG_TYPE_VERSION_REQ: u8 = 0x00;
 const HTT_H2T_MSG_TYPE_SRING_SETUP: u8 = 0x0b;
 const HTT_H2T_MSG_TYPE_RX_RING_SELECTION_CFG: u8 = 0x0c;
-const HTT_H2T_MSG_TYPE_EXT_STATS_CFG: u8 = 0x0d;
+const HTT_H2T_MSG_TYPE_EXT_STATS_CFG: u8 = 0x10;
 const HTT_H2T_MSG_TYPE_PPDU_STATS_CFG: u8 = 0x11;
 const HTT_T2H_MSG_TYPE_VERSION_CONF: u32 = 0x0003_0000; // major=3, minor=0, type=0
-const HTT_T2H_MSG_TYPE_EXT_STATS_CONF: u32 = 0x0000_001c;
 
 /// AST search hash advertised in `HTT_T2H_MSG_TYPE_PEER_MAP2` (aligned with `peer::AST_HASH`).
 const PEER_AST_HASH: u16 = 0;
@@ -2735,19 +2734,14 @@ impl HtcWmiHttEngine {
                 radio_hw::on_htt_rx_ring_selection_cfg_raw(payload);
             }
             HTT_H2T_MSG_TYPE_EXT_STATS_CFG => {
-                // Linux `ath11k` debugfs `htt_stats` sends `struct htt_ext_stats_cfg_cmd`
-                // (28 B: `w0=msg_type|pdev_mask`, `w1..w4=cfg_param0..3`, `w5=cookie_lsb`,
-                // `w6=cookie_msb`) and waits 3 s for `HTT_T2H_MSG_TYPE_EXT_STATS_CONF (0x1c)`
-                // with `info1 bit[31] = DONE`. Reply immediately so debugfs never times out.
-                if payload.len() >= 28 {
-                    let cookie_lsb = read_u32_le(payload, 20);
-                    let cookie_msb = read_u32_le(payload, 24);
+                // Linux `ath11k` debugfs `htt_stats` sends 32-byte `struct htt_ext_stats_cfg_cmd`
+                // (`msg_type = 0x10`, `cookie_lsb` at `+24`, `cookie_msb` at `+28`) and waits 3 s
+                // for `HTT_T2H_MSG_TYPE_EXT_STATS_CONF (0x1c)` with `info1 = BIT(11)` (`DONE`).
+                if let Some(cfg) = parse_linux_ext_stats_cfg(payload) {
+                    let body = encode_ext_stats_conf(cfg.cookie_lsb, cfg.cookie_msb);
                     let mut conf = [0u8; HTC_HDR_SIZE + 16];
                     write_htc_hdr(&mut conf, EP_HTT, 16);
-                    write_u32_le(&mut conf, 8, HTT_T2H_MSG_TYPE_EXT_STATS_CONF);
-                    write_u32_le(&mut conf, 12, cookie_lsb);
-                    write_u32_le(&mut conf, 16, cookie_msb);
-                    write_u32_le(&mut conf, 20, 1u32 << 31); // DONE = 1, tlv_len = 0
+                    conf[HTC_HDR_SIZE..].copy_from_slice(&body);
                     let _ = self.send_t2h_with_credits(ce_dma, CE_HTC_HTT_T2H, EP_HTT, &conf);
                 }
             }

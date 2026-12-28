@@ -19,6 +19,7 @@ pub enum HttH2tMsgType {
     VersionReq = 0x00,
     SringSetup = 0x0B,
     RxRingSelectionCfg = 0x0C,
+    ExtStatsCfg = 0x10,
     PpduStatsCfg = 0x11,
 }
 
@@ -28,6 +29,7 @@ impl HttH2tMsgType {
             0x00 => Some(HttH2tMsgType::VersionReq),
             0x0B => Some(HttH2tMsgType::SringSetup),
             0x0C => Some(HttH2tMsgType::RxRingSelectionCfg),
+            0x10 => Some(HttH2tMsgType::ExtStatsCfg),
             0x11 => Some(HttH2tMsgType::PpduStatsCfg),
             _ => None,
         }
@@ -39,6 +41,7 @@ impl HttH2tMsgType {
 #[repr(u8)]
 pub enum HttT2hMsgType {
     VersionConf = 0x00,
+    ExtStatsConf = 0x1C,
     PpduStatsInd = 0x1D,
     PeerMap = 0x1E,
     PeerUnmap = 0x1F,
@@ -48,6 +51,7 @@ impl HttT2hMsgType {
     pub fn from_u8(val: u8) -> Option<Self> {
         match val {
             0x00 => Some(HttT2hMsgType::VersionConf),
+            0x1C => Some(HttT2hMsgType::ExtStatsConf),
             0x1D => Some(HttT2hMsgType::PpduStatsInd),
             0x1E => Some(HttT2hMsgType::PeerMap),
             0x1F => Some(HttT2hMsgType::PeerUnmap),
@@ -272,6 +276,55 @@ pub struct LinuxHttPpduStatsCfg {
     pub tlv_type_mask: u32,
 }
 
+/// Decoded Linux `struct htt_ext_stats_cfg_cmd` (`32` bytes, `drivers/net/wireless/ath/ath11k/dp.h`).
+///
+/// Wire layout:
+/// - `+0..+4`:   `hdr` (`[7:0] = 0x10` `HTT_H2T_MSG_TYPE_EXT_STATS_CFG`, `[15:8] = pdev_mask`,
+///   `[23:16] = stats_type`)
+/// - `+4..+20`:  `cfg_param0..3`
+/// - `+20..+24`: `reserved`
+/// - `+24..+28`: `cookie_lsb`
+/// - `+28..+32`: `cookie_msb`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxHttExtStatsCfg {
+    pub pdev_mask: u8,
+    pub stats_type: u8,
+    pub cookie_lsb: u32,
+    pub cookie_msb: u32,
+}
+
+/// `HTT_T2H_EXT_STATS_INFO1_DONE` (`BIT(11)` in Linux `drivers/net/wireless/ath/ath11k/dp.h`).
+pub const HTT_T2H_EXT_STATS_INFO1_DONE: u32 = 1 << 11;
+
+/// Zero-allocation parser for Linux `HTT_H2T_MSG_TYPE_EXT_STATS_CFG (0x10)` (32-byte wire format).
+pub fn parse_linux_ext_stats_cfg(payload: &[u8]) -> Option<LinuxHttExtStatsCfg> {
+    if payload.len() < 32 || payload[0] != HttH2tMsgType::ExtStatsCfg as u8 {
+        return None;
+    }
+    let cookie_lsb = u32::from_le_bytes([payload[24], payload[25], payload[26], payload[27]]);
+    let cookie_msb = u32::from_le_bytes([payload[28], payload[29], payload[30], payload[31]]);
+    Some(LinuxHttExtStatsCfg {
+        pdev_mask: payload[1],
+        stats_type: payload[2],
+        cookie_lsb,
+        cookie_msb,
+    })
+}
+
+/// Encode a 16-byte `HTT_T2H_MSG_TYPE_EXT_STATS_CONF (0x1C)` completion header matching Linux
+/// `struct ath11k_htt_extd_stats_msg` (`info0 = 0x1c`, `cookie = (cookie_msb<<32)|cookie_lsb`,
+/// `info1 = BIT(11) [DONE] | (0 << 16) [LENGTH]`).
+pub const fn encode_ext_stats_conf(cookie_lsb: u32, cookie_msb: u32) -> [u8; 16] {
+    let b0 = (HttT2hMsgType::ExtStatsConf as u32).to_le_bytes();
+    let b1 = cookie_lsb.to_le_bytes();
+    let b2 = cookie_msb.to_le_bytes();
+    let b3 = HTT_T2H_EXT_STATS_INFO1_DONE.to_le_bytes();
+    [
+        b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3], b2[0], b2[1], b2[2], b2[3], b3[0],
+        b3[1], b3[2], b3[3],
+    ]
+}
+
 /// Zero-allocation parser for Linux `HTT_H2T_MSG_TYPE_PPDU_STATS_CFG (0x11)` (4-byte wire format,
 /// with backward-compatible fallback for 8-byte synthetic test frames).
 pub fn parse_linux_ppdu_stats_cfg(payload: &[u8]) -> Option<LinuxHttPpduStatsCfg> {
@@ -464,6 +517,7 @@ pub enum HttH2tMessage {
     VersionReq,
     SringSetup(HttSringSetupCmd),
     RxRingSelectionCfg(HttRxRingSelectionCfg),
+    ExtStatsCfg(LinuxHttExtStatsCfg),
     PpduStatsCfg(HttPpduStatsCfg),
 }
 
@@ -499,6 +553,15 @@ impl HttH2tMessage {
                 out.extend_from_slice(&cfg.msdu_end_offset.to_le_bytes());
                 out.extend_from_slice(&cfg.rx_pkt_tlv_size.to_le_bytes());
                 out.extend_from_slice(&0u16.to_le_bytes());
+            }
+            HttH2tMessage::ExtStatsCfg(cfg) => {
+                let word0: u32 = u32::from(HttH2tMsgType::ExtStatsCfg as u8)
+                    | (u32::from(cfg.pdev_mask) << 8)
+                    | (u32::from(cfg.stats_type) << 16);
+                out.extend_from_slice(&word0.to_le_bytes());
+                out.extend_from_slice(&[0u8; 20]); // cfg_param0..3 + reserved
+                out.extend_from_slice(&cfg.cookie_lsb.to_le_bytes());
+                out.extend_from_slice(&cfg.cookie_msb.to_le_bytes());
             }
             HttH2tMessage::PpduStatsCfg(cfg) => {
                 let word0: u32 =
@@ -584,6 +647,13 @@ impl HttH2tMessage {
                     msdu_end_offset,
                     rx_pkt_tlv_size,
                 }))
+            }
+            HttH2tMsgType::ExtStatsCfg => {
+                let cfg = parse_linux_ext_stats_cfg(bytes).ok_or(FwError::BufferTooShort {
+                    expected: 32,
+                    actual: bytes.len(),
+                })?;
+                Ok(HttH2tMessage::ExtStatsCfg(cfg))
             }
             HttH2tMsgType::PpduStatsCfg => {
                 if bytes.len() < 8 {
@@ -693,6 +763,9 @@ impl HttEngine {
                 self.rx_ring_filters.insert(cfg.ring_id, cfg);
                 Ok(None)
             }
+            HttH2tMessage::ExtStatsCfg(cfg) => Ok(Some(
+                encode_ext_stats_conf(cfg.cookie_lsb, cfg.cookie_msb).to_vec(),
+            )),
             HttH2tMessage::PpduStatsCfg(cfg) => {
                 self.ppdu_stats_mask
                     .insert(cfg.pdev_mask, cfg.stats_type_mask);

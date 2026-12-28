@@ -304,8 +304,9 @@ fn tcl_to_fw_to_wbm_wraps_with_backpressure_and_one_completion_per_buffer() {
         assert!(rings.finish(&mut io, i % 2 == 0, 7));
         assert!(!rings.finish(&mut io, false, 7));
         assert_eq!(io.read32(release + 4), cookie);
-        assert_eq!(io.read32(release + 8), 3 | ((i % 2) << 9));
-        assert_eq!(io.read32(release + 16), 7 | (1 << 21));
+        assert_eq!(io.read32(release + 8), if i % 2 == 0 { 0 } else { 2 << 13 });
+        assert_eq!(io.read32(release + 16), (1 << 9) | (1 << 10));
+        assert_eq!(io.read32(release + 28), 7 | (4 << 16));
         assert_eq!(io.read32(tcl::TCL2FW.r2_tp_phys()), head);
         assert_eq!(io.read32(wbm::FW2WBM_RELEASE.r2_hp_phys()), next);
     }
@@ -774,9 +775,13 @@ fn ap_tx_rings_peek_batch_and_finish_batch_wrap_selective_ack_and_backpressure()
             + 4 * ((rel_hp_before + i * WBM_RELEASE_DWORDS as u32) % rel_ring_dwords);
         let w1 = bus.read32(base + 4);
         let w2 = bus.read32(base + 8);
+        let w4 = bus.read32(base + 16);
+        let w7 = bus.read32(base + 28);
         assert_eq!(w1, ((100 + i) << 11) | (4 << 8));
         let delivered = (0b010101u8 & (1 << i)) != 0;
-        assert_eq!(w2, 3 | (u32::from(!delivered) << 9));
+        assert_eq!(w2, if delivered { 0 } else { 2 << 13 });
+        assert_eq!(w4, (1 << 9) | (1 << 10));
+        assert_eq!(w7, 7 | (4 << 16));
     }
 
     // While a PS buffered retry is ready, peek_batch must yield 0 so retries stay ordered first.

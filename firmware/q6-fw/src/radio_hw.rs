@@ -1065,6 +1065,26 @@ mod ipq8074_impl {
         pending_mgmt: Option<PendingMgmtTxEntry>,
         #[cfg(feature = "experimental_ota_tx_1chain")]
         queued_mgmt: [Option<StagedMgmtTx>; MGMT_TX_SLOTS_PER_MAC - 1],
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        cca_wdog_last_byte: u8,
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        cca_wdog_last_rx_cnt: u32,
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        cca_wdog_last_q6_rx: u32,
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        cca_wdog_stuck_since_tsf: Option<u32>,
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        cca_wdog_cooldown_until_tsf: Option<u32>,
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        cca_wdog_recoveries: u16,
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        tx_wdog_last_tx_cnt: u32,
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        tx_wdog_stuck_since_tsf: Option<u32>,
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        tx_wdog_cooldown_until_tsf: Option<u32>,
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        tx_wdog_recoveries: u16,
     }
 
     impl MacSafeState {
@@ -1214,6 +1234,42 @@ mod ipq8074_impl {
                 pending_mgmt: None,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 queued_mgmt: [None; MGMT_TX_SLOTS_PER_MAC - 1],
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                cca_wdog_last_byte: 0,
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                cca_wdog_last_rx_cnt: 0,
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                cca_wdog_last_q6_rx: 0,
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                cca_wdog_stuck_since_tsf: None,
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                cca_wdog_cooldown_until_tsf: None,
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                cca_wdog_recoveries: 0,
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                tx_wdog_last_tx_cnt: 0,
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                tx_wdog_stuck_since_tsf: None,
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                tx_wdog_cooldown_until_tsf: None,
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                tx_wdog_recoveries: 0,
+            }
+        }
+
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        fn reset_2g_cca_watchdog(&mut self, clear_count: bool) {
+            self.cca_wdog_last_byte = 0;
+            self.cca_wdog_last_rx_cnt = 0;
+            self.cca_wdog_last_q6_rx = 0;
+            self.cca_wdog_stuck_since_tsf = None;
+            self.cca_wdog_cooldown_until_tsf = None;
+            self.tx_wdog_last_tx_cnt = 0;
+            self.tx_wdog_stuck_since_tsf = None;
+            self.tx_wdog_cooldown_until_tsf = None;
+            if clear_count {
+                self.cca_wdog_recoveries = 0;
+                self.tx_wdog_recoveries = 0;
             }
         }
 
@@ -2133,7 +2189,10 @@ mod ipq8074_impl {
                         ring_id: HWSCH_RING_MGMT,
                         tsf_l32: now_tsf,
                         sw_peer_id: outcome.peer_id,
-                        tid: outcome.tid,
+                        // Linux `ath11k_update_per_peer_tx_stats` skips `succ_pkts`/`succ_bytes`
+                        // whenever `tid >= HTT_PPDU_STATS_NON_QOS_TID (16)`. Always report a valid
+                        // data TID (`0..15`) for unicast data frames (including `NOHT` non-QoS).
+                        tid: if outcome.tid < 16 { outcome.tid } else { 0 },
                         preamble: outcome.preamble,
                         mcs_or_rate_code: outcome.mcs_or_rate_code,
                         nss: 1,
@@ -2604,6 +2663,215 @@ mod ipq8074_impl {
         }
     }
 
+    /// Safety cap on automatic 2.4 GHz TX-fault recoveries per vdev lifecycle so any persistent
+    /// hardware fault falls back to permanent PA-muted disarm (`disarm_single_chain_tx_and_mute_pa`).
+    #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+    const MAX_2G_TX_WDOG_RECOVERIES: u16 = 16;
+
+    /// Cleanly recover a wedged 2.4 GHz `RXTD_LIVE_CCA_STAT` pipeline OR a transient TX/M3 fault
+    /// (`m3_tx bit[31] == 0` / `TXPCU != 0` stalled `>= 500 ms` / expired TX exchange) on `PHYB`
+    /// without wiping active AP beacons, associated peers, CCMP keys, or BA sessions.
+    ///
+    /// Cancels any stuck in-flight TX cleanly with zero cookie/mgmt-desc leaks, then runs the
+    /// proven stall-free `wifi reload` HW resync (`opcode 7` -> PA mute -> `disable_ota_tx` ->
+    /// `opcode 5` -> `MACTX_PHY_OFF -> MACTX_PHY_ON` -> `opcode 4` -> `arm_single_chain_tx`,
+    /// which resets HWSCH rings/pointers + TXPCU + M3 TX/RX), strictly avoiding runtime
+    /// `RXTD_SW_RST_CTRL` pulses.
+    #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+    fn resync_2g_phy_and_tx(io: &mut PhysMmio, is_tx_fault: bool) {
+        const COOLDOWN_US: u32 = 3_000_000;
+        let phy_base = PhyId::PhyB_2g.phys_base();
+
+        // 0. Cancel any stuck in-flight TX transfer with zero host cookie/mgmt-desc leak while
+        //    preserving `bcn_slots`, `queued_mgmt`, `assoc_router`, `PEER_KEYS`, and `tx_ba`.
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        let chan_freq = unsafe {
+            let g = &mut *RADIO_STATE.0.get();
+            g.data_tx.cancel(1);
+            let st = &mut g.macs[1];
+            st.pending_bcn = None;
+            if let Some(entry) = st.pending_mgmt.take() {
+                zero_ddr(mgmt_tlv_paddr(1), HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
+                if entry.age_ticks < MGMT_TX_TIMEOUT_TICKS {
+                    g.complete_mgmt(1, entry.completion, entry.ra_mac, entry.vdev_id, 1);
+                }
+            }
+            g.macs[1].chan_freq_mhz
+        };
+        let chan_num = freq_mhz_to_ieee_channel(chan_freq);
+
+        // 1. Disarm M3 TX (`opcode 7`), mute PA, and disable TXPCU cleanly.
+        let _ = m3_loader::disarm_ota_tx_1chain(phy_base);
+        let mut rf_bus = HexagonPhysicalMmio::new();
+        rf_cal::mute_tx_pa_coupled(&mut rf_bus, PhyId::PhyB_2g, PhyId::PhyB_2g);
+        TxPcuController::new(WmacId::Wmac2).disable_ota_tx(io);
+
+        // 2. Disarm M3 2.4 GHz RX (`opcode 5`), then run clean `MACTX_PHY_OFF -> MACTX_PHY_ON`.
+        let _ = m3_loader::disarm_cck_rx_2g(phy_base);
+        RxPcuController::new(WmacId::Wmac2).restart_pcu_receive(io);
+
+        // 3. Re-arm M3 2.4 GHz RX (`opcode 4`) and 1-chain TX (`arm_single_chain_tx`, which
+        //    fully resets HWSCH Ring 8/9 + Status/Aux ring pointers, TXPCU, and `whal_set_timing`).
+        let rx_st = m3_loader::arm_cck_rx_2g(phy_base, chan_num);
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            let st = &mut (*RADIO_STATE.0.get()).macs[1];
+            st.cck_arm_status = (rx_st & 0x7) as u8;
+            st.cck_armed = rx_st == 1;
+            st.tx_armed = false;
+        }
+        arm_single_chain_tx(io, 1, PhyId::PhyB_2g);
+
+        // 4. Refresh baseline counters and enforce >= 3 s post-recovery cooldown.
+        let hwsch = HwschController::new(WmacId::Wmac2);
+        let after_tsf = hwsch.read_tsf1_lo(io);
+        let after_rx =
+            io.read32(WmacId::Wmac2.phys_base() + RxPcuController::WMAC_MIB_RX_FRAME_CNT_TRUE_OFF);
+        let after_hb = rf_bus.read32(phy_base + 0x09b4);
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe {
+            let st = &mut (*RADIO_STATE.0.get()).macs[1];
+            st.cca_wdog_last_byte = ((after_hb >> 16) & 0xff) as u8;
+            st.cca_wdog_last_rx_cnt = after_rx;
+            st.cca_wdog_last_q6_rx = st.rx_pkts;
+            st.cca_wdog_stuck_since_tsf = None;
+            st.cca_wdog_cooldown_until_tsf = Some(after_tsf.wrapping_add(COOLDOWN_US));
+            st.tx_wdog_last_tx_cnt = st.ring9_fes_end_count.wrapping_add(st.bcn_tx_ok);
+            st.tx_wdog_stuck_since_tsf = None;
+            if is_tx_fault {
+                st.tx_wdog_cooldown_until_tsf = Some(after_tsf.wrapping_add(COOLDOWN_US));
+                st.tx_wdog_recoveries = st.tx_wdog_recoveries.saturating_add(1);
+            } else {
+                st.cca_wdog_recoveries = st.cca_wdog_recoveries.saturating_add(1);
+            }
+        }
+    }
+
+    /// Attempt a bounded auto-recovery for a 2.4 GHz M3 TX-disarm (`m3_tx bit[31] == 0`) or
+    /// expired TX exchange. Enforces `>= 3 s` cooldown and `<= 16` recoveries so any persistent
+    /// hardware fault falls back to permanent PA-muted disarm (`disarm_single_chain_tx_and_mute_pa`).
+    #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+    fn try_recover_2g_tx_fault(io: &mut PhysMmio) -> bool {
+        let now_tsf = HwschController::new(WmacId::Wmac2).read_tsf1_lo(io);
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution. Release borrow before recovery!
+        let allowed = unsafe {
+            let st = &mut (*RADIO_STATE.0.get()).macs[1];
+            if !st.vdev_up || !st.rx_armed || st.tx_wdog_recoveries >= MAX_2G_TX_WDOG_RECOVERIES {
+                false
+            } else if let Some(until) = st.tx_wdog_cooldown_until_tsf {
+                if now_tsf.wrapping_sub(until) >= 0x8000_0000 {
+                    false
+                } else {
+                    st.tx_wdog_cooldown_until_tsf = None;
+                    true
+                }
+            } else {
+                true
+            }
+        };
+        if !allowed {
+            return false;
+        }
+        resync_2g_phy_and_tx(io, true);
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        unsafe { (*RADIO_STATE.0.get()).macs[1].tx_armed }
+    }
+
+    /// 2.4 GHz combined RX (`RXTD_LIVE_CCA`) & TX (`TXPCU != 0` stalled) watchdog:
+    /// 1. If `TXPCU` (`WMAC2 + 0x11014`) stays non-zero with zero FES/beacon progress for
+    ///    `>= 500 ms` while `vdev_up && tx_armed`, run `try_recover_2g_tx_fault()`.
+    /// 2. If `PHYB` PDMEM `+0x09B4` `live_cca_hi` (`RXTD_LIVE_CCA_STAT[31:24]`) stays bit-for-bit
+    ///    identical AND both `WMAC2` true RX frame counter (`+0x0c150`) and Q6 RX count stay flat
+    ///    for `>= 1.5 s` while TX is completely idle, run `resync_2g_phy_and_tx(io, false)`.
+    #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+    fn poll_2g_cca_watchdog(io: &mut PhysMmio) {
+        const CCA_STUCK_TIMEOUT_US: u32 = 1_500_000;
+        const TXPCU_STUCK_TIMEOUT_US: u32 = 500_000;
+        let hwsch = HwschController::new(WmacId::Wmac2);
+        let now_tsf = hwsch.read_tsf1_lo(io);
+        let txpcu_state = io.read32(WmacId::Wmac2.phys_base() + 0x11014);
+        let rf_bus = HexagonPhysicalMmio::new();
+        let hb = rf_bus.read32(PhyId::PhyB_2g.phys_base() + 0x09b4);
+        let rx_cnt =
+            io.read32(WmacId::Wmac2.phys_base() + RxPcuController::WMAC_MIB_RX_FRAME_CNT_TRUE_OFF);
+
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution. Release borrow before recovery!
+        let (recover_tx_stall, recover_cca) = unsafe {
+            let g = &mut *RADIO_STATE.0.get();
+            let data_scheduled = g.data_tx.scheduled(1);
+            let st = &mut g.macs[1];
+            if !st.vdev_up || !st.rx_armed || !st.tx_armed {
+                (false, false)
+            } else {
+                // 1. Check `TXPCU != 0` stalled >= 500 ms with zero TX completion progress.
+                let tx_progress = st.ring9_fes_end_count.wrapping_add(st.bcn_tx_ok);
+                let tx_stalled = if txpcu_state == 0 || tx_progress != st.tx_wdog_last_tx_cnt {
+                    st.tx_wdog_last_tx_cnt = tx_progress;
+                    st.tx_wdog_stuck_since_tsf = if txpcu_state == 0 {
+                        None
+                    } else {
+                        Some(now_tsf)
+                    };
+                    false
+                } else if let Some(since) = st.tx_wdog_stuck_since_tsf {
+                    now_tsf.wrapping_sub(since) >= TXPCU_STUCK_TIMEOUT_US
+                } else {
+                    st.tx_wdog_stuck_since_tsf = Some(now_tsf);
+                    false
+                };
+
+                // 2. Check frozen `RXTD_LIVE_CCA` >= 1.5 s with zero RX progress while TX idle.
+                let cca_stalled = if tx_stalled {
+                    false
+                } else if let Some(until) = st.cca_wdog_cooldown_until_tsf {
+                    if now_tsf.wrapping_sub(until) >= 0x8000_0000 {
+                        false
+                    } else {
+                        st.cca_wdog_cooldown_until_tsf = None;
+                        false
+                    }
+                } else if hb == 0 {
+                    st.cca_wdog_stuck_since_tsf = None;
+                    false
+                } else {
+                    let cca_byte = ((hb >> 16) & 0xff) as u8;
+                    let q6_rx = st.rx_pkts;
+                    if st.cca_wdog_stuck_since_tsf.is_none()
+                        || cca_byte != st.cca_wdog_last_byte
+                        || rx_cnt != st.cca_wdog_last_rx_cnt
+                        || q6_rx != st.cca_wdog_last_q6_rx
+                    {
+                        st.cca_wdog_last_byte = cca_byte;
+                        st.cca_wdog_last_rx_cnt = rx_cnt;
+                        st.cca_wdog_last_q6_rx = q6_rx;
+                        st.cca_wdog_stuck_since_tsf = Some(now_tsf);
+                        false
+                    } else if let Some(since) = st.cca_wdog_stuck_since_tsf {
+                        now_tsf.wrapping_sub(since) >= CCA_STUCK_TIMEOUT_US
+                            && st.pending_bcn.is_none()
+                            && st.pending_mgmt.is_none()
+                            && !data_scheduled
+                            && hwsch.read_cmd_ring_tp(io, HWSCH_RING_BEACON).ok()
+                                == Some(st.hwsch_bcn_hp)
+                            && hwsch.read_cmd_ring_tp(io, HWSCH_RING_MGMT).ok()
+                                == Some(st.hwsch_mgmt_hp)
+                    } else {
+                        false
+                    }
+                };
+                (tx_stalled, cca_stalled)
+            }
+        };
+
+        if recover_tx_stall {
+            if !try_recover_2g_tx_fault(io) {
+                disarm_single_chain_tx_and_mute_pa(io, 1);
+            }
+        } else if recover_cca {
+            resync_2g_phy_and_tx(io, false);
+        }
+    }
+
     /// Boot-2 DBS-safe hardware probe:
     /// 1. Initializes `ZINC_RFA_CMN` `WL_ADC` for clocked `PHYA0`/`PHYB` and safely locks `PMM_PLL_B`
     ///    (`pll=1/1`, NEVER gating `0x0cb8_4008 bit[18]` or asserting `0x0cb7_0170 bit[9]`).
@@ -2656,7 +2924,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx237 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx242 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx124 m3=a0:");
         #[cfg(all(
@@ -3285,6 +3553,13 @@ mod ipq8074_impl {
                     }
                 }
             }
+            #[cfg(feature = "hk09_5g_phya1")]
+            if mac_idx == 1 {
+                // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                unsafe {
+                    (*RADIO_STATE.0.get()).macs[1].reset_2g_cca_watchdog(false);
+                }
+            }
         }
     }
 
@@ -3498,6 +3773,8 @@ mod ipq8074_impl {
                 }
                 st.bcn_rr_cursor = 0;
                 st.bcn_sub_tick = 0;
+                #[cfg(feature = "hk09_5g_phya1")]
+                st.reset_2g_cca_watchdog(true);
             }
         }
     }
@@ -4207,6 +4484,11 @@ mod ipq8074_impl {
                 };
 
                 if armed && (expired == Some(mac_idx) || !m3_tx_ready(&io, mac_idx)) {
+                    #[cfg(feature = "hk09_5g_phya1")]
+                    if mac_idx == 1 && try_recover_2g_tx_fault(&mut io) {
+                        mac_idx += 1;
+                        continue;
+                    }
                     disarm_single_chain_tx_and_mute_pa(&mut io, mac_idx);
                     mac_idx += 1;
                     continue;
@@ -4532,9 +4814,15 @@ mod ipq8074_impl {
                 #[cfg(feature = "hk09_5g_phya1")]
                 {
                     // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                    #[cfg(feature = "experimental_ota_tx_1chain")]
+                    let run_2g_cca_wdog: bool;
                     unsafe {
                         let st = &mut (*RADIO_STATE.0.get()).macs[rx_mac];
                         st.rx_poll_ticks = st.rx_poll_ticks.wrapping_add(1);
+                        #[cfg(feature = "experimental_ota_tx_1chain")]
+                        {
+                            run_2g_cca_wdog = rx_mac == 1 && st.rx_poll_ticks & 0x00ff == 0;
+                        }
                         #[cfg(all(
                             feature = "hk09_5g_phya1",
                             not(feature = "experimental_ota_tx_1chain")
@@ -4553,6 +4841,10 @@ mod ipq8074_impl {
                                 rxpcu.restart_pcu_receive(&mut io);
                             }
                         }
+                    }
+                    #[cfg(feature = "experimental_ota_tx_1chain")]
+                    if run_2g_cca_wdog {
+                        poll_2g_cca_watchdog(&mut io);
                     }
                 }
                 refill_local_status_ring(&mut io, rx_mac);
@@ -5451,6 +5743,15 @@ mod ipq8074_impl {
             let (before, after) = st.first_tx_dma.unwrap_or_default();
             write_u32_le_slice(pdev_stats_buf, 0x24, before);
             write_u32_le_slice(pdev_stats_buf, 0x28, after);
+            #[cfg(feature = "hk09_5g_phya1")]
+            write_u32_le_slice(
+                pdev_stats_buf,
+                0x64,
+                (u32::from(st.tx_wdog_recoveries.min(0xff)) << 24)
+                    | (u32::from(st.cca_wdog_recoveries.min(0xff)) << 16)
+                    | (st.bcn_submitted & 0xffff),
+            );
+            #[cfg(not(feature = "hk09_5g_phya1"))]
             write_u32_le_slice(pdev_stats_buf, 0x64, st.bcn_submitted);
             // `+0xa0` (`mpdus_ack_failed` / `"Num of MPDUS ACK failed "`):
             // last Ring 9 `WIFITX_FES_STATUS_END_E (0x0c6)` word 1 (`bit[12]` underflow,
