@@ -587,3 +587,200 @@ fn ap_tx_build_with_tx_rate_programs_2g_ht20_and_preserves_rf_safety_caps() {
         .is_err());
     assert_eq!(u64::from_le_bytes(peer.tx_pn), 2);
 }
+
+#[test]
+fn ap_tx_build_ampdu_batch_stages_6_ccmp_mpdus_and_enforces_invariants() {
+    use ath11k_wcss_hw::umac_lmac_hw::{
+        HtTxRate, LegacyTxRate, TxRateSpec, HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS,
+        PCU_RESPONSE_TYPE_BA_64BIT,
+    };
+
+    let mut stage = [0u8; 12 * 1024];
+    let mut tlvs = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let mut peer = associated();
+    assert!(peer.apply_linux_key(4, 0, true, &[0x5a; 16], [0; 8]));
+    peer.set_authorized(true);
+
+    let lengths = [100usize, 101, 102, 103, 500, 1400];
+    let mut raw_bufs = [[0u8; 1500]; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS];
+    let mut raw_lens = [0usize; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS];
+    let mut exits = [exit(&[0; 60], 2); HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS];
+    for i in 0..HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS {
+        let pkt = ethernet(STA, 0x0800, &vec![0x10 + i as u8; lengths[i]]);
+        raw_lens[i] = pkt.len();
+        raw_bufs[i][..pkt.len()].copy_from_slice(&pkt);
+        exits[i] = exit(&pkt, 2);
+    }
+    let parsed: Vec<ApTxPacket<'_>> = (0..HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS)
+        .map(|i| ApTxPacket::parse(BSS, &exits[i], &raw_bufs[i][..raw_lens[i]]).unwrap())
+        .collect();
+
+    let sched = ApTxSchedule {
+        seq_num: 4094,
+        ..SCHEDULE
+    };
+    let spec = TxRateSpec::ht20(HtTxRate::mcs6(), 4);
+    let batch =
+        ApTxPacket::build_ampdu_batch(&parsed, sched, spec, Some(&mut peer), &mut stage, &mut tlvs)
+            .expect("6-MPDU CCMP A-MPDU batch");
+    let (cmd, addrs, count) = (batch.command, batch.mpdu_addrs, batch.count);
+    assert_eq!(count, 6);
+    assert_eq!((cmd.flags0 >> 25) & 0xf, 4);
+    assert_eq!(word(&tlvs, 0x17c), PCU_RESPONSE_TYPE_BA_64BIT << 3);
+    assert_eq!(word(&tlvs, 0x25c), 0x0640_0006);
+    assert_eq!(word(&tlvs, 0x454), 4094);
+    assert_eq!(word(&tlvs, 0x458), 0x3f);
+    assert_eq!(tlvs[0x27e], 4); // TID 4 from exit()
+    assert_eq!(u64::from_le_bytes(peer.tx_pn), 7);
+
+    let mut prev_end = 0usize;
+    for slot in 0..6 {
+        let (paddr, len) = addrs[slot];
+        let off = (paddr - sched.frame_paddr) as usize;
+        assert_eq!(off % 4, 0);
+        assert!(off >= prev_end);
+        assert_eq!(usize::from(len), 26 + 8 + 8 + lengths[slot] + 8);
+        let hdr = &stage[off..off + usize::from(len)];
+        let seq = u16::from_le_bytes([hdr[22], hdr[23]]) >> 4;
+        assert_eq!(seq, (4094 + slot as u16) & 0x0fff);
+        // CCMP IV at [26..34]: pn0 = 1 + slot
+        let expected_pn = (1 + slot) as u32;
+        assert_eq!(u16::from_le_bytes([hdr[26], hdr[27]]), expected_pn as u16);
+        assert_eq!(hdr[29], 0x20);
+        // Hardware WIFIMPDU_INFO_E slot PN matches 802.11 CCMP IV!
+        let slot_off = 0x3bc + slot * 24;
+        assert_eq!(word(&tlvs, slot_off + 0x10), expected_pn);
+        assert_eq!(word(&tlvs, slot_off + 0x14), 1 << 16);
+        prev_end = off + usize::from(len);
+    }
+
+    // Mismatched receiver, non-HT rate, RF safety violations, or short stage buffer must fail
+    // cleanly without mutating peer.tx_pn or panicking.
+    let other_sta = ethernet([0x10, 0x11, 0x12, 0x13, 0x14, 0x99], 0x0800, &[0xaa; 64]);
+    let other_exit = exit(&other_sta, 2);
+    let other_pkt = ApTxPacket::parse(BSS, &other_exit, &other_sta).unwrap();
+    let pkt0 = ApTxPacket::parse(BSS, &exits[0], &raw_bufs[0][..raw_lens[0]]).unwrap();
+    let mixed = [pkt0, other_pkt];
+    assert!(ApTxPacket::build_ampdu_batch(
+        &mixed,
+        sched,
+        spec,
+        Some(&mut peer),
+        &mut stage,
+        &mut tlvs,
+    )
+    .is_err());
+    assert!(ApTxPacket::build_ampdu_batch(
+        &parsed[..2],
+        sched,
+        TxRateSpec::legacy(LegacyTxRate::Ofdm54M, 3),
+        Some(&mut peer),
+        &mut stage,
+        &mut tlvs,
+    )
+    .is_err());
+    assert!(ApTxPacket::build_ampdu_batch(
+        &parsed[..2],
+        ApTxSchedule {
+            chain_mask: 3,
+            ..sched
+        },
+        spec,
+        Some(&mut peer),
+        &mut stage,
+        &mut tlvs,
+    )
+    .is_err());
+    let mut tiny_stage = [0u8; 151]; // fits slot 0 unaligned, aligned offset exceeds tiny_stage
+    assert!(ApTxPacket::build_ampdu_batch(
+        &parsed[..2],
+        sched,
+        spec,
+        Some(&mut peer),
+        &mut tiny_stage,
+        &mut tlvs,
+    )
+    .is_err());
+    assert_eq!(u64::from_le_bytes(peer.tx_pn), 7);
+}
+
+#[test]
+fn ap_tx_rings_peek_batch_and_finish_batch_wrap_selective_ack_and_backpressure() {
+    use ath11k_wcss_hw::ap_tx::WBM_RELEASE_DWORDS;
+
+    let mut bus = Bus::default();
+    let mut rings = ApTxRings::new();
+    rings.init(&mut bus);
+
+    // Advance TCL2FW ring to 2 slots before wraparound (16-slot ring) so a 6-entry batch wraps.
+    let mut tcl_hp = 0u32;
+    let total_slots = 16u32;
+    let ring_dwords = total_slots * TCL_EXIT_DWORDS as u32;
+    let pre_advance = total_slots - 2;
+    for i in 0..pre_advance {
+        let mut desc = exit(&[0; 80], 2);
+        desc.words[1] = (i + 1) << 11 | 4 << 8;
+        for (w, val) in desc.words.iter().enumerate() {
+            bus.write32(TCL_EXIT_BASE + 4 * (tcl_hp + w as u32), *val);
+        }
+        tcl_hp = (tcl_hp + TCL_EXIT_DWORDS as u32) % ring_dwords;
+        bus.write32(tcl::TCL2FW.r2_hp_phys(), tcl_hp);
+        assert!(rings.front(&bus).is_some());
+        assert!(rings.finish(&mut bus, true, 7));
+        // Drain WBM release ring as we go.
+        let rel_hp = bus.read32(wbm::FW2WBM_RELEASE.r2_hp_phys());
+        bus.write32(wbm::FW2WBM_RELEASE.r2_tp_phys(), rel_hp);
+    }
+
+    // Queue 6 consecutive exits across ring wrap.
+    for i in 0..6u32 {
+        let mut desc = exit(&[0; 100], 2);
+        desc.words[1] = (100 + i) << 11 | 4 << 8;
+        for (w, val) in desc.words.iter().enumerate() {
+            bus.write32(TCL_EXIT_BASE + 4 * (tcl_hp + w as u32), *val);
+        }
+        tcl_hp = (tcl_hp + TCL_EXIT_DWORDS as u32) % ring_dwords;
+    }
+    bus.write32(tcl::TCL2FW.r2_hp_phys(), tcl_hp);
+
+    let mut batch = [exit(&[0; 60], 2); 6];
+    let n = rings.peek_batch(&bus, &mut batch);
+    assert_eq!(n, 6);
+    for (i, item) in batch.iter().enumerate() {
+        assert_eq!(item.words[1], ((100 + i as u32) << 11) | (4 << 8));
+    }
+
+    // Backpressure: leave only 3 free slots in 32-slot FW2WBM_RELEASE -> finish_batch(6) must
+    // return false without mutating TCL2FW TP or FW2WBM_RELEASE HP.
+    let rel_ring_dwords = 32 * WBM_RELEASE_DWORDS as u32;
+    let rel_hp_before = bus.read32(wbm::FW2WBM_RELEASE.r2_hp_phys());
+    let tcl_tp_before = bus.read32(tcl::TCL2FW.r2_tp_phys());
+    let tight_tp = (rel_hp_before + 4 * WBM_RELEASE_DWORDS as u32) % rel_ring_dwords;
+    bus.write32(wbm::FW2WBM_RELEASE.r2_tp_phys(), tight_tp);
+    assert!(!rings.finish_batch(&mut bus, 0b010101, 6, 7));
+    assert_eq!(bus.read32(wbm::FW2WBM_RELEASE.r2_hp_phys()), rel_hp_before);
+    assert_eq!(bus.read32(tcl::TCL2FW.r2_tp_phys()), tcl_tp_before);
+
+    // Free WBM release ring -> finish_batch succeeds with selective per-MPDU delivered status!
+    bus.write32(wbm::FW2WBM_RELEASE.r2_tp_phys(), rel_hp_before);
+    assert!(rings.finish_batch(&mut bus, 0b010101, 6, 7));
+    assert_eq!(bus.read32(tcl::TCL2FW.r2_tp_phys()), tcl_hp);
+    assert_eq!(
+        bus.read32(wbm::FW2WBM_RELEASE.r2_hp_phys()),
+        (rel_hp_before + 6 * WBM_RELEASE_DWORDS as u32) % rel_ring_dwords
+    );
+    for i in 0..6u32 {
+        let base = FW_RELEASE_BASE
+            + 4 * ((rel_hp_before + i * WBM_RELEASE_DWORDS as u32) % rel_ring_dwords);
+        let w1 = bus.read32(base + 4);
+        let w2 = bus.read32(base + 8);
+        assert_eq!(w1, ((100 + i) << 11) | (4 << 8));
+        let delivered = (0b010101u8 & (1 << i)) != 0;
+        assert_eq!(w2, 3 | (u32::from(!delivered) << 9));
+    }
+
+    // While a PS buffered retry is ready, peek_batch must yield 0 so retries stay ordered first.
+    queue_sleeping_frame(&mut bus, &mut rings, 4, 7, 1);
+    rings.after_beacon(2);
+    assert_eq!(rings.peek_batch(&bus, &mut batch), 0);
+}

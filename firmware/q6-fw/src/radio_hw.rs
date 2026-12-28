@@ -763,10 +763,17 @@ mod ipq8074_impl {
     const RXDMA_FW_DEST_RING_STRIDE: u32 = 0x0400;
     const RXDMA_LOCAL_STATUS_RING_BASE: u32 = 0x4b96_1000; // 512 B (`..=0x4b96_11ff`, 2 * 256 B)
     const RXDMA_LOCAL_STATUS_RING_STRIDE: u32 = 0x0100;
-    const RXDMA_LOCAL_PKT_BUF_BASE: u32 = 0x4b96_2000; // 96 KiB (`..=0x4b97_9fff`, 2 * 48 KiB)
-    const RXDMA_LOCAL_PKT_POOL_STRIDE: u32 = 0xc000;
-    const RXDMA_RING_ENTRIES: u16 = 24;
+    const RXDMA_LOCAL_PKT_BUF_BASE: u32 = 0x4b96_2000; // 64 KiB (`..=0x4b97_1fff`, 2 * 32 KiB)
+    const RXDMA_LOCAL_PKT_POOL_STRIDE: u32 = 0x8000;
+    const RXDMA_RING_ENTRIES: u16 = 16;
     const RXDMA_LOCAL_PKT_BUF_SIZE: u32 = 2048;
+
+    /// Contiguous 12 KiB 6-MPDU HT20 A-MPDU staging buffer carved strictly inside the
+    /// freed 32 KiB window `0x4b97_2000..=0x4b97_9fff` (`<= MGMT_TX_MULTI_SLOT_DDR_BASE`).
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    pub(super) const AMPDU_FRAME_BASE: u32 = 0x4b97_2000;
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    pub(super) const AMPDU_FRAME_CAPACITY: usize = 12 * 1024;
 
     /// Multi-slot Mgmt TX frame staging pool strictly inside `0x4b97_a000..=0x4b97_dfff`
     /// (`8` slots * `2048` B = 16 KiB, 4 slots per MAC so rapid Probe Resp/Auth/Assoc bursts
@@ -863,7 +870,7 @@ mod ipq8074_impl {
     #[derive(Clone, Copy)]
     struct PendingMgmtTxEntry {
         tx: PendingHwschTx,
-        completion: OtaMgmtTxCompletion,
+        completion: Option<OtaMgmtTxCompletion>,
         ra_mac: [u8; 6],
         vdev_id: u8,
         frame_paddr: u32,
@@ -875,7 +882,7 @@ mod ipq8074_impl {
     #[cfg(feature = "experimental_ota_tx_1chain")]
     #[derive(Clone, Copy)]
     struct StagedMgmtTx {
-        completion: OtaMgmtTxCompletion,
+        completion: Option<OtaMgmtTxCompletion>,
         frame_paddr: u32,
         frame_len: u16,
         vdev_id: u8,
@@ -919,6 +926,12 @@ mod ipq8074_impl {
     const _: () = assert!(
         RXDMA_LOCAL_PKT_BUF_BASE + 2 * RXDMA_LOCAL_PKT_POOL_STRIDE <= MGMT_TX_MULTI_SLOT_DDR_BASE
     );
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const _: () =
+        assert!(RXDMA_LOCAL_PKT_BUF_BASE + 2 * RXDMA_LOCAL_PKT_POOL_STRIDE <= AMPDU_FRAME_BASE);
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    const _: () =
+        assert!(AMPDU_FRAME_BASE + AMPDU_FRAME_CAPACITY as u32 <= MGMT_TX_MULTI_SLOT_DDR_BASE);
     const _: () = assert!(
         MGMT_TX_MULTI_SLOT_DDR_BASE + (2 * MGMT_TX_SLOTS_PER_MAC as u32) * MGMT_TX_SLOT_STRIDE
             <= RXDMA_LOCAL_STATUS_BUF_BASE
@@ -1982,19 +1995,20 @@ mod ipq8074_impl {
         fn complete_mgmt(
             &mut self,
             mac_idx: usize,
-            mut completion: OtaMgmtTxCompletion,
+            completion: Option<OtaMgmtTxCompletion>,
             ra_mac: [u8; 6],
             vdev_id: u8,
             status: u8,
         ) {
-            let st = &mut self.macs[mac_idx];
-            if status == 0 {
+            let ack_rssi = if status == 0 {
+                let st = &mut self.macs[mac_idx];
                 st.mgmt_tx_ok = st.mgmt_tx_ok.saturating_add(1);
-                completion.ack_rssi = self.lookup_peer_snr_by_mac(mac_idx, ra_mac);
+                self.lookup_peer_snr_by_mac(mac_idx, ra_mac)
             } else {
+                let st = &mut self.macs[mac_idx];
                 st.mgmt_tx_err = st.mgmt_tx_err.saturating_add(1);
-                completion.ack_rssi = 0;
-            }
+                0
+            };
             if let Some(vs) = self.vdev_stats.get_mut(usize::from(vdev_id)) {
                 vs.tx_frames[3] = vs.tx_frames[3].saturating_add(1);
                 if status != 0 {
@@ -2003,11 +2017,14 @@ mod ipq8074_impl {
                 }
             }
 
-            let next_tail = (self.mgmt_comp_tail + 1) % MGMT_TX_COMP_QUEUE_SLOTS;
-            if next_tail != self.mgmt_comp_head {
-                completion.status = u32::from(status != 0);
-                self.mgmt_comp_q[self.mgmt_comp_tail] = completion;
-                self.mgmt_comp_tail = next_tail;
+            if let Some(mut comp) = completion {
+                comp.ack_rssi = ack_rssi;
+                let next_tail = (self.mgmt_comp_tail + 1) % MGMT_TX_COMP_QUEUE_SLOTS;
+                if next_tail != self.mgmt_comp_head {
+                    comp.status = u32::from(status != 0);
+                    self.mgmt_comp_q[self.mgmt_comp_tail] = comp;
+                    self.mgmt_comp_tail = next_tail;
+                }
             }
         }
 
@@ -2069,15 +2086,19 @@ mod ipq8074_impl {
                     return;
                 };
                 let ac = tid_to_wmm_ac(outcome.tid);
+                let tried = u32::from(outcome.mpdu_tried.max(1));
+                let acked = u32::from(outcome.mpdu_success);
+                let failed = tried.saturating_sub(acked);
                 if let Some(vs) = self.vdev_stats.get_mut(usize::from(outcome.vdev_id)) {
-                    vs.tx_frames[ac] = vs.tx_frames[ac].saturating_add(1);
-                    if outcome.status == 0 {
+                    vs.tx_frames[ac] = vs.tx_frames[ac].saturating_add(tried);
+                    if acked > 0 {
                         vs.last_tx_rate_kbps = outcome.rate_kbps;
-                    } else {
-                        vs.tx_failures[ac] = vs.tx_failures[ac].saturating_add(1);
+                    }
+                    if failed > 0 {
+                        vs.tx_failures[ac] = vs.tx_failures[ac].saturating_add(failed);
                         vs.tx_retries[ac] =
                             vs.tx_retries[ac].saturating_add(u32::from(outcome.retries));
-                        vs.tx_not_acked = vs.tx_not_acked.saturating_add(1);
+                        vs.tx_not_acked = vs.tx_not_acked.saturating_add(failed);
                     }
                 }
                 let pid = usize::from(outcome.peer_id);
@@ -2086,7 +2107,7 @@ mod ipq8074_impl {
                 // present, even if `mpdu_success == 0`. Emit `HTT_PPDU_STATS_IND` (and
                 // update `peer_tx_rate_kbps`) strictly on ACKed unicast deliveries so
                 // `iw station dump` `tx bitrate` always reflects true ACKed OTA TX rates.
-                if outcome.status == 0
+                if acked > 0
                     && !outcome.is_group
                     && (1..=crate::htc_wmi_htt::MAX_PEERS).contains(&pid)
                 {
@@ -2120,15 +2141,15 @@ mod ipq8074_impl {
                         gi: outcome.gi,
                         status: HTT_PPDU_STATS_USER_STATUS_OK,
                         ack_rssi_db: ack_snr,
-                        mpdu_tried: 1,
-                        mpdu_success: 1,
+                        mpdu_tried: u16::from(outcome.mpdu_tried.max(1)),
+                        mpdu_success: u16::from(outcome.mpdu_success),
                         long_retries: outcome.retries,
                         short_retries: 0,
-                        msdu_success: 1,
-                        success_bytes: u32::from(outcome.frame_len),
+                        msdu_success: u16::from(outcome.mpdu_success),
+                        success_bytes: outcome.success_bytes,
                         fes_duration_us: fes_us,
                         seq_num: outcome.seq_num,
-                        is_ampdu: false,
+                        is_ampdu: outcome.is_ampdu,
                     });
                 }
                 outcome.status
@@ -2330,14 +2351,35 @@ mod ipq8074_impl {
 
         // Strictly require PLL lock (`+0x1d6024 bit[14] == 1`) AND `PHY_ON_ACK`
         // (`WMAC + 0x0fd1c bit[3] == 1` or `master_phy + 0x1a0090 bit[10] == 1`) BEFORE
-        // loading TX tables and unmuting `PHYRF + 0x1A1B4C`!
-        let pll_stat = rf_bus.read32(rf_phy.reg(phy_regs::IRON2G_SYNTH0_PLL_STAT));
-        let pll_locked = (pll_stat & phy_regs::IRON2G_SYNTH0_PLL_LOCK_BIT) != 0;
-        let rx_ready = io.read32(mac.phys_base() + RxPcuController::WMAC_RX_READY_STATUS_OFF);
-        let phy_on_stat = rf_bus.read32(master_phy.reg(phy_regs::PHYRF_SW_PHY_ON_STAT));
-        let phy_on_acked = (rx_ready & (1 << 3)) != 0 || (phy_on_stat & (1 << 10)) != 0;
+        // loading TX tables and unmuting `PHYRF + 0x1A1B4C`. Bound-poll on `wifi reload` /
+        // `VDEV_RESTART` so a trailing `MACTX_PHY_ON` ACK never leaves TX disarmed (`0 dBm`).
+        let mut pll_locked = false;
+        let mut phy_on_acked = false;
+        let mut retried_phy_on = false;
+        let mut wait_iter = 0u32;
+        while wait_iter < 16_000 {
+            let pll_stat = rf_bus.read32(rf_phy.reg(phy_regs::IRON2G_SYNTH0_PLL_STAT));
+            pll_locked = (pll_stat & phy_regs::IRON2G_SYNTH0_PLL_LOCK_BIT) != 0;
+            let rx_ready = io.read32(mac.phys_base() + RxPcuController::WMAC_RX_READY_STATUS_OFF);
+            let phy_on_stat = rf_bus.read32(master_phy.reg(phy_regs::PHYRF_SW_PHY_ON_STAT));
+            phy_on_acked = (rx_ready & (1 << 3)) != 0 || (phy_on_stat & (1 << 10)) != 0;
+            if pll_locked && phy_on_acked {
+                break;
+            }
+            if !phy_on_acked && !retried_phy_on && wait_iter == 4_000 {
+                retried_phy_on = true;
+                let _ = m3_loader::trigger_phy_on_or_reboot(master_phy.phys_base());
+                RxPcuController::new(mac).restart_pcu_receive(io);
+            }
+            boot_asm::cpu_pause();
+            wait_iter += 1;
+        }
         if !pll_locked || !phy_on_acked {
             rf_cal::mute_tx_pa_coupled(&mut rf_bus, master_phy, rf_phy);
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                (*RADIO_STATE.0.get()).macs[mac_idx].tx_m3_arm_status = 7;
+            }
             return;
         }
 
@@ -2390,11 +2432,28 @@ mod ipq8074_impl {
             .min(limit_half_dbm.max(2))
             .clamp(2, 20);
         let chan_num = freq_mhz_to_ieee_channel(chan_freq);
-        let m3_tx_st =
+        let mut m3_tx_st =
             m3_loader::arm_ota_tx_1chain(master_phy.phys_base(), chan_num, clamped_half_dbm);
+        if m3_tx_st != 1 || !m3_tx_ready(io, mac_idx) {
+            // Single clean reload recovery: re-apply M3 `GlobalSw::phyOn` (`opcode 3`) so
+            // `tlv_fifo_armed == 1` and re-ensure RF PA unmute before retrying `opcode 6` once.
+            let _ = m3_loader::trigger_phy_on_or_reboot(master_phy.phys_base());
+            rf_cal::enable_txtd_and_phyrf_tx(&mut rf_bus, rf_phy, rf_cal::SINGLE_CHAIN_0_MASK);
+            m3_tx_st =
+                m3_loader::arm_ota_tx_1chain(master_phy.phys_base(), chan_num, clamped_half_dbm);
+        }
         if m3_tx_st != 1 || !m3_tx_ready(io, mac_idx) {
             let _ = m3_loader::disarm_ota_tx_1chain(master_phy.phys_base());
             rf_cal::mute_tx_pa_coupled(&mut rf_bus, master_phy, rf_phy);
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                let fail_code = if m3_tx_st != 1 {
+                    (m3_tx_st & 0x7) as u8
+                } else {
+                    7
+                };
+                (*RADIO_STATE.0.get()).macs[mac_idx].tx_m3_arm_status = fail_code;
+            }
             return;
         }
 
@@ -2597,7 +2656,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx229 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx237 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx124 m3=a0:");
         #[cfg(all(
@@ -2905,6 +2964,9 @@ mod ipq8074_impl {
             let g = &mut *RADIO_STATE.0.get();
             g.vdev_start_mask |= 1u32 << mac_idx;
             let st = &mut g.macs[mac_idx];
+            // Full PHY re-tune/bring-up requires `on_vdev_up` to run the full `RXPCU` +
+            // `MACTX_PHY_OFF -> MACTX_PHY_ON` handshake even on `WMI_VDEV_RESTART`.
+            st.vdev_up = false;
             st.chan_freq_mhz = primary_mhz;
             st.chan_bw_mhz = safe_bw;
             st.bcn_intval_tu = bcn_intval_tu;
@@ -3425,6 +3487,7 @@ mod ipq8074_impl {
             if _vdev_id < 16 {
                 g.vdev_stats[_vdev_id as usize] = VdevStatsCounters::empty();
             }
+            g.vdev_up_armed_mask &= !(1u32 << mac_idx);
             let st = &mut g.macs[mac_idx];
             st.vdev_up = false;
             st.assoc_router.reset_to_mgmt_only(&mut io);
@@ -3471,7 +3534,7 @@ mod ipq8074_impl {
                 let existing = st
                     .bcn_slots
                     .iter()
-                    .position(|s| s.active && s.vdev_id == vid);
+                    .position(|s| (s.active || s.len >= 24) && s.vdev_id == vid);
                 let target_idx = existing.or_else(|| st.bcn_slots.iter().position(|s| !s.active));
                 let Some(idx) = target_idx else {
                     return;
@@ -3781,7 +3844,9 @@ mod ipq8074_impl {
             return false;
         };
         let mut completion = frame.completion;
-        completion.ppdu_id = schedule_id & 0xff;
+        if let Some(comp) = completion.as_mut() {
+            comp.ppdu_id = schedule_id & 0xff;
+        }
         // SAFETY: the status ring is drained by this same Q6 worker.
         unsafe {
             (*RADIO_STATE.0.get()).macs[mac_idx].pending_mgmt = Some(PendingMgmtTxEntry {
@@ -3794,6 +3859,84 @@ mod ipq8074_impl {
             });
         }
         true
+    }
+
+    /// Queue a Q6-originated IEEE 802.11 Management Action frame (e.g. ADDBA Request / DELBA)
+    /// onto Ring 9 with `completion: None` so no host WMI mgmt completion event is emitted.
+    #[cfg(feature = "experimental_ota_tx_1chain")]
+    fn poll_pending_ba_actions(mac_idx: usize, hwsch: &HwschController) {
+        use ath11k_ipq_fw::ba::{build_addba_req, ADDBA_REQ_FRAME_LEN, FC_MGMT_ACTION};
+
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        let (pending, peer_mac, bssid, seq_num, can_queue_slot, deadline) = unsafe {
+            let state = &mut *RADIO_STATE.0.get();
+            let Some(req) = state.data_tx.take_pending_addba(mac_idx) else {
+                return;
+            };
+            let st = &state.macs[mac_idx];
+            if !st.tx_armed || !st.vdev_up {
+                return;
+            }
+            let Some(bcn) = st.find_bcn_slot(req.vdev_id) else {
+                return;
+            };
+            let slot = usize::from(req.peer_id);
+            if !(1..=crate::htc_wmi_htt::MAX_PEERS).contains(&slot) {
+                return;
+            }
+            let peer = &super::PEER_KEYS[slot];
+            if peer.sw_peer_id != req.peer_id {
+                return;
+            }
+            let seq = (u16::from(st.ppdu_seq) << 2) & 0x0fff;
+            let q_slot = st.queued_mgmt.iter().position(Option::is_none);
+            let deadline = hwsch
+                .read_tsf1_lo(&PhysMmio)
+                .wrapping_add(beacon_period_us(st.bcn_intval_tu));
+            (req, peer.peer_mac, bcn.mac_addr, seq, q_slot, deadline)
+        };
+        let mut frame_buf = [0u8; ADDBA_REQ_FRAME_LEN];
+        if build_addba_req(
+            peer_mac,
+            bssid,
+            bssid,
+            seq_num,
+            &pending.params,
+            &mut frame_buf,
+        )
+        .is_none()
+        {
+            return;
+        }
+        let Some((frame_paddr, _)) =
+            stage_mgmt_tx_frame(mac_idx, 0, 0, frame_buf.len(), &frame_buf)
+        else {
+            return;
+        };
+        let staged = StagedMgmtTx {
+            completion: None,
+            frame_paddr,
+            frame_len: frame_buf.len() as u16,
+            vdev_id: pending.vdev_id,
+            frame_ctl: FC_MGMT_ACTION,
+            seq_num,
+            ra_mac: peer_mac,
+            ta_mac: bssid,
+            expires: deadline,
+        };
+        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+        let busy = unsafe {
+            let state = &*RADIO_STATE.0.get();
+            state.macs[mac_idx].queued_mgmt[0].is_some() || mgmt_busy(state, mac_idx, hwsch)
+        };
+        if !busy {
+            let _ = submit_staged_mgmt(mac_idx, staged, None);
+        } else if let Some(slot) = can_queue_slot {
+            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+            unsafe {
+                (*RADIO_STATE.0.get()).macs[mac_idx].queued_mgmt[slot] = Some(staged);
+            }
+        }
     }
 
     #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -3901,14 +4044,14 @@ mod ipq8074_impl {
                 None
             };
             let frame = StagedMgmtTx {
-                completion: OtaMgmtTxCompletion {
+                completion: Some(OtaMgmtTxCompletion {
                     desc_id,
                     pdev_id,
                     reply_eid,
                     status: 0,
                     ppdu_id: 0,
                     ack_rssi: 0,
-                },
+                }),
                 frame_paddr,
                 frame_len: frame_len as u16,
                 vdev_id: (vdev_id & 0x0f) as u8,
@@ -4118,6 +4261,20 @@ mod ipq8074_impl {
                                 };
                                 if tag == 0x0c3 {
                                     fes = (len_bytes >= 12).then(|| word(1));
+                                } else if tag == ath11k_ipq_fw::ba::CompressedBaStatus::TLV_TAG
+                                    && len_bytes >= 16
+                                {
+                                    if let Some(sched_id) = fes {
+                                        if ((sched_id >> 8) & 0x1f) == u32::from(HWSCH_RING_MGMT) {
+                                            let ba =
+                                                ath11k_ipq_fw::ba::CompressedBaStatus::from_hw_words(
+                                                    word(1),
+                                                    word(3),
+                                                    word(4),
+                                                );
+                                            g.data_tx.on_hw_compressed_ba(mac_idx, ba);
+                                        }
+                                    }
                                 } else if tag == 0x0c6 {
                                     if let Some(sched_id) = fes {
                                         if ((sched_id >> 8) & 0x1f) == u32::from(HWSCH_RING_MGMT)
@@ -4347,6 +4504,7 @@ mod ipq8074_impl {
                         }
                     }
                     poll_queued_mgmt(mac_idx, &hwsch);
+                    poll_pending_ba_actions(mac_idx, &hwsch);
                 }
 
                 mac_idx += 1;
@@ -4638,6 +4796,11 @@ mod ipq8074_impl {
                                                     vs.last_rx_snr_db = snr_clamped;
                                                 }
                                             }
+                                            #[cfg(feature = "experimental_ota_tx_1chain")]
+                                            g.data_tx.on_rx_block_ack_action(
+                                                pslot as u16,
+                                                &out_frame[..copy_len],
+                                            );
                                             break;
                                         }
                                         pslot += 1;

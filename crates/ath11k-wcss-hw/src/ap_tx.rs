@@ -3,8 +3,9 @@
 
 use crate::srng_hw::{r0_field, tcl, wbm};
 use crate::umac_lmac_hw::{
-    build_local_tx_with_tx_rate, set_local_tx_key, tcl_reg, wbm_umcmn_reg, HwCipherType,
-    HwPeerEntry, HwschSchedulerCmd, HwschTxFrameParams, RegIo, TxRateAttempt, TxRateSpec,
+    build_local_ampdu_tx_with_tx_rate, build_local_tx_with_tx_rate, set_local_ampdu_tx_key,
+    set_local_tx_key, tcl_reg, wbm_umcmn_reg, HwCipherType, HwPeerEntry, HwschSchedulerCmd,
+    HwschTxFrameParams, RegIo, TxRateAttempt, TxRateSpec, HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS,
     HWSCH_CMD_TYPE2_TLV_BUF_SIZE,
 };
 use crate::{HwError, Result};
@@ -112,6 +113,15 @@ pub struct ApTxPacket<'a> {
     protected: bool,
     more_data: bool,
     raw_iv: Option<[u8; 8]>,
+}
+
+/// Result of [`ApTxPacket::build_ampdu_batch`]: ready-to-submit `cmd_type = 2` HT20 A-MPDU
+/// scheduler command plus `(paddr, len_no_fcs)` for each staged subframe in `mpdu_addrs[..count]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApTxAmpduBatch {
+    pub command: HwschSchedulerCmd,
+    pub mpdu_addrs: [(u32, u16); HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS],
+    pub count: usize,
 }
 
 impl<'a> ApTxPacket<'a> {
@@ -313,6 +323,204 @@ impl<'a> ApTxPacket<'a> {
         self.build_internal(schedule, Some(spec), peer, frame, tlvs)
     }
 
+    /// Assemble `1..=6` QoS unicast MPDUs for the same `(vdev, receiver, tid, protected)` into a
+    /// single contiguous 4-byte-aligned DDR staging buffer and build one `cmd_type = 2` HT20
+    /// A-MPDU (`BA_64BIT`, `response_type = 4`) scheduler command.
+    ///
+    /// Returns [`ApTxAmpduBatch`] where `mpdu_addrs[..count]` holds `(paddr, len_no_fcs)`
+    /// for each staged subframe. Consumes `count` sequential PNs on protected peers.
+    pub fn build_ampdu_batch(
+        packets: &[Self],
+        schedule: ApTxSchedule,
+        spec: TxRateSpec,
+        peer: Option<&mut HwPeerEntry>,
+        stage_buf: &mut [u8],
+        tlvs: &mut [u8],
+    ) -> Result<ApTxAmpduBatch> {
+        let count = packets.len();
+        if count == 0 || count > HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS {
+            return Err(HwError::InvalidLength {
+                expected: HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS,
+                actual: count,
+            });
+        }
+        if schedule.mac_id > 1
+            || schedule.chain_mask != 1
+            || !(2..=20).contains(&schedule.power_half_dbm)
+        {
+            return Err(HwError::InvalidTxProtection);
+        }
+        let is_5ghz = schedule.mac_id == 0;
+        if !spec.rate.is_ht() || !spec.rate.is_valid_for_band(is_5ghz) {
+            return Err(HwError::InvalidTxProtection);
+        }
+
+        let first = &packets[0];
+        let Some(tid) = first.tid else {
+            return Err(HwError::InvalidTxProtection);
+        };
+        if first.is_group() {
+            return Err(HwError::InvalidTxProtection);
+        }
+
+        let mut mpdu_addrs = [(0u32, 0u16); HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS];
+        let mut pns = [0u64; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS];
+        let mut key_id_byte = 0u8;
+        let mut offset = 0usize;
+        let mut first_fc = 0u16;
+
+        // Snapshot starting PN so each subframe advances strictly monotonically without
+        // mutating `peer.tx_pn` until all subframes validate cleanly.
+        let mut next_pn = if first.protected {
+            let key = peer.as_deref().ok_or(HwError::InvalidTxProtection)?;
+            let pn = u64::from_le_bytes(key.tx_pn);
+            if pn == 0 {
+                return Err(HwError::InvalidTxProtection);
+            }
+            Some(pn)
+        } else {
+            None
+        };
+
+        for (slot, pkt) in packets.iter().enumerate() {
+            if pkt.bss.vdev_id != first.bss.vdev_id
+                || pkt.receiver != first.receiver
+                || pkt.tid != Some(tid)
+                || pkt.protected != first.protected
+                || pkt.is_group()
+            {
+                return Err(HwError::InvalidTxProtection);
+            }
+            pkt.check_port(peer.as_deref())?;
+
+            let protection = if pkt.protected {
+                let key = peer.as_deref().ok_or(HwError::InvalidTxProtection)?;
+                let mut tmp_key = *key;
+                let pn = next_pn.ok_or(HwError::InvalidTxProtection)?;
+                tmp_key.tx_pn = pn.to_le_bytes();
+                let iv = TxIv::for_key(&tmp_key, pkt.raw_iv)?;
+                if slot == 0 {
+                    key_id_byte = iv.bytes[3];
+                }
+                pns[slot] = iv.pn;
+                next_pn = iv.pn.checked_add(1);
+                Some(iv)
+            } else {
+                None
+            };
+
+            if offset > stage_buf.len() {
+                return Err(HwError::InvalidLength {
+                    expected: offset,
+                    actual: stage_buf.len(),
+                });
+            }
+            let seq_num = (schedule.seq_num.wrapping_add(slot as u16)) & 0x0fff;
+            let (fc, length) =
+                pkt.format_mpdu(seq_num, protection.as_ref(), &mut stage_buf[offset..])?;
+            if slot == 0 {
+                first_fc = fc;
+            }
+            let paddr = schedule
+                .frame_paddr
+                .checked_add(offset as u32)
+                .ok_or(HwError::InvalidTxProtection)?;
+            mpdu_addrs[slot] = (paddr, length as u16);
+            offset = (offset + length + 3) & !3;
+        }
+
+        let params = HwschTxFrameParams {
+            tlv_base_paddr: u64::from(schedule.tlv_paddr),
+            frame_paddr: u64::from(mpdu_addrs[0].0),
+            frame_len_no_fcs: mpdu_addrs[0].1,
+            ppdu_id: schedule.ppdu_id,
+            ring_idx: schedule.ring_idx,
+            mac_id: schedule.mac_id,
+            vdev_id: first.bss.vdev_id,
+            is_5ghz,
+            is_beacon: false,
+            no_ack: false,
+            frame_ctl: first_fc,
+            seq_num: schedule.seq_num & 0x0fff,
+            ra_mac: first.receiver,
+            ta_mac: first.bss.bssid,
+            tx_chain_mask: schedule.chain_mask,
+            tx_power_half_dbm: schedule.power_half_dbm,
+        };
+        let command =
+            build_local_ampdu_tx_with_tx_rate(tlvs, &params, &mpdu_addrs[..count], Some(spec))?;
+        if first.protected {
+            if let Some(peer_ref) = peer {
+                set_local_ampdu_tx_key(tlvs, peer_ref, key_id_byte, &pns[..count]);
+            }
+        }
+        tlvs[0x27e] = tid; // TX_QUEUE_EXTENSION.qos_ctl
+        Ok(ApTxAmpduBatch {
+            command,
+            mpdu_addrs,
+            count,
+        })
+    }
+
+    fn format_mpdu(
+        &self,
+        seq_num: u16,
+        protection: Option<&TxIv>,
+        frame: &mut [u8],
+    ) -> Result<(u16, usize)> {
+        let mut fc = DATA_FROM_AP;
+        if self.more_data {
+            fc |= FC_MORE_DATA;
+        }
+        let mut header_len = 24;
+        if self.tid.is_some() {
+            fc |= FC_QOS;
+            header_len += 2;
+        }
+        let mut llc = header_len;
+        let mut trailer = 0;
+        if let Some(iv) = protection {
+            fc |= FC_PROTECTED;
+            llc += iv.len;
+            trailer = iv.trailer;
+        }
+        let payload_offset = llc + 8;
+        let end = payload_offset + self.payload.len();
+        let length = end + trailer;
+        if length > frame.len() {
+            return Err(HwError::InvalidLength {
+                expected: length,
+                actual: frame.len(),
+            });
+        }
+        frame[..length].fill(0);
+        frame[..2].copy_from_slice(&fc.to_le_bytes());
+        frame[4..10].copy_from_slice(&self.receiver);
+        frame[10..16].copy_from_slice(&self.bss.bssid);
+        frame[16..22].copy_from_slice(&self.source);
+        frame[22..24].copy_from_slice(&(seq_num << 4).to_le_bytes());
+        if let Some(tid) = self.tid {
+            frame[24] = tid;
+        }
+        if let Some(iv) = protection {
+            frame[header_len..llc].copy_from_slice(&iv.bytes[..iv.len]);
+        }
+        frame[llc..llc + 6].copy_from_slice(&SNAP);
+        if matches!(self.ethertype, 0x80f3 | 0x8137) {
+            frame[llc + 5] = 0xf8;
+        }
+        frame[llc + 6..payload_offset].copy_from_slice(&self.ethertype.to_be_bytes());
+        frame[payload_offset..end].copy_from_slice(self.payload);
+        if self.checksum_flags != 0 {
+            finish_checksums(
+                self.ethertype,
+                self.checksum_flags,
+                &mut frame[payload_offset..end],
+            )?;
+        }
+        Ok((fc, length))
+    }
+
     fn build_internal(
         &self,
         schedule: ApTxSchedule,
@@ -340,56 +548,7 @@ impl<'a> ApTxPacket<'a> {
         } else {
             None
         };
-        let mut fc = DATA_FROM_AP;
-        if self.more_data {
-            fc |= FC_MORE_DATA;
-        }
-        let mut header_len = 24;
-        if self.tid.is_some() {
-            fc |= FC_QOS;
-            header_len += 2;
-        }
-        let mut llc = header_len;
-        let mut trailer = 0;
-        if let Some(iv) = &protection {
-            fc |= FC_PROTECTED;
-            llc += iv.len;
-            trailer = iv.trailer;
-        }
-        let payload_offset = llc + 8;
-        let end = payload_offset + self.payload.len();
-        let length = end + trailer;
-        if length > frame.len() {
-            return Err(HwError::InvalidLength {
-                expected: length,
-                actual: frame.len(),
-            });
-        }
-        frame[..length].fill(0);
-        frame[..2].copy_from_slice(&fc.to_le_bytes());
-        frame[4..10].copy_from_slice(&self.receiver);
-        frame[10..16].copy_from_slice(&self.bss.bssid);
-        frame[16..22].copy_from_slice(&self.source);
-        frame[22..24].copy_from_slice(&(schedule.seq_num << 4).to_le_bytes());
-        if let Some(tid) = self.tid {
-            frame[24] = tid;
-        }
-        if let Some(iv) = &protection {
-            frame[header_len..llc].copy_from_slice(&iv.bytes[..iv.len]);
-        }
-        frame[llc..llc + 6].copy_from_slice(&SNAP);
-        if matches!(self.ethertype, 0x80f3 | 0x8137) {
-            frame[llc + 5] = 0xf8;
-        }
-        frame[llc + 6..payload_offset].copy_from_slice(&self.ethertype.to_be_bytes());
-        frame[payload_offset..end].copy_from_slice(self.payload);
-        if self.checksum_flags != 0 {
-            finish_checksums(
-                self.ethertype,
-                self.checksum_flags,
-                &mut frame[payload_offset..end],
-            )?;
-        }
+        let (fc, length) = self.format_mpdu(schedule.seq_num, protection.as_ref(), frame)?;
         let params = HwschTxFrameParams {
             tlv_base_paddr: u64::from(schedule.tlv_paddr),
             frame_paddr: u64::from(schedule.frame_paddr),
@@ -860,6 +1019,117 @@ impl ApTxRings {
             return Some(len);
         }
         None
+    }
+
+    /// Peek up to 6 consecutive live `TCL2FW` entries without advancing `exit_tail`.
+    /// Returns `0` while a power-save buffered retry owns the front slot.
+    pub fn peek_batch(
+        &mut self,
+        io: &impl RegIo,
+        out: &mut [TclExit; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS],
+    ) -> usize {
+        if self.retry.is_some() || self.buffered[..self.used].iter().any(|item| item.ready) {
+            return 0;
+        }
+        let head = io.read32(tcl::TCL2FW.r2_hp_phys());
+        if head >= EXIT_SIZE || !head.is_multiple_of(TCL_EXIT_DWORDS as u32) {
+            return 0;
+        }
+        io.barrier();
+        let mut cursor = self.exit_tail;
+        let mut count = 0usize;
+        while count < HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS && cursor != head {
+            let mut words = [0u32; TCL_EXIT_DWORDS];
+            for (i, word) in words.iter_mut().enumerate() {
+                *word = io.read32(TCL_EXIT_BASE + 4 * (cursor + i as u32));
+            }
+            out[count] = TclExit { words };
+            cursor = (cursor + TCL_EXIT_DWORDS as u32) % EXIT_SIZE;
+            count += 1;
+        }
+        if count > 0 {
+            self.front = Some(out[0]);
+        }
+        count
+    }
+
+    /// Release `count` (`1..=6`) live `TCL2FW` entries peeked via [`Self::peek_batch`] into
+    /// `FW2WBM_RELEASE` with per-MPDU `delivered` status (`(acked_mask & (1 << idx)) != 0`).
+    /// Returns `false` without mutating pointers if `FW2WBM_RELEASE` lacks `count` free slots.
+    pub fn finish_batch(
+        &mut self,
+        io: &mut impl RegIo,
+        acked_mask: u8,
+        count: usize,
+        peer_id: u16,
+    ) -> bool {
+        if count == 0 || count > HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS || self.retry.is_some() {
+            return false;
+        }
+        let head = io.read32(tcl::TCL2FW.r2_hp_phys());
+        if head >= EXIT_SIZE || !head.is_multiple_of(TCL_EXIT_DWORDS as u32) {
+            return false;
+        }
+        let avail_dwords = if head >= self.exit_tail {
+            head - self.exit_tail
+        } else {
+            EXIT_SIZE - self.exit_tail + head
+        };
+        if avail_dwords < (count as u32) * (TCL_EXIT_DWORDS as u32) {
+            return false;
+        }
+        io.barrier();
+
+        let ring = wbm::FW2WBM_RELEASE;
+        let tail = io.read32(ring.r2_tp_phys());
+        if tail >= RELEASE_SIZE || !tail.is_multiple_of(WBM_RELEASE_DWORDS as u32) {
+            return false;
+        }
+        let used_dwords = if self.release_head >= tail {
+            self.release_head - tail
+        } else {
+            RELEASE_SIZE - tail + self.release_head
+        };
+        let free_slots =
+            ((RELEASE_SIZE - used_dwords) / WBM_RELEASE_DWORDS as u32).saturating_sub(1);
+
+        let mut host_releases = 0u32;
+        let mut cursor = self.exit_tail;
+        let mut exits = [TclExit {
+            words: [0; TCL_EXIT_DWORDS],
+        }; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS];
+        for exit in exits.iter_mut().take(count) {
+            for (i, word) in exit.words.iter_mut().enumerate() {
+                *word = io.read32(TCL_EXIT_BASE + 4 * (cursor + i as u32));
+            }
+            if exit.has_host_owner() {
+                host_releases += 1;
+            }
+            cursor = (cursor + TCL_EXIT_DWORDS as u32) % EXIT_SIZE;
+        }
+        if free_slots < host_releases {
+            return false;
+        }
+
+        let mut wrote_any = false;
+        for (idx, exit) in exits.iter().take(count).enumerate() {
+            if exit.has_host_owner() {
+                let delivered = (acked_mask & (1u8 << idx)) != 0;
+                for (i, word) in exit.release(delivered, peer_id).iter().enumerate() {
+                    io.write32(FW_RELEASE_BASE + 4 * (self.release_head + i as u32), *word);
+                }
+                self.release_head = (self.release_head + WBM_RELEASE_DWORDS as u32) % RELEASE_SIZE;
+                wrote_any = true;
+            }
+        }
+        if wrote_any {
+            io.barrier();
+            io.write32_barrier(ring.r2_hp_phys(), self.release_head);
+        }
+        self.exit_tail = cursor;
+        io.write32_barrier(tcl::TCL2FW.r2_tp_phys(), self.exit_tail);
+        self.front = None;
+        true
     }
 
     /// A false result leaves the front descriptor owned by the caller.

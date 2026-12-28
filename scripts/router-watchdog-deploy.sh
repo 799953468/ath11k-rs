@@ -13,6 +13,7 @@ WATCHDOG_TIMEOUT_SEC=90
 SET_5G_160MHZ=0
 SET_2G_LEGACY_RATES=0
 DISABLE_5G=0
+HTMODE_2G=""
 SSID_2G=""
 STAGE_ONLY=0
 BIND_ONLY=0
@@ -43,6 +44,7 @@ Usage: scripts/router-watchdog-deploy.sh [options]
   --set-2g-legacy-rates       RAM-only bind-mount /etc/config/wireless with 2.4G legacy_rates=1
   --set-5g-160mhz             RAM-only bind-mount /etc/config/wireless with 5G HE160 ch 36
   --disable-5g                RAM-only bind-mount /etc/config/wireless disabling 5G radio
+  --htmode-2g <mode>          RAM-only override htmode on 2.4G radio (e.g. NOHT, HT20, HE20)
   --ssid-2g <name>            RAM-only override SSID on 2.4G wifi-iface (avoids band-steering)
   --stage-only                Stage to /tmp only (no unbind/bind)
   --bind-only                 Bind already-staged /tmp firmware
@@ -61,6 +63,7 @@ while [ "$#" -gt 0 ]; do
         --set-2g-legacy-rates) SET_2G_LEGACY_RATES=1; shift ;;
         --set-5g-160mhz) SET_5G_160MHZ=1; shift ;;
         --disable-5g) DISABLE_5G=1; shift ;;
+        --htmode-2g) HTMODE_2G="$2"; shift 2 ;;
         --ssid-2g) SSID_2G="$2"; shift 2 ;;
         --stage-only) STAGE_ONLY=1; shift ;;
         --bind-only) BIND_ONLY=1; shift ;;
@@ -294,7 +297,7 @@ ls -la '${REMOTE_FW_STAGE_DIR}'
 }
 
 enable_ram_wireless_config() {
-    log_step "Applying RAM-only wireless config (2G legacy_rates=${SET_2G_LEGACY_RATES}, 5G HE160=${SET_5G_160MHZ}, disable_5g=${DISABLE_5G}, ssid_2g='${SSID_2G}')"
+    log_step "Applying RAM-only wireless config (2G legacy_rates=${SET_2G_LEGACY_RATES}, htmode_2g='${HTMODE_2G}', 5G HE160=${SET_5G_160MHZ}, disable_5g=${DISABLE_5G}, ssid_2g='${SSID_2G}')"
     router_ssh "
 set -eu
 if mount | grep -q ' on ${REMOTE_WIRELESS_TARGET} '; then
@@ -302,7 +305,7 @@ if mount | grep -q ' on ${REMOTE_WIRELESS_TARGET} '; then
 fi
 tmp=\$(mktemp '${REMOTE_WIRELESS_RAM}.XXXXXX')
 trap 'rm -f \"\$tmp\"' EXIT
-awk -v legacy=${SET_2G_LEGACY_RATES} -v wide=${SET_5G_160MHZ} -v dis5g=${DISABLE_5G} -v ssid2g='${SSID_2G}' '
+awk -v legacy=${SET_2G_LEGACY_RATES} -v htmode2g='${HTMODE_2G}' -v wide=${SET_5G_160MHZ} -v dis5g=${DISABLE_5G} -v ssid2g='${SSID_2G}' '
     \$1 == \"config\" {
         section = FNR
         sec_type = \$2
@@ -337,6 +340,10 @@ awk -v legacy=${SET_2G_LEGACY_RATES} -v wide=${SET_5G_160MHZ} -v dis5g=${DISABLE
             print \"\toption disabled \0471\047\"
             next
         }
+    }
+    htmode2g != \"\" && band[section] == \"2g\" && \$1 == \"option\" && \$2 == \"htmode\" {
+        print \"\toption htmode \047\" htmode2g \"\047\"
+        next
     }
     wide && !dis5g && band[section] == \"5g\" && \$1 == \"option\" {
         if (\$2 == \"htmode\") { sub(/option[[:space:]]+htmode.*/, \"option htmode \047HE160\047\") }
@@ -535,7 +542,7 @@ if [ "${BIND_ONLY}" -eq 0 ]; then
 fi
 
 if [ "${STAGE_ONLY}" -eq 1 ]; then
-    if [ "${SET_2G_LEGACY_RATES}" -eq 1 ] || [ "${SET_5G_160MHZ}" -eq 1 ] || [ "${DISABLE_5G}" -eq 1 ] || [ -n "${SSID_2G}" ]; then
+    if [ "${SET_2G_LEGACY_RATES}" -eq 1 ] || [ "${SET_5G_160MHZ}" -eq 1 ] || [ "${DISABLE_5G}" -eq 1 ] || [ -n "${HTMODE_2G}" ] || [ -n "${SSID_2G}" ]; then
         enable_ram_wireless_config
     fi
     FLASH_AFTER="$(get_flash_snapshot)"
@@ -549,7 +556,7 @@ check_hw_watchdog
 arm_deadmans_watchdog
 pet_watchdog "pre-stage-A"
 
-if [ "${SET_2G_LEGACY_RATES}" -eq 1 ] || [ "${SET_5G_160MHZ}" -eq 1 ] || [ "${DISABLE_5G}" -eq 1 ] || [ -n "${SSID_2G}" ]; then
+if [ "${SET_2G_LEGACY_RATES}" -eq 1 ] || [ "${SET_5G_160MHZ}" -eq 1 ] || [ "${DISABLE_5G}" -eq 1 ] || [ -n "${HTMODE_2G}" ] || [ -n "${SSID_2G}" ]; then
     enable_ram_wireless_config
     pet_watchdog "post-wireless-ram-mount"
 fi

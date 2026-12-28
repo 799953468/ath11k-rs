@@ -417,6 +417,10 @@ pub const RXTD_SW_RST_CTRL: u32 = RXTD_BASE + 0x0048;
 /// `RXTD + 0x178`: RXTD RX-disable / ungate control (`0x00FF_0000` active RX, `0x00FF_0101` disabled;
 /// `m3_fw.elf 0x22958..0x22960` & `0x229BE..0x229C2`).
 pub const RXTD_RX_DISABLE_CTRL: u32 = RXTD_BASE + 0x0178;
+/// `RXTD + 0x0D8..0x0E4`: RXTD AGC/detector control registers restored by stock `rxtd_sw::startRx`
+/// (`m3_fw.elf 0x4a428..0x4a440`) on every RX/TX completion.
+#[allow(dead_code)]
+pub const RXTD_AGC_CTRL_D8: u32 = RXTD_BASE + 0x00D8;
 /// `RXTD + 0x3A0`: 802.11b CCK PLCP header capture (`psdu_len = bits[20:4]`, `rate = bits[23:22]`,
 /// `short_preamble = bit[24]`, `m3_fw.elf 0x1EEFC`: `0x0012_80D8 + 0x2C8`).
 #[allow(dead_code)]
@@ -430,6 +434,8 @@ pub const RXTD_OFDM_CTRL_3C0: u32 = RXTD_BASE + 0x03C0;
 /// FFT-to-DEMFRONT arm window (`0x0001_0000 | (r10 + 0x2280)`, `r10 + 0x2490`).
 #[allow(dead_code)]
 pub const RXTD_OFDM_START_3D0: u32 = RXTD_BASE + 0x03D0;
+#[allow(dead_code)]
+pub const RXTD_OFDM_3D4: u32 = RXTD_BASE + 0x03D4;
 #[allow(dead_code)]
 pub const RXTD_OFDM_SCHED_3D8: u32 = RXTD_BASE + 0x03D8;
 #[allow(dead_code)]
@@ -447,7 +453,11 @@ pub const RXTD_OFDM_3F0: u32 = RXTD_BASE + 0x03F0;
 #[allow(dead_code)]
 pub const RXTD_OFDM_3F4: u32 = RXTD_BASE + 0x03F4;
 #[allow(dead_code)]
+pub const RXTD_OFDM_3F8: u32 = RXTD_BASE + 0x03F8;
+#[allow(dead_code)]
 pub const RXTD_OFDM_3FC: u32 = RXTD_BASE + 0x03FC;
+#[allow(dead_code)]
+pub const RXTD_OFDM_400: u32 = RXTD_BASE + 0x0400;
 #[allow(dead_code)]
 pub const RXTD_OFDM_404: u32 = RXTD_BASE + 0x0404;
 #[allow(dead_code)]
@@ -456,6 +466,8 @@ pub const RXTD_OFDM_SFO_40C: u32 = RXTD_BASE + 0x040C;
 pub const RXTD_OFDM_410: u32 = RXTD_BASE + 0x0410;
 #[allow(dead_code)]
 pub const RXTD_OFDM_FSM_RST_414: u32 = RXTD_BASE + 0x0414;
+#[allow(dead_code)]
+pub const RXTD_OFDM_41C: u32 = RXTD_BASE + 0x041C;
 #[allow(dead_code)]
 pub const RXTD_OFDM_CTRL_420: u32 = RXTD_BASE + 0x0420;
 #[allow(dead_code)]
@@ -1011,6 +1023,10 @@ struct OfdmRxEngine {
     tt_len14_6m_fail: u32,
     tt_post_tx_14b6m_pass: u32,
     tt_post_tx_14b6m_fail: u32,
+    /// Boot/arm-time snapshots of stock `rxtd_sw::startRx` (`0x4a428..0x4a5ac`) registers:
+    /// `RXTD + 0x00D8..0x00E4` and the 8 remaining `RXTD + 0x03D4..0x041C` regs.
+    saved_rxtd_d8_e4: [u32; 4],
+    saved_rxtd_extra: [u32; 8],
     #[cfg(feature = "ota_tx_1chain")]
     detector_sample: Option<DetectorSample>,
 }
@@ -1129,6 +1145,8 @@ impl OfdmRxEngine {
             tt_len14_6m_fail: 0,
             tt_post_tx_14b6m_pass: 0,
             tt_post_tx_14b6m_fail: 0,
+            saved_rxtd_d8_e4: [0; 4],
+            saved_rxtd_extra: [0; 8],
             #[cfg(feature = "ota_tx_1chain")]
             detector_sample: None,
         }
@@ -1932,6 +1950,106 @@ unsafe fn gate_rxtd_for_tx(coupled_secondary: bool) {
     }
 }
 
+/// Exact stock `m3_fw.elf` `rxtd_sw::startRx(rxtd, do_sw_rst = 0)` (`0x4a330..0x4a5b0`)
+/// register restore without pulsing `RXTD_SW_RST_CTRL` (`0x0012_8048`) or `PCSS_PHY_STATE_SYNC`:
+/// restores `PHYRF_RX_CTRL_C4`, `RXTD + 0x00D8..0x00E4`, `RXTD_AGC_SNAP0/1`,
+/// `RXTD_AGC_STATE_CLR0/1/2`, and all 22 `RXTD + 0x03D0..0x0424` search/AGC registers.
+#[cfg(feature = "cck_rx")]
+#[inline(never)]
+unsafe fn restore_rxtd_start_rx_regs(ofdm: *mut OfdmRxEngine) {
+    let c4 = read_mmio(PHYRF_RX_CTRL_C4);
+    write_mmio(PHYRF_RX_CTRL_C4, c4 & !0x0000_0F00u32);
+    write_mmio(RXTD_AGC_STATE_CLR2, 0);
+    let mut i = 0usize;
+    while i < 4 {
+        let val = read_volatile(addr_of_mut!((*ofdm).saved_rxtd_d8_e4[i]));
+        write_mmio(RXTD_AGC_CTRL_D8 + (i as u32) * 4, val);
+        i += 1;
+    }
+    write_mmio(
+        RXTD_AGC_SNAP0,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_agc0)),
+    );
+    write_mmio(
+        RXTD_AGC_SNAP1,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_agc1)),
+    );
+    write_mmio(
+        RXTD_AGC_STATE_CLR0,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_428)) & 0xFFFF_0000u32,
+    );
+    write_mmio(
+        RXTD_AGC_STATE_CLR1,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_430)) & 0xFF00_FFFFu32,
+    );
+    write_mmio(
+        RXTD_OFDM_START_3D0,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_3d0)),
+    );
+    write_mmio(
+        RXTD_OFDM_3D4,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_extra[0])),
+    );
+    write_mmio(
+        RXTD_OFDM_SCHED_3D8,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_3d8)),
+    );
+    write_mmio(RXTD_OFDM_CFO_3DC, 0);
+    write_mmio(RXTD_OFDM_CFO_3E0, 0);
+    write_mmio(RXTD_OFDM_CFO_3E4, 0);
+    write_mmio(RXTD_OFDM_CFO_3E8, 0);
+    write_mmio(
+        RXTD_OFDM_3EC,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_extra[1])),
+    );
+    write_mmio(
+        RXTD_OFDM_3F0,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_extra[2])),
+    );
+    write_mmio(
+        RXTD_OFDM_3F4,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_extra[3])),
+    );
+    write_mmio(
+        RXTD_OFDM_3F8,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_extra[4])),
+    );
+    write_mmio(
+        RXTD_OFDM_3FC,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_3fc)),
+    );
+    write_mmio(
+        RXTD_OFDM_400,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_extra[5])),
+    );
+    write_mmio(
+        RXTD_OFDM_404,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_404)),
+    );
+    write_mmio(
+        RXTD_CCA_WINDOW_CFG,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_408)),
+    );
+    write_mmio(RXTD_OFDM_SFO_40C, 0);
+    write_mmio(
+        RXTD_OFDM_410,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_410)),
+    );
+    write_mmio(
+        RXTD_OFDM_FSM_RST_414,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_extra[6])),
+    );
+    let cur_418 = read_mmio(RXTD_CCK_TIMING_418);
+    write_mmio(RXTD_CCK_TIMING_418, (cur_418 & 0xFFFF_0000) | 0x0000_0028);
+    write_mmio(
+        RXTD_OFDM_41C,
+        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_extra[7])),
+    );
+    write_mmio(RXTD_OFDM_CTRL_420, 0);
+    write_mmio(RXTD_OFDM_WIN_424, 0);
+    write_mmio(RXTD_AGC_STATE_CLR2, 0);
+}
+
 /// Restore idle `RXTD` search/AGC registers (`rxtd_sw::startRx`), `DMAC3 ch 0/1/3`,
 /// `DEMFRONT` start latches, and `ROBE4` defaults WITHOUT pulsing `PCSS_PHY_STATE_SYNC`
 /// or `RXTD_SW_RST_CTRL`. Safe to call while `RXTD` is gated during active TX (post-launch)
@@ -1964,58 +2082,7 @@ unsafe fn restore_ofdm_rx_idle_state(ofdm: *mut OfdmRxEngine, coupled: bool) {
         let s4b8 = read_mmio(DEMFRONT_PKT_4B8 + COUPLED_PHY_STRIDE);
         write_mmio(DEMFRONT_PKT_4B8 + COUPLED_PHY_STRIDE, s4b8 & !0xFFu32);
     }
-    let c4 = read_mmio(PHYRF_RX_CTRL_C4);
-    write_mmio(PHYRF_RX_CTRL_C4, c4 & !0x0000_0F00u32);
-    write_mmio(
-        RXTD_OFDM_START_3D0,
-        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_3d0)),
-    );
-    write_mmio(
-        RXTD_OFDM_SCHED_3D8,
-        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_3d8)),
-    );
-    write_mmio(RXTD_OFDM_CFO_3DC, 0);
-    write_mmio(RXTD_OFDM_CFO_3E0, 0);
-    write_mmio(RXTD_OFDM_CFO_3E4, 0);
-    write_mmio(RXTD_OFDM_CFO_3E8, 0);
-    write_mmio(
-        RXTD_OFDM_3FC,
-        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_3fc)),
-    );
-    write_mmio(
-        RXTD_OFDM_404,
-        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_404)),
-    );
-    write_mmio(
-        RXTD_CCA_WINDOW_CFG,
-        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_408)),
-    );
-    write_mmio(RXTD_OFDM_SFO_40C, 0);
-    write_mmio(
-        RXTD_OFDM_410,
-        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_410)),
-    );
-    let cur_418 = read_mmio(RXTD_CCK_TIMING_418);
-    write_mmio(RXTD_CCK_TIMING_418, (cur_418 & 0xFFFF_0000) | 0x0000_0028);
-    write_mmio(RXTD_OFDM_CTRL_420, 0);
-    write_mmio(RXTD_OFDM_WIN_424, 0);
-    write_mmio(
-        RXTD_AGC_SNAP0,
-        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_agc0)),
-    );
-    write_mmio(
-        RXTD_AGC_SNAP1,
-        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_agc1)),
-    );
-    write_mmio(
-        RXTD_AGC_STATE_CLR0,
-        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_428)) & 0xFFFF_0000u32,
-    );
-    write_mmio(
-        RXTD_AGC_STATE_CLR1,
-        read_volatile(addr_of_mut!((*ofdm).saved_rxtd_430)) & 0xFF00_FFFFu32,
-    );
-    write_mmio(RXTD_AGC_STATE_CLR2, 0);
+    restore_rxtd_start_rx_regs(ofdm);
     write_mmio(RXTD_FFT_COMMIT_38, 0);
     write_mmio(RXTD_SW_RST_CTRL, 0);
     write_mmio(ROBE_DESC_RST0, 0);
@@ -2156,6 +2223,16 @@ unsafe fn ungate_rxtd_after_tx(coupled_secondary: bool) {
                 }
                 write_mmio(ROBE2_IRQ_STATUS, u32::MAX);
                 systick::dsb();
+            }
+            // Match stock `m3_fw.elf 0x4e878 -> 0x4e87c`: restore full `rxtd_sw::startRx(rxtd, 0)`
+            // AGC/search registers (`PHYRF_C4`, `0x00D8..0x00E4`, `AGC_SNAP0/1`, `AGC_STATE_CLR0/1/2`,
+            // `0x03D0..0x0424`) strictly WHILE `RXTD_RX_DISABLE_CTRL = 0x00FF_0101` is still gated
+            // (ZERO `RXTD_SW_RST_CTRL`, ZERO `0x42`, ZERO TX-preemption race) so any AGC gain-lock
+            // (`0x0E`/`0x32` frozen `RXTD_LIVE_CCA_STAT`) is released cleanly before ungating!
+            if read_volatile(addr_of_mut!((*ofdm).armed)) != 0
+                && read_volatile(addr_of_mut!((*ofdm).is_5g)) == 0
+            {
+                restore_rxtd_start_rx_regs(ofdm);
             }
             // Match stock `m3_fw.elf 0x4dfde..0x4e01c` -> `0x4e87c`: clear any stale RX
             // latches and NVIC pending bits accumulated during TX / `0x715` reset BEFORE
@@ -2327,6 +2404,8 @@ unsafe fn finish_aborted_tx(status: u32) {
     let coupled_secondary = read_volatile(addr_of_mut!((*tx).coupled)) != 0;
     if dma_active {
         reset_legacy_tx(coupled_secondary, true);
+    } else {
+        ungate_rxtd_after_tx(coupled_secondary);
     }
     if status & (1 << 8) != 0 {
         // Match stock `m3_fw.elf 0x4d874`: W1C `0x2100` (`PKT_DONE | MAC_ABORT`) again after
@@ -3659,6 +3738,32 @@ unsafe fn arm_ofdm_rx_dmac2_dmac3(chan_num: u32, is_5g: bool) {
         },
     );
     write_volatile(addr_of_mut!((*ofdm).saved_rxtd_agc1), live_agc1);
+    let mut d_i = 0usize;
+    while d_i < 4 {
+        write_volatile(
+            addr_of_mut!((*ofdm).saved_rxtd_d8_e4[d_i]),
+            read_mmio(RXTD_AGC_CTRL_D8 + (d_i as u32) * 4),
+        );
+        d_i += 1;
+    }
+    let extra_addrs: [u32; 8] = [
+        RXTD_OFDM_3D4,
+        RXTD_OFDM_3EC,
+        RXTD_OFDM_3F0,
+        RXTD_OFDM_3F4,
+        RXTD_OFDM_3F8,
+        RXTD_OFDM_400,
+        RXTD_OFDM_FSM_RST_414,
+        RXTD_OFDM_41C,
+    ];
+    let mut e_i = 0usize;
+    while e_i < extra_addrs.len() {
+        write_volatile(
+            addr_of_mut!((*ofdm).saved_rxtd_extra[e_i]),
+            read_mmio(extra_addrs[e_i]),
+        );
+        e_i += 1;
+    }
     write_mmio(
         RXTD_CCA_WINDOW_CFG,
         if is_5g { 0x0000_1E00 } else { 0x0000_0F00 },
@@ -4866,56 +4971,9 @@ unsafe fn finish_ofdm_ppdu(is_abort: bool, mut abort_src: u32) {
             write_mmio(DEMFRONT_IRQ_STATUS, 0x5);
         }
         write_mmio(ROBE2_IRQ_STATUS, 0x0000_0078u32);
-        // Restore the primary search configuration after the final FFT.
+        // Restore the full stock `rxtd_sw::startRx(rxtd, 0)` search/AGC configuration after the final FFT.
         {
-            let c4 = read_mmio(PHYRF_RX_CTRL_C4);
-            write_mmio(PHYRF_RX_CTRL_C4, c4 & !0x0000_0F00u32);
-            write_mmio(
-                RXTD_OFDM_START_3D0,
-                read_volatile(addr_of_mut!((*ofdm).saved_rxtd_3d0)),
-            );
-            write_mmio(
-                RXTD_OFDM_SCHED_3D8,
-                read_volatile(addr_of_mut!((*ofdm).saved_rxtd_3d8)),
-            );
-            write_mmio(RXTD_OFDM_CFO_3DC, 0);
-            write_mmio(RXTD_OFDM_CFO_3E0, 0);
-            write_mmio(RXTD_OFDM_CFO_3E4, 0);
-            write_mmio(RXTD_OFDM_CFO_3E8, 0);
-            write_mmio(
-                RXTD_OFDM_3FC,
-                read_volatile(addr_of_mut!((*ofdm).saved_rxtd_3fc)),
-            );
-            write_mmio(
-                RXTD_OFDM_404,
-                read_volatile(addr_of_mut!((*ofdm).saved_rxtd_404)),
-            );
-            write_mmio(
-                RXTD_CCA_WINDOW_CFG,
-                read_volatile(addr_of_mut!((*ofdm).saved_rxtd_408)),
-            );
-            write_mmio(RXTD_OFDM_SFO_40C, 0);
-            write_mmio(
-                RXTD_OFDM_410,
-                read_volatile(addr_of_mut!((*ofdm).saved_rxtd_410)),
-            );
-            let cur_418 = read_mmio(RXTD_CCK_TIMING_418);
-            write_mmio(RXTD_CCK_TIMING_418, (cur_418 & 0xFFFF_0000) | 0x0000_0028);
-            write_mmio(RXTD_OFDM_CTRL_420, 0);
-            write_mmio(RXTD_OFDM_WIN_424, 0);
-            let agc0 = read_volatile(addr_of_mut!((*ofdm).saved_rxtd_agc0));
-            let agc1 = read_volatile(addr_of_mut!((*ofdm).saved_rxtd_agc1));
-            write_mmio(RXTD_AGC_SNAP0, agc0);
-            write_mmio(RXTD_AGC_SNAP1, agc1);
-            write_mmio(
-                RXTD_AGC_STATE_CLR0,
-                read_volatile(addr_of_mut!((*ofdm).saved_rxtd_428)) & 0xFFFF_0000u32,
-            );
-            write_mmio(
-                RXTD_AGC_STATE_CLR1,
-                read_volatile(addr_of_mut!((*ofdm).saved_rxtd_430)) & 0xFF00_FFFFu32,
-            );
-            write_mmio(RXTD_AGC_STATE_CLR2, 0);
+            restore_rxtd_start_rx_regs(ofdm);
             systick::dsb();
             if is_rxtd_gated_for_tx() {
                 return;
@@ -5719,9 +5777,14 @@ unsafe fn handle_cck_irq32() -> bool {
         write_mmio(ROBE_DESC_RST1, 0);
         let r2_st = read_mmio(ROBE2_STATUS_CTRL);
         write_mmio(ROBE2_STATUS_CTRL, r2_st & !0x00FF_0000u32);
-        let t418 = read_mmio(RXTD_CCK_TIMING_418);
-        write_mmio(RXTD_CCK_TIMING_418, (t418 & 0xFFFF_0000) | 0x0000_0028);
-        write_mmio(RXTD_AGC_STATE_CLR2, 0);
+        let ofdm = OFDM_RX_ENGINE.as_ptr();
+        if read_volatile(addr_of_mut!((*ofdm).armed)) != 0 && !is_rxtd_gated_for_tx() {
+            restore_rxtd_start_rx_regs(ofdm);
+        } else {
+            let t418 = read_mmio(RXTD_CCK_TIMING_418);
+            write_mmio(RXTD_CCK_TIMING_418, (t418 & 0xFFFF_0000) | 0x0000_0028);
+            write_mmio(RXTD_AGC_STATE_CLR2, 0);
+        }
         write_mmio(PHYRF_IRQ_STATUS, 0x0000_0020);
     }
 
@@ -5761,9 +5824,14 @@ unsafe fn abort_open_cck_ppdu(eng: *mut CckRxEngine) {
     write_mmio(ROBE_DESC_RST1, 0);
     let r2_st = read_mmio(ROBE2_STATUS_CTRL);
     write_mmio(ROBE2_STATUS_CTRL, r2_st & !0x00FF_0000u32);
-    let t418 = read_mmio(RXTD_CCK_TIMING_418);
-    write_mmio(RXTD_CCK_TIMING_418, (t418 & 0xffff_0000) | 0x28);
-    write_mmio(RXTD_AGC_STATE_CLR2, 0);
+    let ofdm = OFDM_RX_ENGINE.as_ptr();
+    if read_volatile(addr_of_mut!((*ofdm).armed)) != 0 && !is_rxtd_gated_for_tx() {
+        restore_rxtd_start_rx_regs(ofdm);
+    } else {
+        let t418 = read_mmio(RXTD_CCK_TIMING_418);
+        write_mmio(RXTD_CCK_TIMING_418, (t418 & 0xffff_0000) | 0x28);
+        write_mmio(RXTD_AGC_STATE_CLR2, 0);
+    }
     write_mmio(PHYRF_IRQ_STATUS, 0x0000_0020);
 }
 
@@ -7025,6 +7093,14 @@ pub fn note_main_loop_progress() {
             }
             #[cfg(feature = "ota_tx_1chain")]
             if cck_armed && armed && !is_5g && tx_idle {
+                if read_volatile(addr_of_mut!((*ofdm).rx_needs_recovery)) != 0 {
+                    write_volatile(addr_of_mut!((*ofdm).rx_needs_recovery), 0);
+                    if read_volatile(addr_of_mut!((*ofdm).ofdm_active)) != 0 {
+                        finish_ofdm_ppdu(true, 0x40);
+                    } else if !cck_streaming {
+                        recover_2g_rxtd_idle_no_rst();
+                    }
+                }
                 // Safety net: while TX is idle, verify `RXTD`/`DEMFRONT`/`ROBE2` are never left
                 // gated/masked. Use a ~0.1 us `disable_irqs` re-check so priority-0x00 `IRQ 187`
                 // cannot preempt between checking `tx_idle` and ungating RX mid-TX!
@@ -7086,14 +7162,35 @@ struct DetectorSample {
     tick: u32,
     received: u32,
     starts: u32,
+    cca_hi: u32,
 }
 
-/// DEMFRONT can leave bits 7 and 8 latched after an aborted 2.4 GHz
-/// reception. Only pulse RXTD when both demodulators have stopped making
-/// progress across multiple transmissions and the FFT window is closed.
+/// Lightweight safe non-`RXTD_SW_RST_CTRL` idle recovery for 2.4 GHz under `BASEPRI = 0x80`.
+/// Clears only stale `RXTD_OFDM_CTRL_420/424`, `RXTD_AGC_STATE_CLR2`, and W1C IRQ latches —
+/// ZERO `RXTD_SW_RST_CTRL`, ZERO `PCSS_PHY_STATE_SYNC`, ZERO `PHYRF_RX_CTRL_C4` RMW, and ZERO
+/// `RXTD_IRQ_MASK`/`DEMFRONT_IRQ_CLEAR`/`ROBE2_IRQ_CLEAR` writes outside the atomic
+/// `disable_irqs()` block (preventing the `0.5tx183`/`191` TX-preemption race).
+#[cfg(all(feature = "cck_rx", feature = "ota_tx_1chain"))]
+#[inline(never)]
+unsafe fn recover_2g_rxtd_idle_no_rst() {
+    if is_rxtd_gated_for_tx() {
+        return;
+    }
+    write_mmio(RXTD_OFDM_CTRL_420, 0);
+    write_mmio(RXTD_OFDM_WIN_424, 0);
+    write_mmio(RXTD_AGC_STATE_CLR2, 0);
+    write_mmio(RXTD_IRQ_EV_STAT, 0xFFFF_FFFF);
+    write_mmio(RXTD_IRQ_STATUS, 0xFFFF_FFFF);
+    write_mmio(DEMFRONT_IRQ_STATUS, 0x0000_0185u32);
+    write_mmio(ROBE2_IRQ_STATUS, 0x0000_0078u32);
+    systick::dsb();
+}
+
+/// Recover 2.4 GHz `0x0E` frozen-CCA / latched-`DEMFRONT` / stale-`RXTD_OFDM_CTRL_420` RX stalls
+/// strictly without `RXTD_SW_RST_CTRL`, `PCSS_PHY_STATE_SYNC = 0x42`, or `disable_irqs()`.
 #[cfg(all(feature = "cck_rx", feature = "ota_tx_1chain"))]
 unsafe fn check_detector_progress(now: u32, active: bool) {
-    const SAMPLE_TICKS: u32 = 5;
+    const SAMPLE_TICKS: u32 = 10;
     let ofdm = OFDM_RX_ENGINE.as_ptr();
     let tx = OTA_TX_ENGINE.as_ptr();
     let sample = addr_of_mut!((*ofdm).detector_sample);
@@ -7106,19 +7203,20 @@ unsafe fn check_detector_progress(now: u32, active: bool) {
     let symbols = read_volatile(addr_of_mut!((*ofdm).demf_stage_irqs));
     let received = cck_words.wrapping_add(symbols);
     let starts = read_volatile(addr_of_mut!((*tx).tx_start_cnt));
+    let cca_hi = read_mmio(RXTD_LIVE_CCA_STAT) >> 24;
     write_volatile(
         sample,
         Some(DetectorSample {
             tick: now,
             received,
             starts,
+            cca_hi,
         }),
     );
     let Some(last) = previous else {
         return;
     };
-    let starts_delta = starts.wrapping_sub(last.starts);
-    if active || received != last.received || starts_delta < 2 {
+    if active || received != last.received || starts == last.starts {
         if received != last.received {
             write_volatile(addr_of_mut!((*ofdm).rx_stall_windows), 0);
         }
@@ -7127,21 +7225,16 @@ unsafe fn check_detector_progress(now: u32, active: bool) {
     let stall_win = read_volatile(addr_of_mut!((*ofdm).rx_stall_windows)).saturating_add(1);
     write_volatile(addr_of_mut!((*ofdm).rx_stall_windows), stall_win);
     let demf_latched = read_mmio(DEMFRONT_IRQ_STATUS) & 0x180 == 0x180;
+    let ctrl_stuck = read_mmio(RXTD_OFDM_CTRL_420) != 0;
+    let ev_stuck = (read_mmio(RXTD_IRQ_EV_STAT) & 0x01EF) != 0;
+    let cca_frozen = cca_hi == last.cca_hi;
     if read_volatile(addr_of_mut!((*tx).tx_in_flight)) == 0
         && read_volatile(addr_of_mut!((*tx).rxtd_gated_for_tx)) == 0
-        && (demf_latched || stall_win >= 3)
-        && read_mmio(RXTD_OFDM_CTRL_420) == 0
-        && read_mmio(RXTD_IRQ_STATUS) & 0x090a == 0
+        && ((stall_win >= 3 && (demf_latched || ctrl_stuck || ev_stuck || cca_frozen))
+            || stall_win >= 10)
     {
         write_volatile(addr_of_mut!((*ofdm).rx_stall_windows), 0);
-        // Pure software W1C/ungate under `BASEPRI = 0x80` (ZERO `PRIMASK`/`disable_irqs()` and
-        // ZERO `RXTD_SW_RST_CTRL` pulse so priority-0 TX IRQs and `RXTD -> DEMFRONT` stay spotless).
-        if !is_rxtd_gated_for_tx() {
-            write_mmio(RXTD_IRQ_EV_STAT, 0xFFFF_FFFF);
-            write_mmio(RXTD_IRQ_STATUS, 0xFFFF_FFFF);
-            write_mmio(DEMFRONT_IRQ_STATUS, 0x0000_0185u32);
-            systick::dsb();
-        }
+        recover_2g_rxtd_idle_no_rst();
     }
 }
 
@@ -7469,6 +7562,15 @@ pub fn handle_rxtd_dfs_irq(irq_num: u32) {
                         }
                         write_mmio(RXTD_IRQ_STATUS, 0x0000_001Au32);
                         systick::dsb();
+                    } else if read_volatile(addr_of_mut!((*eng).cck_sync_armed)) != 8 {
+                        // Discard stale 2.4 GHz FFT/AGC latches on an idle detector abort
+                        // without touching `DEMFRONT_IRQ_CLEAR` or `RXTD_SW_RST_CTRL`.
+                        write_mmio(RXTD_OFDM_CTRL_420, 0);
+                        write_mmio(RXTD_OFDM_WIN_424, 0);
+                        write_mmio(RXTD_AGC_STATE_CLR2, 0);
+                        write_mmio(RXTD_IRQ_EV_STAT, 0xFFFF_FFFF);
+                        write_mmio(RXTD_IRQ_STATUS, 0x0000_001Au32);
+                        systick::dsb();
                     }
                 }
                 publish_cck_xray(true);
@@ -7542,8 +7644,12 @@ pub fn handle_rxtd_dfs_irq(irq_num: u32) {
                 write_volatile(addr_of_mut!((*timing)[18]), (t418 & 0xffff_0000) | 0x28);
                 write_volatile(addr_of_mut!((*timing)[20]), 0x0001_0000 | fft_start);
                 write_volatile(addr_of_mut!((*timing)[21]), fft_win);
-                dmac1_load_channel(1, addr_of_mut!((*ofdm).d1_schedule[0]));
-                dmac1_trigger_channel(1);
+                if !is_rxtd_gated_for_tx()
+                    && read_volatile(addr_of_mut!((*ofdm).rx_needs_recovery)) == 0
+                {
+                    dmac1_load_channel(1, addr_of_mut!((*ofdm).d1_schedule[0]));
+                    dmac1_trigger_channel(1);
+                }
 
                 let coupled = is_5g && crate::pcss_ipc::is_coupled_secondary();
                 if trained == 0 {
@@ -7646,7 +7752,11 @@ pub fn handle_rxtd_dfs_irq(irq_num: u32) {
                     timing,
                     (current & 0xffff_0000) | (current.wrapping_add(step) & 0xffff),
                 );
-                dmac1_trigger_channel(1);
+                if !is_rxtd_gated_for_tx()
+                    && read_volatile(addr_of_mut!((*ofdm).rx_needs_recovery)) == 0
+                {
+                    dmac1_trigger_channel(1);
+                }
                 let _tripped = bump_ofdm_irq_and_check_storm(ofdm);
                 if is_5g {
                     publish_cck_xray(true);
@@ -8111,11 +8221,15 @@ pub fn handle_demfront_irq(irq_num: u32) {
                         & 0xFFFF;
                     write_volatile(addr_of_mut!((*ofdm).fft_start_ts), next_start);
                     write_volatile(addr_of_mut!((*ofdm).fft_win_ts), next_win);
-                    write_mmio(RXTD_OFDM_CTRL_420, 0x0001_0000 | next_start);
-                    write_mmio(RXTD_OFDM_WIN_424, next_win);
-                    write_demf_sym_cfg_mmio(ofdm, coupled, 2);
-                    write_mmio(ROBE4_CFG_4050, 1);
-                    write_mmio(ROBE4_CFG_4054, 0);
+                    if !is_rxtd_gated_for_tx()
+                        && read_volatile(addr_of_mut!((*ofdm).rx_needs_recovery)) == 0
+                    {
+                        write_mmio(RXTD_OFDM_CTRL_420, 0x0001_0000 | next_start);
+                        write_mmio(RXTD_OFDM_WIN_424, next_win);
+                        write_demf_sym_cfg_mmio(ofdm, coupled, 2);
+                        write_mmio(ROBE4_CFG_4050, 1);
+                        write_mmio(ROBE4_CFG_4054, 0);
+                    }
                     systick::dsb();
                     Nvic::clear_pending_irq(irq_num);
                 }
@@ -8214,12 +8328,16 @@ pub fn handle_demfront_irq(irq_num: u32) {
                     read_volatile(addr_of_mut!((*ofdm).fft_win_ts)).wrapping_add(0x0780) & 0xFFFF;
                 write_volatile(addr_of_mut!((*ofdm).fft_start_ts), next_start);
                 write_volatile(addr_of_mut!((*ofdm).fft_win_ts), next_win);
-                write_mmio(RXTD_OFDM_CTRL_420, 0x0001_0000 | next_start);
-                write_mmio(RXTD_OFDM_WIN_424, next_win);
-                write_demf_sym_cfg_mmio(ofdm, coupled, 2);
-                write_mmio(ROBE4_CFG_4050, 1);
-                write_mmio(ROBE4_CFG_4054, 0);
-                dmac_trigger_channel(PCSS_DMAC3_BASE, 0);
+                if !is_rxtd_gated_for_tx()
+                    && read_volatile(addr_of_mut!((*ofdm).rx_needs_recovery)) == 0
+                {
+                    write_mmio(RXTD_OFDM_CTRL_420, 0x0001_0000 | next_start);
+                    write_mmio(RXTD_OFDM_WIN_424, next_win);
+                    write_demf_sym_cfg_mmio(ofdm, coupled, 2);
+                    write_mmio(ROBE4_CFG_4050, 1);
+                    write_mmio(ROBE4_CFG_4054, 0);
+                    dmac_trigger_channel(PCSS_DMAC3_BASE, 0);
+                }
                 systick::dsb();
                 Nvic::clear_pending_irq(irq_num);
                 publish_cck_xray(true);

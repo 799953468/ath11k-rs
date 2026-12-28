@@ -165,8 +165,10 @@ const WMI_TAG_REG_RULE: u16 = 0x0262;
 const HTT_H2T_MSG_TYPE_VERSION_REQ: u8 = 0x00;
 const HTT_H2T_MSG_TYPE_SRING_SETUP: u8 = 0x0b;
 const HTT_H2T_MSG_TYPE_RX_RING_SELECTION_CFG: u8 = 0x0c;
+const HTT_H2T_MSG_TYPE_EXT_STATS_CFG: u8 = 0x0d;
 const HTT_H2T_MSG_TYPE_PPDU_STATS_CFG: u8 = 0x11;
 const HTT_T2H_MSG_TYPE_VERSION_CONF: u32 = 0x0003_0000; // major=3, minor=0, type=0
+const HTT_T2H_MSG_TYPE_EXT_STATS_CONF: u32 = 0x0000_001c;
 
 /// AST search hash advertised in `HTT_T2H_MSG_TYPE_PEER_MAP2` (aligned with `peer::AST_HASH`).
 const PEER_AST_HASH: u16 = 0;
@@ -240,8 +242,16 @@ impl T2hRetryQueue {
         self.count = 0;
     }
 
-    fn is_empty(&self) -> bool {
-        self.count == 0
+    fn is_empty_for(&self, ce_id: u8) -> bool {
+        let mut i = 0usize;
+        while i < self.count {
+            let idx = (self.head + i) % T2H_RETRY_SLOTS;
+            if self.slots[idx].ce_id == ce_id {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     fn push(&mut self, ce_id: u8, frame: &[u8]) -> bool {
@@ -257,15 +267,41 @@ impl T2hRetryQueue {
         true
     }
 
+    /// Drain queued T2H frames while preserving strict FIFO order *within* each CE pipe
+    /// without allowing a transiently full `CE1` (`HTT`) to head-of-line block `CE2` (`WMI`)
+    /// or vice versa.
     fn flush(&mut self, ce_dma: &mut CeDmaEngine) {
-        while self.count > 0 {
-            let slot = &self.slots[self.head];
-            let len = (slot.len as usize).min(T2H_RETRY_MAX_FRAME);
-            if !ce_dma.send_t2h(slot.ce_id, &slot.data[..len]) {
-                break;
+        let mut blocked_ce_mask = 0u32;
+        let mut pos = 0usize;
+        while pos < self.count {
+            let idx = (self.head + pos) % T2H_RETRY_SLOTS;
+            let ce_id = self.slots[idx].ce_id;
+            let ce_bit = 1u32 << (u32::from(ce_id) & 31);
+            if (blocked_ce_mask & ce_bit) != 0 {
+                pos += 1;
+                continue;
             }
-            self.head = (self.head + 1) % T2H_RETRY_SLOTS;
-            self.count -= 1;
+            let len = (self.slots[idx].len as usize).min(T2H_RETRY_MAX_FRAME);
+            if !ce_dma.send_t2h(ce_id, &self.slots[idx].data[..len]) {
+                blocked_ce_mask |= ce_bit;
+                pos += 1;
+                continue;
+            }
+            // Remove entry `pos` cleanly while preserving relative order of remaining entries.
+            if pos == 0 {
+                self.head = (self.head + 1) % T2H_RETRY_SLOTS;
+                self.count -= 1;
+            } else {
+                let mut k = pos;
+                while k + 1 < self.count {
+                    let dst = (self.head + k) % T2H_RETRY_SLOTS;
+                    let src = (self.head + k + 1) % T2H_RETRY_SLOTS;
+                    self.slots[dst] = self.slots[src];
+                    k += 1;
+                }
+                self.tail = (self.tail + T2H_RETRY_SLOTS - 1) % T2H_RETRY_SLOTS;
+                self.count -= 1;
+            }
         }
     }
 }
@@ -277,9 +313,9 @@ unsafe impl Sync for T2hRetryCell {}
 static T2H_RETRY_QUEUE: T2hRetryCell = T2hRetryCell(UnsafeCell::new(T2hRetryQueue::new()));
 
 #[inline]
-fn t2h_retry_is_empty() -> bool {
+fn t2h_retry_is_empty_for(ce_id: u8) -> bool {
     // SAFETY: Single-threaded bare-metal Q6 T0 execution.
-    unsafe { (*T2H_RETRY_QUEUE.0.get()).is_empty() }
+    unsafe { (*T2H_RETRY_QUEUE.0.get()).is_empty_for(ce_id) }
 }
 
 #[inline]
@@ -561,10 +597,10 @@ impl HtcWmiHttEngine {
     }
 
     /// Transmit a critical T2H control/completion frame without silently dropping on transient
-    /// CE ring backpressure; falls back to the static `.bss` FIFO retry queue.
+    /// CE ring backpressure; falls back to the static `.bss` FIFO retry queue per CE pipe.
     fn send_t2h_reliable(&mut self, ce_dma: &mut CeDmaEngine, ce_id: u8, frame: &[u8]) -> bool {
         t2h_retry_flush(ce_dma);
-        if t2h_retry_is_empty() && ce_dma.send_t2h(ce_id, frame) {
+        if t2h_retry_is_empty_for(ce_id) && ce_dma.send_t2h(ce_id, frame) {
             return true;
         }
         if t2h_retry_push(ce_id, frame) {
@@ -1250,7 +1286,7 @@ impl HtcWmiHttEngine {
             let mut ota_rx_count = 0usize;
             while ota_rx_count < 4 {
                 if let Some(meta) = radio_hw::poll_ota_tx_rx(rx_scratch) {
-                    let delivered = t2h_retry_is_empty()
+                    let delivered = t2h_retry_is_empty_for(CE_WMI_T2H)
                         && ce_dma.t2h_free_slots(CE_WMI_T2H) >= CE2_MGMT_RX_RESERVE_SLOTS
                         && self.send_wmi_mgmt_rx(ce_dma, &meta, rx_scratch);
                     if !delivered {
@@ -2590,7 +2626,7 @@ impl HtcWmiHttEngine {
                     #[cfg(feature = "hk09_5g_phya1")]
                     {
                         let ce2_free = (ce_dma.t2h_free_slots(CE_WMI_T2H) as u16) & 0x1f;
-                        let retry_ok = if t2h_retry_is_empty() {
+                        let retry_ok = if t2h_retry_is_empty_for(CE_WMI_T2H) {
                             1u16 << 13
                         } else {
                             0u16
@@ -2697,6 +2733,23 @@ impl HtcWmiHttEngine {
             }
             HTT_H2T_MSG_TYPE_RX_RING_SELECTION_CFG => {
                 radio_hw::on_htt_rx_ring_selection_cfg_raw(payload);
+            }
+            HTT_H2T_MSG_TYPE_EXT_STATS_CFG => {
+                // Linux `ath11k` debugfs `htt_stats` sends `struct htt_ext_stats_cfg_cmd`
+                // (28 B: `w0=msg_type|pdev_mask`, `w1..w4=cfg_param0..3`, `w5=cookie_lsb`,
+                // `w6=cookie_msb`) and waits 3 s for `HTT_T2H_MSG_TYPE_EXT_STATS_CONF (0x1c)`
+                // with `info1 bit[31] = DONE`. Reply immediately so debugfs never times out.
+                if payload.len() >= 28 {
+                    let cookie_lsb = read_u32_le(payload, 20);
+                    let cookie_msb = read_u32_le(payload, 24);
+                    let mut conf = [0u8; HTC_HDR_SIZE + 16];
+                    write_htc_hdr(&mut conf, EP_HTT, 16);
+                    write_u32_le(&mut conf, 8, HTT_T2H_MSG_TYPE_EXT_STATS_CONF);
+                    write_u32_le(&mut conf, 12, cookie_lsb);
+                    write_u32_le(&mut conf, 16, cookie_msb);
+                    write_u32_le(&mut conf, 20, 1u32 << 31); // DONE = 1, tlv_len = 0
+                    let _ = self.send_t2h_with_credits(ce_dma, CE_HTC_HTT_T2H, EP_HTT, &conf);
+                }
             }
             HTT_H2T_MSG_TYPE_PPDU_STATS_CFG => {
                 // Linux `struct htt_ppdu_stats_cfg_cmd` is 4 bytes (`dp.h:552-559`):

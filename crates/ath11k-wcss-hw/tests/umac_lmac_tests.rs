@@ -2356,3 +2356,127 @@ fn ht20_1ss_mcs0_to_mcs7_pdg_tlvs_and_fallback_series_encode_exact_fields() {
     )
     .is_err());
 }
+
+#[test]
+fn ampdu_cmd_type2_encodes_1_2_and_6_mpdus_with_ba64_and_wraps_seq() {
+    use ath11k_wcss_hw::umac_lmac_hw::{
+        build_local_ampdu_tx_with_tx_rate, decode_hw_tlv_header, HtTxRate, LegacyTxRate,
+        TxRateSpec, HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS, HWSCH_CMD_TYPE2_MSDU_LINK_OFF,
+        PCU_RESPONSE_TYPE_BA_64BIT,
+    };
+
+    let mut tlv_buf = [0u8; HWSCH_CMD_TYPE2_TLV_BUF_SIZE];
+    let params = HwschTxFrameParams {
+        tlv_base_paddr: 0x4b96_a000,
+        frame_paddr: 0x4b96_0000,
+        frame_len_no_fcs: 140,
+        ppdu_id: 33,
+        ring_idx: 9,
+        mac_id: 1,
+        vdev_id: 1,
+        is_5ghz: false,
+        is_beacon: false,
+        no_ack: false,
+        frame_ctl: 0x0288,
+        seq_num: 4094,
+        ra_mac: [2; 6],
+        ta_mac: [1; 6],
+        tx_chain_mask: 1,
+        tx_power_half_dbm: 20,
+    };
+    let spec = TxRateSpec::ht20(HtTxRate::mcs5(), 4);
+    let word = |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+    let all_mpdus: [(u32, u16); HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS] = [
+        (0x4b96_0000, 140),
+        (0x4b96_0100, 141),
+        (0x4b96_0200, 142),
+        (0x4b96_0300, 143),
+        (0x4b96_0400, 512),
+        (0x4b96_0800, 1480),
+    ];
+
+    for count in [1usize, 2, 6] {
+        let mpdus = &all_mpdus[..count];
+        let cmd = build_local_ampdu_tx_with_tx_rate(&mut tlv_buf, &params, mpdus, Some(spec))
+            .expect("valid HT20 A-MPDU");
+        assert_eq!((cmd.flags0 >> 25) & 0xf, 4);
+        assert_eq!(word(&tlv_buf, 0x17c), PCU_RESPONSE_TYPE_BA_64BIT << 3);
+        assert_eq!(word(&tlv_buf, 0x25c), 0x0640_0000 | (count as u32));
+
+        let mut expected_bytes = 0u32;
+        for (i, &(_, len)) in mpdus.iter().enumerate() {
+            let with_fcs = u32::from(len) + 4;
+            expected_bytes += if i + 1 < count {
+                4 + ((with_fcs + 3) & !3)
+            } else {
+                4 + with_fcs
+            };
+        }
+        assert_eq!(word(&tlv_buf, 0x250), expected_bytes);
+        assert_eq!(word(&tlv_buf, 0x254), expected_bytes);
+
+        let link_paddr = params.tlv_base_paddr as u32 + HWSCH_CMD_TYPE2_MSDU_LINK_OFF as u32;
+        for (slot, &(paddr, len)) in mpdus.iter().enumerate() {
+            let off = 0x3bc + slot * 24;
+            assert_eq!(decode_hw_tlv_header(word(&tlv_buf, off)), (0x096, 20, 0));
+            assert_eq!(word(&tlv_buf, off + 0x04), link_paddr);
+            assert_eq!(word(&tlv_buf, off + 0x08), 0);
+            let seq = (u32::from(params.seq_num) + slot as u32) & 0x0fff;
+            let expected_w2 =
+                (slot as u32) | ((u32::from(len) + 4) << 4) | (seq << 18) | (1u32 << 30);
+            assert_eq!(word(&tlv_buf, off + 0x0c), expected_w2);
+            assert_eq!(word(&tlv_buf, off + 0x14), 1u32 << 16);
+
+            let entry = HWSCH_CMD_TYPE2_MSDU_LINK_OFF + 0x08 + slot * 16;
+            assert_eq!(word(&tlv_buf, entry), paddr);
+            assert_eq!(word(&tlv_buf, entry + 0x04), 0);
+            assert_eq!(word(&tlv_buf, entry + 0x08), 1 << 29);
+            assert_eq!(word(&tlv_buf, entry + 0x0c), (u32::from(len) << 3) | 2);
+        }
+
+        if count < 6 {
+            let dummy_off = 0x3bc + count * 24;
+            let expected_dummy_len = ((6 - count) * 24 - 4) as u16;
+            assert_eq!(
+                decode_hw_tlv_header(word(&tlv_buf, dummy_off)),
+                (0x06d, expected_dummy_len, 0)
+            );
+        }
+        assert_eq!(decode_hw_tlv_header(word(&tlv_buf, 0x44c)), (0x117, 0, 0));
+        assert_eq!(word(&tlv_buf, 0x454), 4094);
+        assert_eq!(word(&tlv_buf, 0x458), (1u32 << count) - 1);
+    }
+
+    // Reject invalid counts, non-HT rates, beacon/no_ack, zero address, and short MPDUs.
+    assert!(build_local_ampdu_tx_with_tx_rate(&mut tlv_buf, &params, &[], Some(spec)).is_err());
+    let seven = [(0x4b96_0000, 100); 7];
+    assert!(build_local_ampdu_tx_with_tx_rate(&mut tlv_buf, &params, &seven, Some(spec)).is_err());
+    assert!(build_local_ampdu_tx_with_tx_rate(
+        &mut tlv_buf,
+        &params,
+        &all_mpdus[..2],
+        Some(TxRateSpec::legacy(LegacyTxRate::Ofdm54M, 3)),
+    )
+    .is_err());
+    assert!(
+        build_local_ampdu_tx_with_tx_rate(&mut tlv_buf, &params, &all_mpdus[..2], None).is_err()
+    );
+    let no_ack = HwschTxFrameParams {
+        no_ack: true,
+        ..params
+    };
+    assert!(
+        build_local_ampdu_tx_with_tx_rate(&mut tlv_buf, &no_ack, &all_mpdus[..2], Some(spec))
+            .is_err()
+    );
+    assert!(
+        build_local_ampdu_tx_with_tx_rate(&mut tlv_buf, &params, &[(0, 100)], Some(spec),).is_err()
+    );
+    assert!(build_local_ampdu_tx_with_tx_rate(
+        &mut tlv_buf,
+        &params,
+        &[(0x4b96_0000, 20)],
+        Some(spec),
+    )
+    .is_err());
+}

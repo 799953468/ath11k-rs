@@ -795,3 +795,70 @@ impl TxBaSessionTable {
         self.next_dialog_token = 1;
     }
 }
+
+/// Decoded hardware 64-bit Compressed BlockAck status from IPQ8074 `HWSCH` Ring 9
+/// `WIFITX_FES_STATUS_ACK_OR_BA_E` (TLV tag `0x0e9`, payload length 40 bytes).
+///
+/// Verified against stock IPQ8074 `hw2.0` `q6_fw.elf` (`#429`, `0x4b240b70` + `0x4b242fb4`):
+/// - `w1[1:0]`: `ack_ba_status` (`0` = Basic ACK / empty bitmap, `3` = Compressed BA bitmap valid)
+/// - `w1[27:16]`: 12-bit BlockAck Starting Sequence Number (`ssn`, `0..=4095`)
+/// - `w3`: `ba_bitmap[31:0]`
+/// - `w4`: `ba_bitmap[63:32]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CompressedBaStatus {
+    /// Hardware `ack_ba_status` (`0` = Basic ACK, `3` = valid Compressed BA bitmap).
+    pub status: u8,
+    /// 12-bit Starting Sequence Number (`0..=4095`).
+    pub ssn: u16,
+    /// 64-bit Compressed BlockAck bitmap (`bit[k]` = ACK for `(ssn + k) & 0x0fff`).
+    pub bitmap: u64,
+}
+
+impl CompressedBaStatus {
+    /// Hardware TLV tag for `WIFITX_FES_STATUS_ACK_OR_BA_E`.
+    pub const TLV_TAG: u16 = 0x0e9;
+    /// Hardware `w1[1:0]` value for a Basic ACK (no BlockAck bitmap).
+    pub const STATUS_BASIC_ACK: u8 = 0;
+    /// Hardware `w1[1:0]` value for a valid Compressed BlockAck bitmap (`q6_fw.elf 0x4b242fb4`).
+    pub const STATUS_BA_VALID: u8 = 3;
+
+    /// Decode `WIFITX_FES_STATUS_ACK_OR_BA_E` payload words (`w1`, `w3`, `w4`).
+    pub const fn from_hw_words(w1: u32, w3: u32, w4: u32) -> Self {
+        Self {
+            status: (w1 & 0x03) as u8,
+            ssn: ((w1 >> 16) & 0x0fff) as u16,
+            bitmap: (w3 as u64) | ((w4 as u64) << 32),
+        }
+    }
+
+    /// Returns `true` when hardware reported a valid Compressed BA bitmap (`status == 3`).
+    pub const fn is_valid(&self) -> bool {
+        self.status == Self::STATUS_BA_VALID
+    }
+
+    /// Returns `true` when hardware reported a Basic ACK (`status == 0`, no BA bitmap).
+    pub const fn is_basic_ack(&self) -> bool {
+        self.status == Self::STATUS_BASIC_ACK
+    }
+
+    /// Returns `true` iff 12-bit 802.11 sequence number `seq_num` is acknowledged inside
+    /// `[ssn, ssn + 64)` modulo 4096.
+    pub const fn is_seq_acked(&self, seq_num: u16) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
+        let delta = seq_num.wrapping_sub(self.ssn) & 0x0fff;
+        delta < 64 && ((self.bitmap >> delta) & 1) != 0
+    }
+
+    /// Count how many sequence numbers in `seqs` were acknowledged by this Compressed BA.
+    pub fn count_acked(&self, seqs: &[u16]) -> usize {
+        let mut acked = 0usize;
+        for &seq in seqs {
+            if self.is_seq_acked(seq) {
+                acked += 1;
+            }
+        }
+        acked
+    }
+}

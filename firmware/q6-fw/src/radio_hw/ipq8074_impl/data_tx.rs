@@ -4,11 +4,16 @@
 use super::super::{group_slot, PEER_KEYS};
 use super::{
     mac_idx_to_wmac, mgmt_cmd_ring_paddr, submit_hwsch_cmd, zero_ddr, HwschController,
-    MacSafeState, PhysMmio, VdevBeaconSlot, HWSCH_CMD_TYPE2_TLV_BUF_SIZE, HWSCH_RING_MGMT,
-    MGMT_TX_TIMEOUT_TICKS,
+    MacSafeState, PhysMmio, VdevBeaconSlot, AMPDU_FRAME_BASE, AMPDU_FRAME_CAPACITY,
+    HWSCH_CMD_TYPE2_TLV_BUF_SIZE, HWSCH_RING_MGMT, MGMT_TX_TIMEOUT_TICKS,
 };
 use crate::htc_wmi_htt::MAX_PEERS;
 use crate::smem;
+use ath11k_ipq_fw::ba::{
+    classify_block_ack_action_frame, parse_addba_resp, parse_delba, AddbaRequestParams,
+    CompressedBaStatus, TxBaSessionTable, ACTION_ADDBA_RESP, ACTION_DELBA, BA_DEFAULT_WIN_SIZE,
+    DELBA_REASON_END_BA,
+};
 use ath11k_ipq_fw::wmi::{
     beacon_tim_dtim_info, mark_beacon_tim_group_buffered, Adaptive2gRateControl, Legacy2gRate,
     LinuxPeerCapabilities, Rate2gChoice,
@@ -20,7 +25,9 @@ use ath11k_wcss_hw::ap_tx::{
 use ath11k_wcss_hw::rf_cal::SINGLE_CHAIN_0_MASK;
 use ath11k_wcss_hw::umac_lmac_hw::{
     HtTxRate, HwschTxEvent, LegacyTxRate, PendingHwschTx, TxRate, TxRateSpec,
+    HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS,
 };
+use core::mem::MaybeUninit;
 use core::slice;
 
 const PM_POLL_US: u32 = 500;
@@ -29,6 +36,20 @@ const DTIM_CABQ_MAX_MSDU: usize = 1600;
 const DTIM_CABQ_MAX_DTIMS: u8 = 2;
 const DATA_UNICAST_RETRIES: u8 = 6;
 const FC_MORE_DATA_HI_BIT: u8 = 1 << 5;
+/// Initiate Immediate TX BlockAck after this many consecutive ACKed QoS data frames on a TID.
+const BA_ADDBA_TRIGGER_ACKS: u8 = 4;
+/// Wait up to 10 TBTTs (~1 s) for an inbound ADDBA Response before backing off.
+const BA_PENDING_TIMEOUT_BCNS: u16 = 10;
+/// Base retry cooldown in TBTTs (~3 s, backed off up to 8x) after rejection/timeout/DELBA.
+const BA_RETRY_COOLDOWN_BCNS: u16 = 30;
+
+/// Pending Q6-originated IEEE 802.11 ADDBA Request queued for Ring 9 Mgmt TX.
+#[derive(Clone, Copy)]
+pub(super) struct PendingAddbaTx {
+    pub vdev_id: u8,
+    pub peer_id: u16,
+    pub params: AddbaRequestParams,
+}
 
 const _: () = assert!(super::RX_PEER_DDR_BASE + MAX_PEERS as u32 * 448 <= TCL_EXIT_BASE);
 const _: () = assert!(DATA_FRAME_BASE + FRAME_CAPACITY as u32 <= super::BCN_TMPL_DDR_BASE);
@@ -78,7 +99,10 @@ pub(super) struct DataTxOutcome {
     pub vdev_id: u8,
     pub tid: u8,
     pub seq_num: u16,
-    pub frame_len: u16,
+    pub success_bytes: u32,
+    pub mpdu_tried: u8,
+    pub mpdu_success: u8,
+    pub is_ampdu: bool,
     pub preamble: u8,
     pub mcs_or_rate_code: u8,
     pub rate_kbps: u32,
@@ -140,9 +164,31 @@ enum Transfer {
         started: u32,
         ticks: u32,
     },
+    ScheduledBatch {
+        mac_idx: usize,
+        tx: PendingHwschTx,
+        peer_id: u16,
+        vdev_id: u8,
+        tid: u8,
+        count: u8,
+        seqs: [u16; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS],
+        mpdu_lens: [u16; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS],
+        preamble: u8,
+        mcs_or_rate_code: u8,
+        rate_kbps: u32,
+        bw_mhz: u16,
+        gi: u8,
+        started: u32,
+        ticks: u32,
+    },
     Releasing {
         peer_id: u16,
         delivered: bool,
+    },
+    ReleasingBatch {
+        peer_id: u16,
+        count: u8,
+        acked_mask: u8,
     },
 }
 
@@ -165,6 +211,14 @@ pub(super) struct State {
     cabq: [[DtimCabqSlot; DTIM_CABQ_SLOTS]; 2],
     cabq_last_dtim_vdev: [Option<u8>; 2],
     wake_at: [Option<u32>; 2],
+    /// Per-`(peer_id, tid)` TX Immediate BlockAck session table (`Wave 3A-1`, zero heap).
+    tx_ba: TxBaSessionTable,
+    /// Per-`(peer_id, tid)` consecutive ACKed QoS data frame count used to trigger ADDBA.
+    ba_tx_ok_streak: [[u8; 8]; MAX_PEERS + 1],
+    /// Pending Q6-originated ADDBA Request awaiting Ring 9 submission on each MAC.
+    pending_addba: [Option<PendingAddbaTx>; 2],
+    /// Most recent decoded `0x0e9` 64-bit Compressed BlockAck status per MAC.
+    last_ba_status: [Option<CompressedBaStatus>; 2],
 }
 
 impl State {
@@ -183,6 +237,10 @@ impl State {
             cabq: [[DtimCabqSlot::empty(); DTIM_CABQ_SLOTS]; 2],
             cabq_last_dtim_vdev: [None; 2],
             wake_at: [None; 2],
+            tx_ba: TxBaSessionTable::new(),
+            ba_tx_ok_streak: [[0; 8]; MAX_PEERS + 1],
+            pending_addba: [None; 2],
+            last_ba_status: [None; 2],
         }
     }
 
@@ -368,12 +426,68 @@ impl State {
 
     pub(super) fn beacon_tick(&mut self, index: usize) {
         self.rings.beacon_tick(index as u8 + 1);
+        if index == 1 {
+            let _ = self.tx_ba.tick_all(BA_RETRY_COOLDOWN_BCNS);
+        }
+    }
+
+    /// Pop a Q6-originated ADDBA Request ready for Ring 9 Mgmt TX on `index`.
+    pub(super) fn take_pending_addba(&mut self, index: usize) -> Option<PendingAddbaTx> {
+        self.pending_addba.get_mut(index)?.take()
+    }
+
+    /// Feed an inbound decrypted Management Action frame from `peer_id` into the TX BA table.
+    pub(super) fn on_rx_block_ack_action(&mut self, peer_id: u16, frame: &[u8]) {
+        match classify_block_ack_action_frame(frame) {
+            Some(ACTION_ADDBA_RESP) => {
+                if let Some(resp) = parse_addba_resp(frame) {
+                    let _ = self
+                        .tx_ba
+                        .on_addba_resp(peer_id, &resp, BA_RETRY_COOLDOWN_BCNS);
+                }
+            }
+            Some(ACTION_DELBA) => {
+                if let Some(delba) = parse_delba(frame) {
+                    let _ = self.tx_ba.on_delba(peer_id, &delba, BA_RETRY_COOLDOWN_BCNS);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Record the latest valid hardware `0x0e9` 64-bit Compressed BlockAck status for `index`.
+    pub(super) fn on_hw_compressed_ba(&mut self, index: usize, ba: CompressedBaStatus) {
+        if ba.is_valid() {
+            if let Some(slot) = self.last_ba_status.get_mut(index) {
+                *slot = Some(ba);
+            }
+        }
+    }
+
+    /// Return the negotiated TX BlockAck window size when `(peer_id, tid)` is active.
+    #[allow(dead_code)]
+    pub(super) fn active_ba_win_size(&self, peer_id: u16, tid: u8) -> Option<u16> {
+        self.tx_ba.active_win_size(peer_id, tid)
     }
 
     /// Discard PS-buffered frames for `peer` (e.g. on PTK install/rekey) while preserving
     /// peer sequence counters and adaptive HT20/OFDM rate control capabilities.
     pub(super) fn discard_buffered_for_peer(&mut self, index: usize, peer: u16) {
         self.rings.discard_buffered(index as u8 + 1, Some(peer));
+        let slot = usize::from(peer);
+        if (1..=MAX_PEERS).contains(&slot) {
+            let mut tid = 0u8;
+            while tid < 8 {
+                let _ = self.tx_ba.teardown_local(
+                    peer,
+                    tid,
+                    DELBA_REASON_END_BA,
+                    BA_PENDING_TIMEOUT_BCNS,
+                );
+                self.ba_tx_ok_streak[slot][usize::from(tid)] = 0;
+                tid += 1;
+            }
+        }
         if let Transfer::Scheduled {
             mac_idx,
             peer_id,
@@ -388,21 +502,139 @@ impl State {
     }
 
     /// Full peer teardown on `WMI_PEER_DELETE_CMDID`: discard buffered frames AND reset
-    /// sequence numbers and adaptive rate control state for `peer`.
+    /// sequence numbers, TX BlockAck sessions, and adaptive rate control state for `peer`.
     pub(super) fn retire_peer(&mut self, index: usize, peer: u16) {
         self.discard_buffered_for_peer(index, peer);
+        self.tx_ba.retire_peer(peer);
+        if let Some(pending) = self.pending_addba.get_mut(index) {
+            if pending.is_some_and(|req| req.peer_id == peer) {
+                *pending = None;
+            }
+        }
         let slot = usize::from(peer);
         if (1..=MAX_PEERS).contains(&slot) {
             self.peer_sequences[slot] = [0; 17];
+            self.ba_tx_ok_streak[slot] = [0; 8];
             self.peer_rc[slot] = Adaptive2gRateControl::default_2g();
         }
     }
 
     pub(super) fn scheduled(&self, index: usize) -> bool {
-        matches!(self.transfer, Transfer::Scheduled { mac_idx, .. } if mac_idx == index)
+        matches!(
+            self.transfer,
+            Transfer::Scheduled { mac_idx, .. } | Transfer::ScheduledBatch { mac_idx, .. }
+                if mac_idx == index
+        )
     }
 
     pub(super) fn observe(&mut self, index: usize, event: HwschTxEvent) -> Option<DataTxOutcome> {
+        if let Transfer::ScheduledBatch {
+            mac_idx,
+            tx,
+            peer_id,
+            vdev_id,
+            tid,
+            count,
+            seqs,
+            mpdu_lens,
+            preamble,
+            mcs_or_rate_code,
+            rate_kbps,
+            bw_mhz,
+            gi,
+            started,
+            ..
+        } = &mut self.transfer
+        {
+            if *mac_idx != index {
+                return None;
+            }
+            let sched_cmdid = (tx.schedule_id & 0xffff) as u16;
+            let status = tx.observe(event)?;
+            clear_ampdu_staging();
+
+            let pid = *peer_id;
+            let vid = *vdev_id;
+            let tx_tid = *tid;
+            let cnt = usize::from(*count).min(HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS);
+            let seq_copy = *seqs;
+            let len_copy = *mpdu_lens;
+            let pre = *preamble;
+            let mcs = *mcs_or_rate_code;
+            let kbps = *rate_kbps;
+            let bw = *bw_mhz;
+            let gi_val = *gi;
+            let started_tsf = *started;
+
+            let ba = self.last_ba_status[index].take();
+            let mut acked_mask = 0u8;
+            let mut mpdu_acked = 0u8;
+            let mut success_bytes = 0u32;
+            if let Some(ba) = ba {
+                let mut i = 0usize;
+                while i < cnt {
+                    if ba.is_seq_acked(seq_copy[i]) {
+                        acked_mask |= 1u8 << i;
+                        mpdu_acked = mpdu_acked.saturating_add(1);
+                        success_bytes = success_bytes.saturating_add(u32::from(len_copy[i]));
+                    }
+                    i += 1;
+                }
+            } else if status == 0 {
+                acked_mask = if cnt >= 8 { 0xff } else { (1u8 << cnt) - 1 };
+                mpdu_acked = cnt as u8;
+                let mut i = 0usize;
+                while i < cnt {
+                    success_bytes = success_bytes.saturating_add(u32::from(len_copy[i]));
+                    i += 1;
+                }
+            }
+
+            let slot = usize::from(pid);
+            if index == 1 && (1..=MAX_PEERS).contains(&slot) {
+                let mut i = 0usize;
+                while i < cnt {
+                    let ok = (acked_mask & (1u8 << i)) != 0;
+                    self.peer_rc[slot].on_tx_result(ok);
+                    i += 1;
+                }
+                if mpdu_acked > 0 && tx_tid < 8 && cnt > 0 {
+                    let next_ssn = seq_copy[cnt - 1].wrapping_add(1) & 0x0fff;
+                    self.tx_ba.update_active_ssn(pid, tx_tid, next_ssn);
+                }
+            }
+
+            self.transfer = Transfer::ReleasingBatch {
+                peer_id: pid,
+                count: cnt as u8,
+                acked_mask,
+            };
+            return Some(DataTxOutcome {
+                status: if mpdu_acked > 0 { 0 } else { status.max(1) },
+                peer_id: pid,
+                vdev_id: vid,
+                tid: tx_tid,
+                seq_num: seq_copy[0],
+                success_bytes,
+                mpdu_tried: cnt as u8,
+                mpdu_success: mpdu_acked,
+                is_ampdu: true,
+                preamble: pre,
+                mcs_or_rate_code: mcs,
+                rate_kbps: kbps,
+                bw_mhz: bw,
+                gi: gi_val,
+                is_group: false,
+                started_tsf,
+                sched_cmdid,
+                retries: if usize::from(mpdu_acked) == cnt {
+                    0
+                } else {
+                    DATA_UNICAST_RETRIES
+                },
+            });
+        }
+
         let Transfer::Scheduled {
             mac_idx,
             tx,
@@ -461,7 +693,14 @@ impl State {
             vdev_id: *vdev_id,
             tid: *tid,
             seq_num: *seq_num,
-            frame_len: *frame_len,
+            success_bytes: if status == 0 {
+                u32::from(*frame_len)
+            } else {
+                0
+            },
+            mpdu_tried: 1,
+            mpdu_success: u8::from(status == 0),
+            is_ampdu: false,
             preamble: *preamble,
             mcs_or_rate_code: *mcs_or_rate_code,
             rate_kbps: *rate_kbps,
@@ -476,18 +715,59 @@ impl State {
                 DATA_UNICAST_RETRIES
             },
         };
-        // Feed unicast delivery outcomes into 2.4 GHz adaptive HT20/11g/11b rate control.
+        // Feed unicast delivery outcomes into 2.4 GHz adaptive HT20/11g/11b rate control
+        // and advance / initiate per-`(peer, tid)` Immediate TX BlockAck sessions.
         let pid = *peer_id;
+        let vid = *vdev_id;
+        let tx_tid = *tid;
+        let tx_seq = *seq_num;
         let group = *is_group;
         let eapol = *is_eapol;
         let cabq = *from_cabq;
-        if index == 1 && !group && (1..=MAX_PEERS).contains(&usize::from(pid)) {
+        let slot = usize::from(pid);
+        if index == 1 && !group && (1..=MAX_PEERS).contains(&slot) {
             if eapol {
-                self.peer_rc[usize::from(pid)].on_eapol_tx_result(status == 0);
+                self.peer_rc[slot].on_eapol_tx_result(status == 0);
             } else {
-                self.peer_rc[usize::from(pid)].on_tx_result(status == 0);
+                self.peer_rc[slot].on_tx_result(status == 0);
+                if tx_tid < 8 {
+                    let tid_idx = usize::from(tx_tid);
+                    if status == 0 {
+                        let next_ssn = tx_seq.wrapping_add(1) & 0x0fff;
+                        if self.tx_ba.is_active(pid, tx_tid) {
+                            self.tx_ba.update_active_ssn(pid, tx_tid, next_ssn);
+                        } else if self.peer_rc[slot].ht_supported
+                            && self.tx_ba.can_initiate(pid, tx_tid)
+                        {
+                            let streak = self.ba_tx_ok_streak[slot][tid_idx].saturating_add(1);
+                            self.ba_tx_ok_streak[slot][tid_idx] = streak;
+                            if streak >= BA_ADDBA_TRIGGER_ACKS
+                                && self.pending_addba[index].is_none()
+                            {
+                                let ssn = self.peer_sequences[slot][tid_idx];
+                                if let Some(params) = self.tx_ba.begin_addba(
+                                    pid,
+                                    tx_tid,
+                                    ssn,
+                                    BA_DEFAULT_WIN_SIZE,
+                                    BA_PENDING_TIMEOUT_BCNS,
+                                ) {
+                                    self.ba_tx_ok_streak[slot][tid_idx] = 0;
+                                    self.pending_addba[index] = Some(PendingAddbaTx {
+                                        vdev_id: vid,
+                                        peer_id: pid,
+                                        params,
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        self.ba_tx_ok_streak[slot][tid_idx] = 0;
+                    }
+                }
             }
         }
+        let _ = self.last_ba_status[index].take();
         if cabq {
             self.transfer = Transfer::Idle;
         } else {
@@ -503,19 +783,24 @@ impl State {
         self.wake_at[index] = None;
         self.cabq_last_dtim_vdev[index] = None;
         self.cabq[index] = [DtimCabqSlot::empty(); DTIM_CABQ_SLOTS];
+        self.pending_addba[index] = None;
+        self.last_ba_status[index] = None;
+        if index == 1 {
+            self.tx_ba.reset();
+            self.ba_tx_ok_streak = [[0; 8]; MAX_PEERS + 1];
+        }
         self.rings.discard_buffered(index as u8 + 1, None);
         self.cancel(index);
     }
 
     fn cancel(&mut self, index: usize) {
-        if let Transfer::Scheduled {
-            mac_idx,
-            peer_id,
-            from_cabq,
-            ..
-        } = self.transfer
-        {
-            if index == mac_idx {
+        match self.transfer {
+            Transfer::Scheduled {
+                mac_idx,
+                peer_id,
+                from_cabq,
+                ..
+            } if index == mac_idx => {
                 clear_staging();
                 self.transfer = if from_cabq {
                     Transfer::Idle
@@ -526,39 +811,72 @@ impl State {
                     }
                 };
             }
+            Transfer::ScheduledBatch {
+                mac_idx,
+                peer_id,
+                count,
+                ..
+            } if index == mac_idx => {
+                clear_ampdu_staging();
+                self.transfer = Transfer::ReleasingBatch {
+                    peer_id,
+                    count,
+                    acked_mask: 0,
+                };
+            }
+            _ => {}
         }
     }
 
     pub(super) fn expired(&mut self, io: &PhysMmio) -> Option<usize> {
-        let Transfer::Scheduled {
-            mac_idx,
-            tx,
-            started,
-            ticks,
-            ..
-        } = &mut self.transfer
-        else {
-            return None;
+        let (mac_idx, tx, started, ticks) = match &mut self.transfer {
+            Transfer::Scheduled {
+                mac_idx,
+                tx,
+                started,
+                ticks,
+                ..
+            }
+            | Transfer::ScheduledBatch {
+                mac_idx,
+                tx,
+                started,
+                ticks,
+                ..
+            } => (*mac_idx, tx, *started, ticks),
+            _ => return None,
         };
         *ticks = ticks.saturating_add(1);
-        let clock = HwschController::new(mac_idx_to_wmac(*mac_idx)).read_tsf1_lo(io);
-        if clock.wrapping_sub(*started) >= 100_000 || *ticks >= MGMT_TX_TIMEOUT_TICKS {
+        let clock = HwschController::new(mac_idx_to_wmac(mac_idx)).read_tsf1_lo(io);
+        if clock.wrapping_sub(started) >= 100_000 || *ticks >= MGMT_TX_TIMEOUT_TICKS {
             if tx.command_seen() {
                 // A missing SU response cannot pin the host cookie after TXDMA retired.
-                let index = *mac_idx;
-                self.cancel(index);
+                self.cancel(mac_idx);
                 return None;
             }
-            return Some(*mac_idx);
+            return Some(mac_idx);
         }
         None
     }
 
     pub(super) fn poll(&mut self, io: &mut PhysMmio, macs: &mut [MacSafeState; 2]) {
         match self.transfer {
-            Transfer::Scheduled { .. } => return,
+            Transfer::Scheduled { .. } | Transfer::ScheduledBatch { .. } => return,
             Transfer::Releasing { delivered, peer_id } => {
                 if !self.rings.finish(io, delivered, peer_id) {
+                    return;
+                }
+                self.transfer = Transfer::Idle;
+            }
+            Transfer::ReleasingBatch {
+                peer_id,
+                count,
+                acked_mask,
+            } => {
+                if !self
+                    .rings
+                    .finish_batch(io, acked_mask, usize::from(count), peer_id)
+                {
                     return;
                 }
                 self.transfer = Transfer::Idle;
@@ -651,6 +969,12 @@ impl State {
             {
                 return;
             }
+            if index == 1 {
+                if let Some(transfer) = self.try_submit_ampdu_batch(io, mac, &bcn, index) {
+                    self.transfer = transfer;
+                    return;
+                }
+            }
             if let Some(transfer) = self.submit(io, mac, &bcn, index, &exit) {
                 self.transfer = transfer;
                 return;
@@ -660,6 +984,171 @@ impl State {
             peer_id: 0,
             delivered: false,
         };
+    }
+
+    /// Try to aggregate `2..=6` consecutive same-`(pdev, vdev, peer, tid)` QoS unicast MPDUs
+    /// into one 2.4 GHz HT20 A-MPDU (`BA_64BIT`, `response_type = 4`) when Immediate TX BlockAck
+    /// is negotiated and active for `(peer_id, tid)`. Returns `None` cleanly (falling back to
+    /// 1-MPDU `submit()`) if fewer than 2 eligible frames are queued or the rate is non-HT.
+    fn try_submit_ampdu_batch(
+        &mut self,
+        io: &mut PhysMmio,
+        mac: &mut MacSafeState,
+        bcn: &VdevBeaconSlot,
+        index: usize,
+    ) -> Option<Transfer> {
+        let mut exits = [TclExit { words: [0; 46] }; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS];
+        let peeked = self.rings.peek_batch(io, &mut exits);
+        if peeked < 2 {
+            return None;
+        }
+
+        let target_pdev = index as u8 + 1;
+        let bss = ApBss {
+            bssid: bcn.mac_addr,
+            vdev_id: bcn.vdev_id,
+            privacy: bcn.privacy,
+        };
+        let (addr0, len0) = exits[0].host_buffer()?;
+        // SAFETY: TCL validated this direct DMA mapping; Linux holds it immutable until WBM release.
+        let msdu0 = unsafe { slice::from_raw_parts(addr0 as *const u8, len0) };
+        let pkt0 = ApTxPacket::parse(bss, &exits[0], msdu0)?;
+        if pkt0.is_group() || !pkt0.can_buffer() {
+            return None;
+        }
+        let tid = pkt0.tid()?;
+        if tid >= 8 {
+            return None;
+        }
+        let receiver = pkt0.receiver();
+        let slot = (1..=MAX_PEERS).find(|&s| {
+            // SAFETY: Single-threaded Q6 T0 execution.
+            let peer = unsafe { &PEER_KEYS[s] };
+            peer.matches_peer(bss.vdev_id, s as u16, receiver)
+        })?;
+        let peer_id = slot as u16;
+        let win_size = self.tx_ba.active_win_size(peer_id, tid)?;
+        if win_size < 2 {
+            return None;
+        }
+
+        let choice = self.peer_rc[slot].select_rate(false, false, bcn.ofdm_only);
+        if !matches!(choice, Rate2gChoice::Ht20 { .. }) {
+            return None;
+        }
+
+        let max_mpdus = usize::from(win_size).min(HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS);
+        let scan_limit = peeked.min(max_mpdus);
+        let mut pkt_slots: [MaybeUninit<ApTxPacket<'_>>; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS] =
+            [const { MaybeUninit::uninit() }; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS];
+        pkt_slots[0].write(pkt0);
+        let mut count = 1usize;
+
+        while count < scan_limit {
+            let ex = &exits[count];
+            if ex.pdev_id() != target_pdev || ex.vdev_id() != Some(bss.vdev_id) {
+                break;
+            }
+            let Some((addr, len)) = ex.host_buffer() else {
+                break;
+            };
+            // SAFETY: TCL validated this direct DMA mapping; Linux holds it immutable until WBM release.
+            let msdu = unsafe { slice::from_raw_parts(addr as *const u8, len) };
+            let Some(pkt) = ApTxPacket::parse(bss, ex, msdu) else {
+                break;
+            };
+            if pkt.is_group()
+                || !pkt.can_buffer()
+                || pkt.receiver() != receiver
+                || pkt.tid() != Some(tid)
+            {
+                break;
+            }
+            pkt_slots[count].write(pkt);
+            count += 1;
+        }
+
+        if count < 2 {
+            return None;
+        }
+
+        // SAFETY: `pkt_slots[..count]` are initialized and `ApTxPacket` has no Drop glue.
+        let packets: &[ApTxPacket<'_>] =
+            unsafe { slice::from_raw_parts(pkt_slots.as_ptr() as *const ApTxPacket<'_>, count) };
+
+        let tid_idx = usize::from(tid);
+        let base_seq = self.peer_sequences[slot][tid_idx];
+        let ppdu_id = mac.ppdu_seq.max(1);
+        let schedule = ApTxSchedule {
+            tlv_paddr: DATA_TLV_BASE,
+            frame_paddr: AMPDU_FRAME_BASE,
+            ppdu_id,
+            mac_id: index as u8,
+            ring_idx: HWSCH_RING_MGMT,
+            seq_num: base_seq,
+            chain_mask: SINGLE_CHAIN_0_MASK,
+            power_half_dbm: mac.tx_power_half_dbm.min(20),
+        };
+        let spec = TxRateSpec::new(rate_2g_to_hw_tx_rate(choice), DATA_UNICAST_RETRIES);
+        // SAFETY: Single-threaded Q6 T0 owns `PEER_KEYS[slot]`, `AMPDU_FRAME_BASE`, and `DATA_TLV_BASE`.
+        let built = unsafe {
+            let peer = &mut PEER_KEYS[slot];
+            let stage_buf =
+                slice::from_raw_parts_mut(AMPDU_FRAME_BASE as *mut u8, AMPDU_FRAME_CAPACITY);
+            let tlv_buf =
+                slice::from_raw_parts_mut(DATA_TLV_BASE as *mut u8, HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
+            ApTxPacket::build_ampdu_batch(packets, schedule, spec, Some(peer), stage_buf, tlv_buf)
+        };
+        let Ok(batch) = built else {
+            clear_ampdu_staging();
+            return None;
+        };
+
+        let started = HwschController::new(mac_idx_to_wmac(index)).read_tsf1_lo(io);
+        self.last_ba_status[index] = None;
+        smem::mem_barrier();
+        if submit_hwsch_cmd(
+            io,
+            index,
+            HWSCH_RING_MGMT,
+            mgmt_cmd_ring_paddr(index),
+            &mut mac.hwsch_mgmt_hp,
+            &batch.command,
+        )
+        .is_none()
+        {
+            clear_ampdu_staging();
+            return None;
+        }
+
+        mac.ppdu_seq = ppdu_id.wrapping_add(1).max(1);
+        self.peer_sequences[slot][tid_idx] = base_seq.wrapping_add(batch.count as u16) & 0x0fff;
+        let mut seqs = [0u16; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS];
+        let mut mpdu_lens = [0u16; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS];
+        let mut i = 0usize;
+        while i < batch.count {
+            seqs[i] = base_seq.wrapping_add(i as u16) & 0x0fff;
+            mpdu_lens[i] = batch.mpdu_addrs[i].1;
+            i += 1;
+        }
+
+        Some(Transfer::ScheduledBatch {
+            mac_idx: index,
+            tx: PendingHwschTx::new(batch.command.schedule_id, true),
+            peer_id,
+            vdev_id: bss.vdev_id,
+            tid,
+            count: batch.count as u8,
+            seqs,
+            mpdu_lens,
+            preamble: choice.preamble(),
+            mcs_or_rate_code: choice.mcs_or_rate_code(),
+            rate_kbps: choice.rate_kbps(),
+            bw_mhz: mac.chan_bw_mhz.max(20),
+            gi: u8::from(choice.short_gi()),
+            started,
+            ticks: 0,
+        })
     }
 
     fn submit(
@@ -858,4 +1347,9 @@ impl State {
 fn clear_staging() {
     zero_ddr(DATA_TLV_BASE, HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
     zero_ddr(DATA_FRAME_BASE, FRAME_CAPACITY);
+}
+
+fn clear_ampdu_staging() {
+    zero_ddr(DATA_TLV_BASE, HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
+    zero_ddr(AMPDU_FRAME_BASE, AMPDU_FRAME_CAPACITY);
 }

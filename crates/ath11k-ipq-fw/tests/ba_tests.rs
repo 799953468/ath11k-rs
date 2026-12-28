@@ -436,3 +436,41 @@ fn dialog_token_wraps_skipping_zero_and_reset_clears_table() {
     let after_reset = table.begin_addba(2, 4, 10, 64, 5).expect("after reset");
     assert_eq!(after_reset.dialog_token, 1);
 }
+
+#[test]
+fn compressed_ba_status_decodes_hw_0xe9_words_and_12bit_wraparound() {
+    use ath11k_ipq_fw::ba::CompressedBaStatus;
+
+    // Valid Compressed BA (`w1[1:0] == 3`, stock `q6_fw.elf 0x4b242fb4`) with SSN=4094 (0xffe)
+    // and 6-MPDU batch [4094, 4095, 0, 1, 2, 3] where bits 0, 1, 3, 5 + bit 63 (seq 61) are ACKed.
+    let w1 = (0x0ffe_u32 << 16) | u32::from(CompressedBaStatus::STATUS_BA_VALID);
+    let w3 = (1u32 << 0) | (1u32 << 1) | (1u32 << 3) | (1u32 << 5);
+    let w4 = 1u32 << 31; // bit 63
+    let ba = CompressedBaStatus::from_hw_words(w1, w3, w4);
+    assert!(ba.is_valid());
+    assert!(!ba.is_basic_ack());
+    assert_eq!(ba.ssn, 4094);
+    assert!(ba.is_seq_acked(4094));
+    assert!(ba.is_seq_acked(4095));
+    assert!(!ba.is_seq_acked(0));
+    assert!(ba.is_seq_acked(1));
+    assert!(!ba.is_seq_acked(2));
+    assert!(ba.is_seq_acked(3));
+    assert!(ba.is_seq_acked((4094 + 63) & 0x0fff));
+    assert!(!ba.is_seq_acked(4093)); // behind SSN -> delta=4095 >= 64
+    assert!(!ba.is_seq_acked((4094 + 64) & 0x0fff)); // past 64-bit window
+    assert_eq!(ba.count_acked(&[4094, 4095, 0, 1, 2, 3]), 4);
+
+    // Basic ACK (`w1[1:0] == 0`) carries no BA bitmap.
+    let basic_ack = CompressedBaStatus::from_hw_words(0x0ffe_u32 << 16, u32::MAX, u32::MAX);
+    assert!(basic_ack.is_basic_ack());
+    assert!(!basic_ack.is_valid());
+    assert!(!basic_ack.is_seq_acked(4094));
+
+    // Other non-3 hardware status values reject all sequence numbers.
+    let err_ba = CompressedBaStatus::from_hw_words((0x0ffe_u32 << 16) | 0x02, u32::MAX, u32::MAX);
+    assert!(!err_ba.is_valid());
+    assert!(!err_ba.is_basic_ack());
+    assert!(!err_ba.is_seq_acked(4094));
+    assert_eq!(err_ba.count_acked(&[4094, 4095]), 0);
+}

@@ -2732,6 +2732,10 @@ pub const HWSCH_CMD_TYPE2_TLV_BUF_SIZE: usize = 0x5a4;
 pub const HWSCH_CMD_TYPE2_TLV_STREAM_LEN: usize = 0x480;
 /// Offset of the 128-byte `TX_MSDU_LINK` struct inside the `cmd_type = 2` buffer.
 pub const HWSCH_CMD_TYPE2_MSDU_LINK_OFF: usize = 0x4fc;
+/// Maximum MPDUs supported in one `cmd_type = 2` HT20 A-MPDU (`TX_MSDU_LINK` holds 6 entries).
+pub const HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS: usize = 6;
+/// `WIFIPCU_PPDU_SETUP_INIT_E` word 0 `[7:3]` `response_type` for 64-bit Compressed BlockAck.
+pub const PCU_RESPONSE_TYPE_BA_64BIT: u32 = 4;
 
 /// Encode a 4-byte IPQ8074 LMAC hardware TLV header:
 /// `((tag & 0x1ff) << 1) | ((len_bytes & 0xffff) << 10) | ((usr_id & 0x3f) << 26)`.
@@ -3719,6 +3723,15 @@ fn build_hwsch_protected_mgmt_tx_with_rate_opt(
 }
 
 pub(crate) fn set_local_tx_key(out: &mut [u8], peer: &mut HwPeerEntry, key_id: u8, pn: u64) {
+    set_local_ampdu_tx_key(out, peer, key_id, &[pn]);
+}
+
+pub(crate) fn set_local_ampdu_tx_key(
+    out: &mut [u8],
+    peer: &mut HwPeerEntry,
+    key_id: u8,
+    pns: &[u64],
+) {
     let peer_tag = u32::from(peer.sw_peer_id) << 16;
     write_u32_le_buf(out, 0x214, peer_tag | (u32::from(peer.key_type) << 4));
     if peer.key_type == HwCipherType::TkipWithMic as u8 {
@@ -3732,10 +3745,15 @@ pub(crate) fn set_local_tx_key(out: &mut [u8], peer: &mut HwPeerEntry, key_id: u
     write_u32_le_buf(out, 0x264, (user_w9 & 0xffff) | peer_tag);
     write_u32_le_buf(out, 0x270, RAW_MGMT_MASK | (1 << 16));
     write_u32_le_buf(out, 0x280, u32::from(key_id) << 10);
-    write_u32_le_buf(out, 0x3cc, pn as u32);
-    write_u32_le_buf(out, 0x3d0, (1 << 16) | (pn >> 32) as u32);
-    // Consume the PN before publishing the command, including on submit errors.
-    peer.tx_pn = (pn + 1).to_le_bytes();
+    for (slot, &pn) in pns.iter().take(HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS).enumerate() {
+        let slot_off = 0x3bc + slot * 24;
+        write_u32_le_buf(out, slot_off + 0x10, pn as u32);
+        write_u32_le_buf(out, slot_off + 0x14, (1 << 16) | (pn >> 32) as u32);
+    }
+    // Consume all PNs before publishing the command, including on submit errors.
+    if let Some(&last_pn) = pns.last() {
+        peer.tx_pn = (last_pn + 1).to_le_bytes();
+    }
 }
 
 // Keep More Data and Protected from the original RAW frame control.
@@ -3760,6 +3778,52 @@ pub(crate) fn build_local_tx_with_tx_rate(
     out: &mut [u8],
     params: &HwschTxFrameParams,
     rate_override: Option<TxRateSpec>,
+) -> Result<HwschSchedulerCmd> {
+    let single = [(params.frame_paddr, params.frame_len_no_fcs)];
+    build_local_tx_core(out, params, rate_override, &single, false)
+}
+
+/// Build a `cmd_type = 2` HT20 A-MPDU (`1..=6` MPDUs in `TX_MSDU_LINK`, `response_type = 4`
+/// `BA_64BIT`, sequential `seq_num + slot`, `WIFIPDG_USER_SETUP_E` aggregate byte count +
+/// `mpdu_count = N`, `WIFIMPDU_INFO_BITMAP_E` SSN + `(1 << N) - 1`).
+pub fn build_local_ampdu_tx_with_tx_rate(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+    mpdu_addrs: &[(u32, u16)],
+    rate_override: Option<TxRateSpec>,
+) -> Result<HwschSchedulerCmd> {
+    let count = mpdu_addrs.len();
+    if count == 0 || count > HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS {
+        return Err(HwError::InvalidLength {
+            expected: HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS,
+            actual: count,
+        });
+    }
+    if params.is_beacon || params.no_ack {
+        return Err(HwError::InvalidTxProtection);
+    }
+    let Some(spec) = rate_override else {
+        return Err(HwError::InvalidTxProtection);
+    };
+    if !spec.rate.is_ht() || !spec.rate.is_valid_for_band(params.is_5ghz) {
+        return Err(HwError::InvalidTxProtection);
+    }
+    let mut mpdus = [(0u64, 0u16); HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS];
+    for (dst, &(paddr, len_no_fcs)) in mpdus.iter_mut().zip(mpdu_addrs.iter()) {
+        if paddr == 0 || len_no_fcs < 24 || u32::from(len_no_fcs) + 4 > 0x3fff {
+            return Err(HwError::InvalidTxProtection);
+        }
+        *dst = (u64::from(paddr), len_no_fcs);
+    }
+    build_local_tx_core(out, params, Some(spec), &mpdus[..count], true)
+}
+
+fn build_local_tx_core(
+    out: &mut [u8],
+    params: &HwschTxFrameParams,
+    rate_override: Option<TxRateSpec>,
+    mpdus: &[(u64, u16)],
+    is_ampdu: bool,
 ) -> Result<HwschSchedulerCmd> {
     if out.len() < HWSCH_CMD_TYPE2_TLV_BUF_SIZE {
         return Err(HwError::InvalidLength {
@@ -3786,7 +3850,11 @@ pub(crate) fn build_local_tx_with_tx_rate(
         | (u32::from(params.mac_id & 0x03) << 15)
         | (u32::from(params.vdev_id & 0x3f) << 17);
 
-    let response_type = u32::from(!params.is_beacon && !params.no_ack);
+    let response_type = if is_ampdu {
+        PCU_RESPONSE_TYPE_BA_64BIT
+    } else {
+        u32::from(!params.is_beacon && !params.no_ack)
+    };
     let (pkt_type, rate_code, is_ht, short_gi, ldpc) = if let Some(spec) = rate_override {
         (
             spec.rate.pkt_type() as u32,
@@ -3834,7 +3902,22 @@ pub(crate) fn build_local_tx_with_tx_rate(
     } else {
         (resp_pkt_type, resp_rate_code)
     };
-    let mpdu_len_with_fcs = u32::from(params.frame_len_no_fcs) + 4;
+    let mpdu_count = mpdus.len();
+    let total_pdg_bytes = if is_ampdu {
+        let mut total = 0u32;
+        for (idx, &(_, len_no_fcs)) in mpdus.iter().enumerate() {
+            let with_fcs = u32::from(len_no_fcs) + 4;
+            let subframe = if idx + 1 < mpdu_count {
+                4 + ((with_fcs + 3) & !3)
+            } else {
+                4 + with_fcs
+            };
+            total = total.saturating_add(subframe);
+        }
+        total
+    } else {
+        u32::from(params.frame_len_no_fcs) + 4
+    };
     let chain_mask = u32::from(params.tx_chain_mask & 0x0f);
     let tpc = u32::from(params.tx_power_half_dbm);
 
@@ -3983,12 +4066,12 @@ pub(crate) fn build_local_tx_with_tx_rate(
 
     // +0x23c: WIFIPDG_USER_SETUP_E (tag=0x097, len=44, verified stock `0x4b1afecc`,
     // `0x4b1b0224..0x4b1b02f0`, `0x4b1b0768`, `0x4b1b0c40..0x4b1b0c84`, `0x4b1b0d24`):
-    // Use one complete MPDU for both the PDG user length and its size limit.
+    // Program total user byte length (single MPDU+FCS or aggregate A-MPDU length) and MPDU count.
     write_u32_le_buf(out, 0x23c, hw_tlv_header(0x097, 44, 0));
     write_u32_le_buf(out, 0x240, 0x0020_0000);
-    write_u32_le_buf(out, 0x250, mpdu_len_with_fcs);
-    write_u32_le_buf(out, 0x254, mpdu_len_with_fcs);
-    write_u32_le_buf(out, 0x240 + 0x1c, 0x0640_0001);
+    write_u32_le_buf(out, 0x250, total_pdg_bytes);
+    write_u32_le_buf(out, 0x254, total_pdg_bytes);
+    write_u32_le_buf(out, 0x240 + 0x1c, 0x0640_0000 | (mpdu_count as u32));
     let start_rate_lo = rate_code & 0x0f;
     write_u32_le_buf(out, 0x240 + 0x20, start_rate_lo | (start_rate_lo << 16));
     if is_ht {
@@ -4030,63 +4113,74 @@ pub(crate) fn build_local_tx_with_tx_rate(
     }
     write_u32_le_buf(out, 0x3b8, hw_tlv_header(0x12c, 0, 0));
 
-    // +0x3bc: WIFIMPDU_INFO_E slot 0 (tag=0x096, len=20, verified `0x4b1a8ec0..0x4b1a8f8c`,
+    // +0x3bc: WIFIMPDU_INFO_E slots 0..mpdu_count (tag=0x096, len=20, verified `0x4b1a8ec0..0x4b1a8f8c`,
     // `0x4b1a914c..0x4b1a9154`, `0x4b2383e4..0x4b238440`):
-    // - word0 (`+0x3c0`): `msdu_link_paddr_lo`
-    // - word1 (`+0x3c4`): `msdu_link_paddr_hi` (`bits[7:0]` ONLY; `bits[31:11]` = sw_buf_cookie = 0)
-    // - word2 (`+0x3c8`): `msdu_index` (`[2:0]`, entry 0 at `TX_MSDU_LINK + 0x08`)
-    //                     | `(mpdu_len_with_fcs << 4)` (`[17:4]`)
-    //                     | `(seq_num << 18)` (`[29:18]`) | `bit[30]` (`BW20 restriction`)
-    // - word3 (`+0x3cc`): `0`
-    // - word4 (`+0x3d0`): `1 << 16` (`byte +0x12 = 1` one MSDU)
+    // - word0 (`+0x04`): `msdu_link_paddr_lo`
+    // - word1 (`+0x08`): `msdu_link_paddr_hi` (`bits[7:0]` ONLY; `bits[31:11]` = sw_buf_cookie = 0)
+    // - word2 (`+0x0c`): `msdu_index` (`[2:0]`, entry `slot` at `TX_MSDU_LINK + 0x08 + slot*16`)
+    //                    | `(mpdu_len_with_fcs << 4)` (`[17:4]`)
+    //                    | `(seq_num << 18)` (`[29:18]`) | `bit[30]` (`BW20 restriction`)
+    // - word3 (`+0x10`): `0` (or `pn_31_0` via `set_local_ampdu_tx_key`)
+    // - word4 (`+0x14`): `1 << 16` (`byte +0x12 = 1` one MSDU, plus `pn_47_32` when encrypted)
     let msdu_link_paddr = params.tlv_base_paddr + (HWSCH_CMD_TYPE2_MSDU_LINK_OFF as u64);
-    write_u32_le_buf(out, 0x3bc, hw_tlv_header(0x096, 20, 0));
-    write_u32_le_buf(out, 0x3c0, msdu_link_paddr as u32);
-    write_u32_le_buf(out, 0x3c4, ((msdu_link_paddr >> 32) as u32) & 0xff);
-    write_u32_le_buf(
-        out,
-        0x3c8,
-        ((mpdu_len_with_fcs & 0x3fff) << 4)
-            | ((u32::from(params.seq_num) & 0x0fff) << 18)
-            | (1u32 << 30),
-    );
-    write_u32_le_buf(out, 0x3cc, 0);
-    write_u32_le_buf(out, 0x3d0, 1u32 << 16);
+    for (slot, &(_, len_no_fcs)) in mpdus.iter().enumerate() {
+        let slot_off = 0x3bc + slot * 24;
+        let len_with_fcs = u32::from(len_no_fcs) + 4;
+        let seq = (u32::from(params.seq_num) + slot as u32) & 0x0fff;
+        write_u32_le_buf(out, slot_off, hw_tlv_header(0x096, 20, 0));
+        write_u32_le_buf(out, slot_off + 0x04, msdu_link_paddr as u32);
+        write_u32_le_buf(
+            out,
+            slot_off + 0x08,
+            ((msdu_link_paddr >> 32) as u32) & 0xff,
+        );
+        write_u32_le_buf(
+            out,
+            slot_off + 0x0c,
+            (slot as u32 & 0x7) | ((len_with_fcs & 0x3fff) << 4) | (seq << 18) | (1u32 << 30),
+        );
+        write_u32_le_buf(out, slot_off + 0x10, 0);
+        write_u32_le_buf(out, slot_off + 0x14, 1u32 << 16);
+    }
 
-    // A single dummy spans all five unused MPDU slots (0x4b1a8fb0..0x4b1a904c).
-    // Stock also initializes the nested slot headers before coalescing them.
-    write_u32_le_buf(out, 0x3d4, hw_tlv_header(0x06d, 5 * 24 - 4, 0));
-    for slot in 2..6 {
-        write_u32_le_buf(out, 0x3bc + slot * 24, hw_tlv_header(0x06d, 20, 0));
+    // Coalesce any remaining unused MPDU slots into one dummy TLV (0x4b1a8fb0..0x4b1a904c).
+    if mpdu_count < HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS {
+        let unused = HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS - mpdu_count;
+        write_u32_le_buf(
+            out,
+            0x3bc + mpdu_count * 24,
+            hw_tlv_header(0x06d, (unused * 24 - 4) as u16, 0),
+        );
+        for slot in (mpdu_count + 1)..HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS {
+            write_u32_le_buf(out, 0x3bc + slot * 24, hw_tlv_header(0x06d, 20, 0));
+        }
     }
 
     // +0x44c: WIFIMPDU_INFO_END_E (tag=0x117, len=0)
     write_u32_le_buf(out, 0x44c, hw_tlv_header(0x117, 0, 0));
     // +0x450: WIFIMPDU_INFO_BITMAP_E (tag=0x118, len=36, verified `0x4b1a9054..9c`, `0x4b23868c..a4`)
     // - word0 (`+0x454`): `starting_seq_num` (`bits[11:0]`)
-    // - word1 (`+0x458`): `mpdu_bitmap_lo = 1 << 0` (1 MPDU queued in slot 0!)
+    // - word1 (`+0x458`): `mpdu_bitmap_lo = (1 << mpdu_count) - 1`
     write_u32_le_buf(out, 0x450, hw_tlv_header(0x118, 36, 0));
     write_u32_le_buf(out, 0x454, u32::from(params.seq_num) & 0x0fff);
-    write_u32_le_buf(out, 0x458, 0x0000_0001);
+    write_u32_le_buf(out, 0x458, (1u32 << mpdu_count) - 1);
     // +0x478: WIFIMPDU_INFO_GLOBAL_END_E (tag=0x12b, len=0)
     write_u32_le_buf(out, 0x478, hw_tlv_header(0x12b, 0, 0));
     // +0x47c: WIFISCHEDULER_END_E (tag=0x183, len=0)
     write_u32_le_buf(out, 0x47c, hw_tlv_header(0x183, 0, 0));
 
-    // +0x4fc: 128-byte TX_MSDU_LINK (entry 0 at +0x4fc + 0x08 = +0x504)
-    let entry0 = HWSCH_CMD_TYPE2_MSDU_LINK_OFF + 0x08;
-    write_u32_le_buf(out, entry0, params.frame_paddr as u32);
-    write_u32_le_buf(
-        out,
-        entry0 + 0x04,
-        ((params.frame_paddr >> 32) as u32) & 0xff,
-    );
-    write_u32_le_buf(out, entry0 + 0x08, 1 << 29); // frame_not_from_tqm
-    write_u32_le_buf(
-        out,
-        entry0 + 0x0c,
-        (u32::from(params.frame_len_no_fcs) << 3) | (1u32 << 1),
-    );
+    // +0x4fc: 128-byte TX_MSDU_LINK (entries 0..mpdu_count at +0x504 + slot * 16)
+    for (slot, &(frame_paddr, len_no_fcs)) in mpdus.iter().enumerate() {
+        let entry = HWSCH_CMD_TYPE2_MSDU_LINK_OFF + 0x08 + slot * 16;
+        write_u32_le_buf(out, entry, frame_paddr as u32);
+        write_u32_le_buf(out, entry + 0x04, ((frame_paddr >> 32) as u32) & 0xff);
+        write_u32_le_buf(out, entry + 0x08, 1 << 29); // frame_not_from_tqm
+        write_u32_le_buf(
+            out,
+            entry + 0x0c,
+            (u32::from(len_no_fcs) << 3) | (1u32 << 1),
+        );
+    }
 
     // Build 40-byte HwschSchedulerCmd pointing to `tlv_base_paddr`.
     let blocks_128b = (((HWSCH_CMD_TYPE2_TLV_STREAM_LEN + 127) >> 7) as u32) & 0x1ff;
