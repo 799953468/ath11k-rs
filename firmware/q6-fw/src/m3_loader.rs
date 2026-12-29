@@ -70,9 +70,9 @@ mod ipq8074_impl {
 
     /// Maximum bytes per `PCSS_DMAC0` transfer chunk (`0x7f80` B = `0xff0` qwords).
     const DMAC_MAX_CHUNK_BYTES: u32 = 0x7f80;
-    const DMAC_POLL_LIMIT: u32 = 200_000;
-    const BOOT_ALIVE_POLL_LIMIT: u32 = 50_000;
-    const IPC_PING_POLL_LIMIT: u32 = 50_000;
+    const DMAC_POLL_LIMIT: u32 = 400_000;
+    const BOOT_ALIVE_POLL_LIMIT: u32 = 200_000;
+    const IPC_PING_POLL_LIMIT: u32 = 200_000;
 
     /// Shared PDMEM header offsets (`phyBase + offset`).
     const PDMEM_IPC_MAGIC_OFF: u32 = 0x0480;
@@ -119,15 +119,7 @@ mod ipq8074_impl {
     }
 
     fn udelay(us: u32) {
-        let mut i = 0u32;
-        while i < us {
-            let mut inner = 0u32;
-            while inner < 64 {
-                boot_asm::cpu_pause();
-                inner += 1;
-            }
-            i += 1;
-        }
+        boot_asm::delay_us(us);
     }
 
     /// Sanity-check that DDR `src_paddr` contains a valid ARM Cortex-M3 Thumb-2 vector table.

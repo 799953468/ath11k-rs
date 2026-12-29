@@ -86,8 +86,8 @@ const TX_QUEUE_CAPACITY: usize = 16;
 const MAX_RX_CMDS_PER_POLL: usize = 32;
 
 /// Warm-restart settle thresholds when verifying APPS reset of `descs[1]` / `descs[2]`.
-const WARM_RESET_SETTLE_POLLS: u32 = 5_000;
-const WARM_RESET_FALLBACK_POLLS: u32 = 500_000;
+const WARM_RESET_SETTLE_POLLS: u32 = 100_000;
+const WARM_RESET_FALLBACK_POLLS: u32 = 10_000_000;
 
 /// Diagnostic bitflags for live GLINK-SMEM telemetry in `Q6ShmControl`.
 pub const GLINK_DIAG_PREPARED: u32 = 1 << 0;

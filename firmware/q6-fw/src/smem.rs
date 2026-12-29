@@ -248,8 +248,8 @@ fn find_ptable_partition(target_a: u16, target_b: u16) -> Option<SmemPartition> 
                 (ptable_addr + 0x20 + idx * size_of::<SmemPtableEntry>()) as *const SmemPtableEntry;
             let host0 = ptr::read_volatile(ptr::addr_of!((*entry_ptr).host0));
             let host1 = ptr::read_volatile(ptr::addr_of!((*entry_ptr).host1));
-            let matches =
-                (host0 == target_a && host1 == target_b) || (host0 == target_b && host1 == target_a);
+            let matches = (host0 == target_a && host1 == target_b)
+                || (host0 == target_b && host1 == target_a);
 
             if matches {
                 let offset = ptr::read_volatile(ptr::addr_of!((*entry_ptr).offset)) as usize;
@@ -362,17 +362,20 @@ fn partition_lookup(part: SmemPartition, item: u16) -> Option<(*mut u8, usize)> 
         // 2. Cached reverse walk: starts at `phdr + part.size - align_up(16, cacheline)`
         //    down to `phdr + offset_free_cached` (for reading APPS cached items such as 428).
         if off_cached >= SMEM_PART_HDR_SIZE && off_cached <= part.size {
-            let aligned_hdr = if part.cacheline >= SMEM_PRIV_ENTRY_SIZE
-                && part.cacheline.is_power_of_two()
-            {
-                part.cacheline
-            } else {
-                SMEM_PRIV_ENTRY_SIZE
-            };
+            let aligned_hdr =
+                if part.cacheline >= SMEM_PRIV_ENTRY_SIZE && part.cacheline.is_power_of_two() {
+                    part.cacheline
+                } else {
+                    SMEM_PRIV_ENTRY_SIZE
+                };
 
             let limit = part.phdr_addr + off_cached;
             let min_addr = part.phdr_addr + SMEM_PART_HDR_SIZE;
-            let mut cur = match part.phdr_addr.checked_add(part.size)?.checked_sub(aligned_hdr) {
+            let mut cur = match part
+                .phdr_addr
+                .checked_add(part.size)?
+                .checked_sub(aligned_hdr)
+            {
                 Some(v) => v,
                 None => {
                     return None;

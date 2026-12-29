@@ -52,17 +52,9 @@ mod ipq8074_impl {
         write32(addr, (cur & keep_mask) | set_bits);
     }
 
-    /// Conservative microsecond delay suitable for both XO and PLL-clocked uncached Q6 execution.
+    /// Hardware `PCYCLE`-calibrated microsecond delay safe across XO, PLL, and cached Q6 execution.
     fn udelay(us: u32) {
-        let mut i = 0u32;
-        while i < us {
-            let mut inner = 0u32;
-            while inner < 64 {
-                boot_asm::cpu_pause();
-                inner += 1;
-            }
-            i += 1;
-        }
+        boot_asm::delay_us(us);
     }
 
     /// Stock `gcc_rcg_cfg` (`0x4b12d59c`): program `CFG_RCGR`, trigger `CMD_RCGR` update, poll clear.
@@ -153,7 +145,10 @@ mod ipq8074_impl {
             write32(0x0cd0_0204, 0x24);
             write32(0x0cd0_0208, 0);
             write32(0x0cd0_020c, 0);
-            write32(0x0cd0_0210, (read32(0x0cd0_0210) & !0x0130_7f1f) | 0x0020_0003);
+            write32(
+                0x0cd0_0210,
+                (read32(0x0cd0_0210) & !0x0130_7f1f) | 0x0020_0003,
+            );
             write32(0x0cd0_0200, 0x2);
             udelay(5);
             write32(0x0cd0_0200, 0x6);

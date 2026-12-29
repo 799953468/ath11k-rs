@@ -187,14 +187,14 @@ const PEER_AST_HASH: u16 = 0;
 const _: () = assert!(PEER_AST_HASH == ath11k_wcss_hw::peer::AST_HASH);
 
 /// Poll iterations to wait after `CE1_DST_HP > 0` so `ath11k_hif_start()` finishes enabling IRQs.
-const CE1_READY_SETTLE_POLLS: u32 = 4_000;
+const CE1_READY_SETTLE_POLLS: u32 = 120_000;
 
 /// Poll iterations after `CE0_SRC_HP > 0` (or fallback after `HTC_MSG_READY`) before emitting
 /// one-shot SMEM `421` (`WCSS_CRASH_REASON`) + SMP2P `fatal` register X-ray ONLY if
 /// `SETUP_COMPLETE` has still not arrived. Fires at ~400-700ms (100x slower than healthy
 /// ~5ms HTC connect, yet before APPS's 1.0s `ath11k_hif_stop()` tears down CE rings).
-const HTC_STALL_AFTER_CE0_POLLS: u32 = 15_000;
-const HTC_STALL_FALLBACK_POLLS: u32 = 40_000;
+const HTC_STALL_AFTER_CE0_POLLS: u32 = 600_000;
+const HTC_STALL_FALLBACK_POLLS: u32 = 1_600_000;
 
 /// Exact serialized byte sizes of startup WMI events (including 8B HTC hdr + 4B WMI hdr):
 /// - `WMI_SERVICE_READY_EVENTID`: `8 + 4 + (4 + 128) + (4 + 128) = 276` bytes.
@@ -544,7 +544,7 @@ impl PendingScanComplete {
 /// Defer `WMI_SCAN_EVENT_COMPLETED (0x2)` behind `WMI_SCAN_EVENT_STARTED (0x1)` so Linux
 /// `ath11k_mac_op_hw_scan()` finishes `wait_for_completion(&ar->scan.started)` and transitions
 /// `mac80211` into `SCAN_RUNNING` cleanly (eliminating the `-EINVAL (-22)` `HT_SCAN` race!).
-const SCAN_COMPLETE_DELAY_TICKS: u32 = 4_000;
+const SCAN_COMPLETE_DELAY_TICKS: u32 = 120_000;
 
 /// Live HTC + WMI-TLV + HTT protocol controller running over `CeDmaEngine`.
 pub struct HtcWmiHttEngine {
@@ -1106,11 +1106,7 @@ impl HtcWmiHttEngine {
         let mut test_pkt = [0u8; 12];
         write_htc_hdr(&mut test_pkt, EP_CTRL, 0x2000 - HTC_HDR_SIZE);
         let send2_ok = ce_dma.send_t2h(CE_HTC_HTT_T2H, &test_pkt);
-        let mut wait = 0u32;
-        while wait < 500 {
-            boot_asm::cpu_pause();
-            wait += 1;
-        }
+        boot_asm::delay_us(100);
         let mut regs_after = [0u32; 16];
         ce_dma.snapshot_debug_regs(&mut regs_after);
 
@@ -1279,7 +1275,7 @@ impl HtcWmiHttEngine {
         if self.wmi_ready_sent {
             if self.scan_2g.is_active() {
                 self.scan_2g_tick_div = self.scan_2g_tick_div.wrapping_add(1);
-                if self.scan_2g_tick_div & 0x00ff == 0 {
+                if self.scan_2g_tick_div & 0x3fff == 0 {
                     let mut step_delta = 20u32;
                     let mut step_guard = 0usize;
                     while step_guard < 4 && self.scan_2g.is_active() {
@@ -2988,11 +2984,7 @@ impl HtcWmiHttEngine {
     fn emit_phyb_breadcrumb(ce_dma: &mut CeDmaEngine, reply_eid: u8, desc_id: u32) {
         let _ = (ce_dma, reply_eid, desc_id);
         crate::smem::mem_barrier();
-        let mut spin = 0u32;
-        while spin < 50_000 {
-            boot_asm::cpu_pause();
-            spin += 1;
-        }
+        boot_asm::delay_us(5_000);
     }
 
     #[allow(clippy::too_many_arguments)]

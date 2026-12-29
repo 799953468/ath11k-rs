@@ -34,8 +34,7 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 
 use ath11k_ipq_fw::{
-    BootStage, FirmwareImageMeta, HardwareTarget, IpqFirmware, ELF_MACHINE_386,
-    ELF_MACHINE_HEXAGON,
+    BootStage, FirmwareImageMeta, HardwareTarget, IpqFirmware, ELF_MACHINE_386, ELF_MACHINE_HEXAGON,
 };
 
 use crate::allocator::Q6HeapAllocator;
@@ -326,7 +325,7 @@ pub extern "C" fn rust_q6_main() -> ! {
             let (used, total) = Q6_ALLOC.stats();
             let telem = fw.telemetry();
             mailbox::update_runtime_telemetry_zero_alloc(&telem, used, total);
-        } else if (tick & 0xFF) == 0 {
+        } else if (tick & 0x0FFF) == 0 {
             if fw.boot_stage() == BootStage::MissionMode || qmi_live.is_mission_mode() {
                 if fw.boot_stage() == BootStage::MissionMode {
                     let _ = fw.tick();

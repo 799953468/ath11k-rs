@@ -415,7 +415,7 @@ impl CeDmaEngine {
         // Pause SRC ring and disable RING_EN before reprogramming base/size/pointers.
         rmw(src + 0x58, 0x1b, 0x04);
         let mut p_iter = 0u32;
-        while p_iter < 100 {
+        while p_iter < 2_000 {
             if (read32(src + 0x58) & 0x08) != 0 {
                 break;
             }
@@ -472,7 +472,7 @@ impl CeDmaEngine {
         // Unpause SRC ring
         rmw(src + 0x58, 0x1b, 0);
         let mut u_iter = 0u32;
-        while u_iter < 100 {
+        while u_iter < 2_000 {
             if (read32(src + 0x58) & 0x08) == 0 {
                 break;
             }
@@ -490,7 +490,7 @@ impl CeDmaEngine {
         // Pause DST & DST_STATUS and disable RING_EN before reprogramming.
         rmw(dst + 0xb8, 0x0e, 0x01);
         let mut p_iter = 0u32;
-        while p_iter < 100 {
+        while p_iter < 2_000 {
             if (read32(dst + 0xb8) & 0x02) != 0 {
                 break;
             }
@@ -591,7 +591,7 @@ impl CeDmaEngine {
         // Unpause DST & DST_STATUS
         rmw(dst + 0xb8, 0x0e, 0);
         let mut u_iter = 0u32;
-        while u_iter < 100 {
+        while u_iter < 2_000 {
             if (read32(dst + 0xb8) & 0x02) == 0 {
                 break;
             }
@@ -639,17 +639,16 @@ impl CeDmaEngine {
             // SAFETY: `sw_hp < CE_RING_LEN`, `payload.len() <= CE_BUF_SIZE`.
             unsafe {
                 let pool = ptr::addr_of_mut!((*ce_dma_pools_ptr()).t2h[slot]);
-                let buf_ptr =
-                    (ptr::addr_of_mut!((*pool).tx_bufs) as *mut [u8; CE_BUF_SIZE]).add(sw_hp)
-                        as *mut u8;
+                let buf_ptr = (ptr::addr_of_mut!((*pool).tx_bufs) as *mut [u8; CE_BUF_SIZE])
+                    .add(sw_hp) as *mut u8;
                 let mut i = 0usize;
                 while i < payload.len() {
                     ptr::write_volatile(buf_ptr.add(i), payload[i]);
                     i += 1;
                 }
 
-                let desc_ptr = (ptr::addr_of_mut!((*pool).src_ring) as *mut HalCeSrngSrcDesc)
-                    .add(sw_hp);
+                let desc_ptr =
+                    (ptr::addr_of_mut!((*pool).src_ring) as *mut HalCeSrngSrcDesc).add(sw_hp);
                 ptr::write_volatile(
                     desc_ptr,
                     HalCeSrngSrcDesc {
@@ -723,8 +722,8 @@ impl CeDmaEngine {
                     ptr::write_volatile(ptr::addr_of_mut!((*stat_ptr).flags), 0);
                     let bufs_ptr = ptr::addr_of_mut!((*pool).rx_bufs) as *mut [u8; CE_BUF_SIZE];
                     let replenish_buf_phys = (bufs_ptr.add(dst_hp) as *const u8) as u32;
-                    let dst_ptr = (ptr::addr_of_mut!((*pool).dst_ring) as *mut HalCeSrngDestDesc)
-                        .add(dst_hp);
+                    let dst_ptr =
+                        (ptr::addr_of_mut!((*pool).dst_ring) as *mut HalCeSrngDestDesc).add(dst_hp);
                     ptr::write_volatile(
                         dst_ptr,
                         HalCeSrngDestDesc {
@@ -751,8 +750,8 @@ impl CeDmaEngine {
 
                     // Replenish `dst_ring[dst_hp]` with `rx_bufs[dst_hp]` (1:1 slot invariant).
                     let replenish_buf_phys = (bufs_ptr.add(dst_hp) as *const u8) as u32;
-                    let dst_ptr = (ptr::addr_of_mut!((*pool).dst_ring) as *mut HalCeSrngDestDesc)
-                        .add(dst_hp);
+                    let dst_ptr =
+                        (ptr::addr_of_mut!((*pool).dst_ring) as *mut HalCeSrngDestDesc).add(dst_hp);
                     ptr::write_volatile(
                         dst_ptr,
                         HalCeSrngDestDesc {

@@ -689,18 +689,7 @@ mod ipq8074_impl {
 
         #[inline(never)]
         fn delay_us(&mut self, us: u32) {
-            if us == 0 {
-                return;
-            }
-            // Calibrated directly from `#268`/`#295`/`#313` live IPQ8074 silicon runs:
-            // `loops_per_us = 256` keeps RF/BB settle margins safe (`loops_per_us = 8` starved
-            // `PHYB` delays in `#313` and hung Q6).
-            let iters = us.saturating_mul(256);
-            let mut i = 0u32;
-            while i < iters {
-                boot_asm::cpu_pause();
-                i += 1;
-            }
+            boot_asm::delay_us(us);
         }
     }
 
@@ -799,7 +788,7 @@ mod ipq8074_impl {
     #[cfg(feature = "experimental_ota_tx_1chain")]
     const PPDU_STATS_QUEUE_SLOTS: usize = 16;
     #[cfg(feature = "experimental_ota_tx_1chain")]
-    const MGMT_TX_TIMEOUT_TICKS: u32 = 40_000;
+    const MGMT_TX_TIMEOUT_TICKS: u32 = 2_000_000;
     #[cfg(feature = "experimental_ota_tx_1chain")]
     pub(super) const MAX_AP_VDEV_BCNS: usize = 4;
     #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -1585,7 +1574,7 @@ mod ipq8074_impl {
         HWSCH_AUX_SRNG_SHADOW_DDR_BASE + (mac_idx as u32) * 16
     }
 
-    fn copy_to_ddr(dst_paddr: u32, src: &[u8]) {
+    pub(super) fn copy_to_ddr(dst_paddr: u32, src: &[u8]) {
         if src.is_empty() {
             return;
         }
@@ -1596,13 +1585,30 @@ mod ipq8074_impl {
         let mut i = 0usize;
         let len = src.len();
         let base = dst_paddr as usize;
-        // Align destination to 4 bytes, then burst 32-bit word writes to minimize uncached AXI beats.
-        while i < len && ((base + i) & 3) != 0 {
+        // Align destination to 8 bytes, then burst 64-bit word writes to cut uncached AXI beats 8x.
+        while i < len && ((base + i) & 7) != 0 {
             // SAFETY: Bounds strictly verified inside `0x4b94_2000..=0x4b97_ffff`.
             unsafe {
                 ptr::write_volatile((base + i) as *mut u8, src[i]);
             }
             i += 1;
+        }
+        while i + 8 <= len {
+            let word = u64::from_le_bytes([
+                src[i],
+                src[i + 1],
+                src[i + 2],
+                src[i + 3],
+                src[i + 4],
+                src[i + 5],
+                src[i + 6],
+                src[i + 7],
+            ]);
+            // SAFETY: `(base + i)` is 8-byte aligned and verified inside `STOCK_POOL_MIN..=STOCK_POOL_MAX`.
+            unsafe {
+                ptr::write_volatile((base + i) as *mut u64, word);
+            }
+            i += 8;
         }
         while i + 4 <= len {
             let word = u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
@@ -2517,7 +2523,7 @@ mod ipq8074_impl {
         let mut phy_on_acked = false;
         let mut retried_phy_on = false;
         let mut wait_iter = 0u32;
-        while wait_iter < 16_000 {
+        while wait_iter < 64_000 {
             let pll0_stat = rf_bus.read32(rf_phy.reg(phy_regs::IRON2G_SYNTH0_PLL_STAT));
             let pll0_ok = pll0_stat != rf_cal::RFA_CHIP_ID_FAULT_SENTINEL
                 && (pll0_stat & phy_regs::IRON2G_SYNTH0_PLL_LOCK_BIT) != 0;
@@ -2535,7 +2541,7 @@ mod ipq8074_impl {
             if pll_locked && phy_on_acked {
                 break;
             }
-            if !phy_on_acked && !retried_phy_on && wait_iter == 4_000 {
+            if !phy_on_acked && !retried_phy_on && wait_iter == 16_000 {
                 retried_phy_on = true;
                 let _ = m3_loader::trigger_phy_on_or_reboot(master_phy.phys_base());
                 RxPcuController::new(mac).restart_pcu_receive(io);
@@ -2829,7 +2835,7 @@ mod ipq8074_impl {
             // Wait briefly for any in-flight CMD entry to retire (`TP == HP`) after unpause,
             // then catch up status/aux TPs without ever moving CMD ring HPs backwards.
             let mut drain_polls = 0u32;
-            while drain_polls < 4_000 {
+            while drain_polls < 16_000 {
                 let cur_bcn_tp = hwsch.read_cmd_ring_tp(io, HWSCH_RING_BEACON).unwrap_or(0)
                     % HWSCH_CMD_RING_ENTRIES;
                 let cur_mgmt_tp = hwsch.read_cmd_ring_tp(io, HWSCH_RING_MGMT).unwrap_or(0)
@@ -2851,14 +2857,10 @@ mod ipq8074_impl {
             // if a trailing `MACTX_PHY_OFF` arrived while draining a stuck FES and cleared M3
             // `armed = 0` (`wd = 0`), wait for `PHY_ON_ACK` and re-arm `opcode 6` once before
             // ever marking `st.tx_armed = true`.
-            let mut settle = 0u32;
-            while settle < 500 {
-                boot_asm::cpu_pause();
-                settle += 1;
-            }
+            boot_asm::delay_us(50);
             if !m3_tx_ready(io, mac_idx) {
                 let mut reon_polls = 0u32;
-                while reon_polls < 16_000 {
+                while reon_polls < 64_000 {
                     let rx_ready =
                         io.read32(mac.phys_base() + RxPcuController::WMAC_RX_READY_STATUS_OFF);
                     if (rx_ready & (1 << 3)) != 0 {
@@ -3018,7 +3020,7 @@ mod ipq8074_impl {
         let hwsch = HwschController::new(mac);
         let _ = hwsch.resume_all_rings(io, 64);
         let mut pre_drain = 0u32;
-        while pre_drain < 4_000 {
+        while pre_drain < 16_000 {
             let cur_bcn_tp =
                 hwsch.read_cmd_ring_tp(io, HWSCH_RING_BEACON).unwrap_or(0) % HWSCH_CMD_RING_ENTRIES;
             let cur_mgmt_tp =
@@ -3048,7 +3050,7 @@ mod ipq8074_impl {
         let off_cnt_before = (io.read32(fsm0_reg) >> 8) & 0xff;
         rxpcu.stop_pcu_receive(io);
         let mut off_polls = 0u32;
-        while off_polls < 50_000 {
+        while off_polls < 200_000 {
             let off_cnt_now = (io.read32(fsm0_reg) >> 8) & 0xff;
             let off_ack = (io.read32(rx_ready_reg) >> 1) & 1;
             if off_cnt_now != off_cnt_before && off_ack != 0 {
@@ -3060,7 +3062,7 @@ mod ipq8074_impl {
         let on_cnt_before = io.read32(fsm0_reg) & 0xff;
         rxpcu.restart_pcu_receive(io);
         let mut on_polls = 0u32;
-        while on_polls < 50_000 {
+        while on_polls < 200_000 {
             let on_cnt_now = io.read32(fsm0_reg) & 0xff;
             let on_ack = (io.read32(rx_ready_reg) >> 3) & 1;
             if on_cnt_now != on_cnt_before && on_ack != 0 {
@@ -3147,8 +3149,8 @@ mod ipq8074_impl {
     #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     fn poll_cca_and_tx_watchdog(io: &mut PhysMmio, mac_idx: usize) {
         const CCA_STUCK_TIMEOUT_2G_US: u32 = 1_500_000;
-        const TX_STUCK_INFLIGHT_TIMEOUT_US: u32 = 500_000;
-        const TX_STUCK_BCN_TIMEOUT_US: u32 = 1_000_000;
+        const TX_STUCK_INFLIGHT_TIMEOUT_US: u32 = 1_500_000;
+        const TX_STUCK_BCN_TIMEOUT_US: u32 = 1_500_000;
         let mac = mac_idx_to_wmac(mac_idx);
         let (master_phy, _) = mac_idx_to_master_and_rf_phy(mac_idx);
         let hwsch = HwschController::new(mac);
@@ -3324,7 +3326,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx287 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx289 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx124 m3=a0:");
         #[cfg(all(
@@ -5337,7 +5339,7 @@ mod ipq8074_impl {
                         st.rx_poll_ticks = st.rx_poll_ticks.wrapping_add(1);
                         #[cfg(feature = "experimental_ota_tx_1chain")]
                         {
-                            run_cca_wdog = st.rx_poll_ticks & 0x00ff == 0;
+                            run_cca_wdog = st.rx_poll_ticks & 0x0fff == 0;
                         }
                         #[cfg(all(
                             feature = "hk09_5g_phya1",

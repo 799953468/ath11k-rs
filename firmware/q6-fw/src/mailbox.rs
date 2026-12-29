@@ -330,11 +330,7 @@ pub fn record_hardware_profile(profile: &HardwareProfile, active_ce_pipes: usize
 
 /// Sync live protocol telemetry from a `FirmwareSnapshot` and heap stats.
 #[allow(dead_code)]
-pub fn update_runtime_telemetry(
-    snapshot: &FirmwareSnapshot,
-    heap_used: usize,
-    heap_total: usize,
-) {
+pub fn update_runtime_telemetry(snapshot: &FirmwareSnapshot, heap_used: usize, heap_total: usize) {
     let base = ptr::addr_of_mut!(Q6_SHM_CONTROL);
     // SAFETY: Volatile updates to shared-memory telemetry fields.
     unsafe {
@@ -489,13 +485,11 @@ pub fn inc_ce_counters(h2t_delta: u64, t2h_delta: u64) {
     // SAFETY: Volatile counter updates owned by Q6.
     unsafe {
         if h2t_delta > 0 {
-            let v =
-                ptr::read_volatile(ptr::addr_of!((*base).ce_h2t_count)).wrapping_add(h2t_delta);
+            let v = ptr::read_volatile(ptr::addr_of!((*base).ce_h2t_count)).wrapping_add(h2t_delta);
             ptr::write_volatile(ptr::addr_of_mut!((*base).ce_h2t_count), v);
         }
         if t2h_delta > 0 {
-            let v =
-                ptr::read_volatile(ptr::addr_of!((*base).ce_t2h_count)).wrapping_add(t2h_delta);
+            let v = ptr::read_volatile(ptr::addr_of!((*base).ce_t2h_count)).wrapping_add(t2h_delta);
             ptr::write_volatile(ptr::addr_of_mut!((*base).ce_t2h_count), v);
         }
     }

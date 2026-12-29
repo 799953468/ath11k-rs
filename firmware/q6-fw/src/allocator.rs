@@ -4,11 +4,9 @@
 //! Implements an intrusive address-sorted free-list allocator with bidirectional block
 //! coalescing.
 //!
-//! IMPORTANT: Bare-metal Q6 executes single-threaded on hardware thread T0 with MMU/caches
-//! disabled (`syscfg = 0x28`, GIE = 0). On Hexagon QDSP6v55, `memw_locked` (LL/SC) on
-//! uncached memory is architecturally undefined and can fault or livelock, so this
-//! allocator intentionally avoids `AtomicU32::compare_exchange` (`memw_locked`) and uses
-//! a compiler-fenced single-core reentrancy guard instead.
+//! IMPORTANT: Bare-metal Q6 executes single-threaded on hardware thread T0 with interrupts
+//! disabled (`syscfg = 0x6f`, GIE = 0). This allocator intentionally avoids `AtomicU32::compare_exchange`
+//! (`memw_locked`) and uses a compiler-fenced single-core reentrancy guard instead.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
