@@ -909,9 +909,12 @@ pub fn update_ota_tx_diag_pdmem(
     last_txfd_1098: u32,
 ) {
     let hdr = PCSS_PDMEM_HDR.as_ptr();
+    #[cfg(not(feature = "cck_rx"))]
     let txtd_detail = ((last_txtd_irq40_detail & 0xFFFF) << 16)
         | ((last_txfd_fa0 & 0xFF) << 8)
         | (last_txfd_1098 & 0xFF);
+    #[cfg(feature = "cck_rx")]
+    let _ = (last_txtd_irq40_detail, last_txfd_fa0, last_txfd_1098);
     let txtd_err = ((last_txtd_irq40_stat & 0xFF) << 24)
         | ((last_txtd_underrun & 0xFF) << 16)
         | ((tx_lsig_a_seen & 0xFF) << 8)
@@ -924,6 +927,10 @@ pub fn update_ota_tx_diag_pdmem(
         | ((txtd_err_cnt & 0xFF) << 8)
         | (tx_cck_starts & 0xFF);
     unsafe {
+        // Under `cck_rx`, `PDMEM + 0x09B4` (`tx_xray_txtd_detail`) is exclusively owned by
+        // `update_rx_health_xray_pdmem` (100 Hz RX health heartbeat on BOTH 2.4G and 5G) so
+        // TX completions never transiently clobber `systick | cca_hi` with `0x0007_0000`!
+        #[cfg(not(feature = "cck_rx"))]
         write_volatile(addr_of_mut!((*hdr).tx_xray_txtd_detail), txtd_detail);
         write_volatile(addr_of_mut!((*hdr).tx_xray_txtd_err), txtd_err);
         write_volatile(addr_of_mut!((*hdr).tx_xray_mode_diag), mode_diag);
@@ -1312,17 +1319,20 @@ fn process_ring0_commands() -> u32 {
                     // post-`WMI_VDEV_UP`/`PHY_ON_ACK`:
                     // - `word1[7:0]` = `chan_num`
                     // - `word1[15:8]` = `tx_pwr_half_dbm` (`0` -> default `20` = `10 dBm`)
-                    // - `word1[19:16]` = `tx_chain_mask` (`0`/`1` -> 1-chain `<= 10 dBm`,
-                    //                    `3` on standalone 2.4 GHz -> 2-chain `<= 14 dBm`).
+                    // - `word1[23:16]` = `tx_chain_mask` (`0`/`1` -> 1-chain `<= 10 dBm`,
+                    //                    `3` on standalone 2.4 GHz -> 2-chain `<= 14 dBm`,
+                    //                    `0x10` on coupled 5 GHz `PHYA1` ch 4 -> 1-chain `<= 10 dBm`).
                     let chan_num = if (word1 & 0xFF) != 0 {
                         word1 & 0xFF
                     } else {
                         unsafe { (read_volatile(addr_of_mut!((*hdr).op_params_3_u)) >> 24) & 0xFF }
                     };
                     let coupled = is_coupled_secondary();
-                    let raw_mask = (word1 >> 16) & 0x0F;
+                    let raw_mask = (word1 >> 16) & 0xFF;
                     let tx_chain_mask = if raw_mask == 0x03 && !coupled {
                         0x03
+                    } else if raw_mask == 0x10 && coupled {
+                        0x10
                     } else {
                         0x01
                     };

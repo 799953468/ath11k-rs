@@ -1390,7 +1390,10 @@ fn hwsch_real_cmd_status_rings_tlv_chain_and_rxdma_mgmt_parser() {
     tx_io.preload(0x0caa_7014, 0x0001_0000); // stale invalid CRYPTO bits[20:16]=1 must be replaced!
     let txpcu = TxPcuController::new(WmacId::Wmac0);
     txpcu.configure_ota_tx_single_chain(&mut tx_io, true);
-    assert_eq!(tx_io.last_write(0x0ca8_3088), Some(0x7fff));
+    assert_eq!(
+        tx_io.last_write(0x0ca8_3088),
+        Some((32 << 15) | (127 << 8) | 16)
+    );
     assert_eq!(tx_io.last_write(0x0ca8_00d4), Some(0x00fa_c688));
     assert_eq!(tx_io.last_write(0x0ca8_00e4), Some(0x01fa_c688));
     assert_eq!(tx_io.last_write(0x0caa_7014), Some(0x010f_0000));
@@ -2605,4 +2608,9 @@ fn wave_4a_5g_responses_and_whal_timing() {
     assert_eq!(io.read32(wmac0), 0x0000_0010);
     assert_eq!(io.read32(wmac0 + 0x0000c), 0x0000_0009);
     assert_eq!(io.read32(wmac0 + 0x0001c), 0x0000_156c);
+
+    // HK09 coupled 5 GHz chain 4 (0x10) response mask.
+    txpcu.configure_5g_responses_with_chain_mask(&mut io, 0x10, 20);
+    assert_eq!(io.read32(slot7 + 4), (3 << 24) | (0x10 << 16) | (20 << 5));
+    assert_eq!(io.read32(slot9 + 4), (1 << 24) | (0x10 << 16) | (20 << 5));
 }

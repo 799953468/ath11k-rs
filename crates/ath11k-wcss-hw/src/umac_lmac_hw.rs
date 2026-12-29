@@ -3973,7 +3973,8 @@ fn build_local_tx_core(
     if let Some(spec) = rate_override {
         if !spec.rate.is_valid_for_band(params.is_5ghz)
             || (params.is_beacon && spec.rate.is_ht())
-            || (params.tx_chain_mask & 0x0f).count_ones() < u32::from(spec.rate.nss())
+            || params.tx_chain_mask == 0
+            || params.tx_chain_mask.count_ones() < u32::from(spec.rate.nss())
         {
             return Err(HwError::InvalidTxProtection);
         }
@@ -4062,7 +4063,10 @@ fn build_local_tx_core(
     } else {
         u32::from(params.frame_len_no_fcs) + 4
     };
-    let chain_mask = u32::from(params.tx_chain_mask & 0x0f);
+    // Full 8-bit TX chain mask (`0x01`/`0x03` on 2.4 GHz `PHYB`, `0x10` on HK09 coupled 5 GHz
+    // `PHYA1` chain 4): every `WIFIPDG_FES_SETUP_E` / `WIFIPCU_PPDU_SETUP_INIT_E` chain_mask
+    // field is 8 bits wide (`chains 0..7`).
+    let chain_mask = u32::from(params.tx_chain_mask);
     let tpc = u32::from(params.tx_power_half_dbm);
 
     // +0x000: WIFISCHEDULER_TLV_E (tag=0x07b, len=0x47c)
@@ -6103,13 +6107,11 @@ impl TxPcuController {
         io.rmw_keep(wmac_base + 0x0300c, 0xffff_0000, 0x0000_6590);
         io.write32(wmac_base + 0x03050, 0x0000_01f4);
         // TXDMA_MSDU_START_CFG1. Begin the first fetch with 16 free dwords
-        // and request a 32-byte minimum final burst. EAPOL M1 spans 131 bytes
-        // and otherwise starves TXPCU when only its last three bytes remain.
-        let msdu_start = if is_5ghz {
-            0x7fff
-        } else {
-            (32 << 15) | (127 << 8) | 16
-        };
+        // and request a 32-byte minimum final burst on BOTH 2.4 GHz and 5 GHz:
+        // leaving 5 GHz at `0x7fff` (`final_burst = 0`) starves WMAC0 TXPCU on
+        // the trailing `<32 B` bytes of every 5 GHz beacon/EAPOL frame and
+        // triggers `MAC_ABORT (0x0100)` before `TXFD_PKT_DONE`!
+        let msdu_start = (32 << 15) | (127 << 8) | 16;
         io.write32(wmac_base + 0x03088, msdu_start);
         io.write32(wmac_base + 0x1e004, 0xffff_ffff);
         io.write32(wmac_base + 0x1e010, 0x0000_0000);
@@ -6286,6 +6288,19 @@ impl TxPcuController {
     ///
     /// Strictly clamps self-generated 1-chain response power to `<= 20` half-dBm (`10.0 dBm`).
     pub fn configure_5g_responses<IO: RegIo>(&self, io: &mut IO, power_half_dbm: u8) {
+        self.configure_5g_responses_with_chain_mask(io, 0x01, power_half_dbm);
+    }
+
+    /// Same as [`Self::configure_5g_responses`], allowing an explicit 8-bit `chain_mask`
+    /// (`0x10` for HK09 coupled 5 GHz `PHYA1` chain 4; `0x01` for standalone `PHYA0` chain 0).
+    ///
+    /// Strictly clamps self-generated 1-chain response power to `<= 20` half-dBm (`10.0 dBm`).
+    pub fn configure_5g_responses_with_chain_mask<IO: RegIo>(
+        &self,
+        io: &mut IO,
+        chain_mask: u8,
+        power_half_dbm: u8,
+    ) {
         // Stock `whal_init` (`0x4b1bea84..0x4b1beb44`) OFDM response slots 7, 8, 9:
         // `(hw_rate_code, ack_us, ba_us)` for 6, 12, 24 Mbps 802.11a OFDM.
         const OFDM_RESPONSES: [(u32, u32, u32, u32); 3] = [
@@ -6294,10 +6309,11 @@ impl TxPcuController {
             (9, 1, 60, 64), // 24 Mbps OFDM (`0x0040_003c`)
         ];
         let power = u32::from(power_half_dbm.clamp(2, 20));
+        let cm = u32::from(if chain_mask == 0 { 0x01 } else { chain_mask });
         for (slot, rate, ack_us, ba_us) in OFDM_RESPONSES {
             let entry = self.reg(0x02b0 + 20 * slot);
             io.write32(entry, power << 24);
-            io.write32(entry + 4, (rate << 24) | (1 << 16) | (power << 5));
+            io.write32(entry + 4, (rate << 24) | (cm << 16) | (power << 5));
             io.write32(entry + 8, 0);
             io.write32(entry + 12, 1 << 27);
             io.write32(entry + 16, (ba_us << 16) | ack_us);

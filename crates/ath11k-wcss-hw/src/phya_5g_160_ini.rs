@@ -17,6 +17,64 @@
 /// Strictly omits `+0x1a0148` (`TPC_GEN_CTRL`), `TXTD`, and `TXFD` for Zero-PA RX safety.
 pub const PHYA_5G_BB_INIT_RX_ONLY: &[(u32, u32)] = crate::phyb_2g_rx_ini::PHYB_2G_BB_INIT_RX_ONLY;
 
+/// Stock `BB_MODE` (`0x4b4f4db0`, **col 2 = 5 GHz 20 MHz**) RX-only subset (`PCSS_GLOBAL_CONFIG_L`,
+/// `RXTD`, `PHYRF`, `ROBE`). Applied to BOTH `PHYA0` (`0x0c40_0000`) and `PHYA1` (`0x0c60_0000`).
+pub const PHYA_5G_BB_MODE_20M_RX_ONLY: &[(u32, u32)] = &[
+    (0x080000, 0x0000_09c0), // WFAX_PCSS_GLOBAL_CONFIG_L (5 GHz 20 MHz mode)
+    (0x1281ac, 0x0004_0508), // RXTD_DET_CTRL
+    (0x12828c, 0x0018_0000), // RXTD_BW_CTRL (20 MHz)
+    (0x128040, 0x0000_0000), // RXTD_GLOBAL_CTRL (bit[8]=0 => 5 GHz band)
+    (0x128078, 0x01cf_ffff), // RXTD_SYNC_CTRL
+    (0x1280a8, 0x0793_b9ec), // RXTD_DCO_CTRL (20 MHz DCO tracking BW)
+    (0x1280c8, 0x1202_0020), // RXTD_AGC_CTRL_0
+    (0x1280d8, 0x9580_0000), // RXTD_AGC_CTRL_1
+    (0x128198, 0x0006_eb91), // RXTD_CCA_CTRL (5 GHz 20 MHz CCA/EDCCA)
+    (0x128498, 0x0101_1410), // RXTD_AGC_SNAP0
+    (0x1a00c8, 0x0000_0000), // PHYRF_ADC_CLK_CFG
+    (0x1a0068, 0x0012_0002), // PHYRF_MODE_CTRL (5 GHz 20 MHz)
+    (0x1a0088, 0x0000_01ff), // PHYRF_BAND_CFG (20/40 MHz)
+    (0x12211c, 0x0001_0000), // ROBE_EXT_CFG (20 MHz)
+    (0x120090, 0xffff_01ff), // ROBE_CTRL
+];
+
+/// Stock `BB_MODE` (`0x4b4f4db0`, **col 3 = 5 GHz 40 MHz**) RX-only subset.
+pub const PHYA_5G_BB_MODE_40M_RX_ONLY: &[(u32, u32)] = &[
+    (0x080000, 0x0000_0ac4), // WFAX_PCSS_GLOBAL_CONFIG_L (5 GHz 40 MHz mode)
+    (0x1281ac, 0x0006_0708),
+    (0x12828c, 0x001a_0000),
+    (0x128040, 0x0000_0000),
+    (0x128078, 0x020f_ffff),
+    (0x1280a8, 0x0783_ade6),
+    (0x1280c8, 0x1204_0040),
+    (0x1280d8, 0x9580_0000),
+    (0x128198, 0x0020_0c91),
+    (0x128498, 0x0101_1410),
+    (0x1a00c8, 0x0000_0000),
+    (0x1a0068, 0x0024_0004),
+    (0x1a0088, 0x0000_01ff),
+    (0x12211c, 0x0000_0000),
+    (0x120090, 0xffff_01ff),
+];
+
+/// Stock `BB_MODE` (`0x4b4f4db0`, **col 4 = 5 GHz 80 MHz**) RX-only subset.
+pub const PHYA_5G_BB_MODE_80M_RX_ONLY: &[(u32, u32)] = &[
+    (0x080000, 0x0000_0bc8), // WFAX_PCSS_GLOBAL_CONFIG_L (5 GHz 80 MHz mode)
+    (0x1281ac, 0x0006_0708),
+    (0x12828c, 0x001c_0000),
+    (0x128040, 0x0000_0000),
+    (0x128078, 0x020f_ffff),
+    (0x1280a8, 0x076b_a1e0),
+    (0x1280c8, 0x1208_0080),
+    (0x1280d8, 0x9580_0000),
+    (0x128198, 0x0020_0c91),
+    (0x128498, 0x0101_1410),
+    (0x1a00c8, 0x0000_0000),
+    (0x1a0068, 0x0036_0006),
+    (0x1a0088, 0x0000_0000),
+    (0x12211c, 0x0000_0000),
+    (0x120090, 0xffff_01ff),
+];
+
 /// Stock `BB_MODE` (`0x4b4f4db0`, **col 5 = 5 GHz 160 MHz**) RX-only subset (`PCSS_GLOBAL_CONFIG_L`,
 /// `RXTD`, `PHYRF`, `ROBE`). Applied to BOTH `PHYA0` (`0x0c40_0000`) and `PHYA1` (`0x0c60_0000`).
 pub const PHYA_5G_BB_MODE_160M_RX_ONLY: &[(u32, u32)] = &[
@@ -106,6 +164,7 @@ pub const RFA_5G_COLD_GLOBAL_RX_ONLY: &[(u32, u32)] = &[
     (0x1d610c, 0x6f88_0a60),
     (0x1d6110, 0x8f80_03e0),
     (0x1d6144, 0x0000_365d),
+    (0x1d6140, 0xe60e_8000), // RFA_5G_COLD_v210 row 298: Synth0 final bias (mirrors 0x1d6940)
     // Synth1 (secondary 80+80 / 160 MHz LO)
     (0x1d6948, 0x6db7_6db4),
     (0x1d6944, 0x0000_36dd),
@@ -177,8 +236,57 @@ pub const RFA_5G_COLD_CH_RX_ONLY: &[(u32, u32)] = &[
     (0x1e209c, 0x0000_1010),
 ];
 
-/// Stock `RFA_5G_COMMON` (`0x4b4eb0f0`, **col 4 = 160 MHz**) per-chain RXBB filter registers
-/// (broadcast via `PHYA1 + 0x1d4008 = 0x0f`).
+/// Stock `RFA_5G_COMMON` (`0x4b4eb0f0`, **col 2 = 20 MHz**) RXBB/TXBB filter & ADC/DAC rate regs
+/// (`rfaConfig` `0x4b3a3578..0x4b3a35bc`: `col 0 = 5 MHz`, `col 1 = 10 MHz`, `col 2 = 20 MHz`,
+/// `col 3 = 40 MHz`, `col 4 = 80/80+80/160 MHz`; broadcast via `PHYA1 + 0x1d4008 = 0x0f`).
+pub const RFA_5G_COMMON_20M_CH: &[(u32, u32)] = &[
+    (0x1e0408, 0x4490_0000),
+    (0x1e0404, 0x4491_0000),
+    (0x1e0400, 0x0491_0000),
+    (0x1e041c, 0x4bc3_9c80),
+    (0x1e0418, 0x4bc3_9c80),
+    (0x1e0414, 0x4bc3_9c80),
+    (0x1e0410, 0x4bc3_9c80),
+    (0x1e040c, 0x4bc3_9c80),
+    (0x1e0464, 0x2222_4000),
+    (0x1e043c, 0x4640_8000),
+    (0x1e0438, 0x4640_8000),
+    (0x1e0434, 0x4640_8000),
+    (0x1e0430, 0x4640_8000),
+    (0x1e042c, 0x4640_8000),
+    (0x1e0428, 0x4640_8000),
+    (0x1e0424, 0x4640_8000),
+    (0x1e0420, 0x4640_8000),
+    (0x1e0468, 0x4400_0000),
+    (0x1e045c, 0x0000_0000),
+];
+
+/// Stock `RFA_5G_COMMON` (`0x4b4eb0f0`, **col 3 = 40 MHz**) RXBB/TXBB filter & ADC/DAC rate regs.
+pub const RFA_5G_COMMON_40M_CH: &[(u32, u32)] = &[
+    (0x1e0408, 0x6a00_0000),
+    (0x1e0404, 0x6a00_0000),
+    (0x1e0400, 0x6a01_0000),
+    (0x1e041c, 0x6c83_9cc0),
+    (0x1e0418, 0x6c83_9cc0),
+    (0x1e0414, 0x6c83_9cc0),
+    (0x1e0410, 0x6c83_9cc0),
+    (0x1e040c, 0x6c83_9cc0),
+    (0x1e0464, 0x8882_4000),
+    (0x1e043c, 0x6200_8000),
+    (0x1e0438, 0x6200_8000),
+    (0x1e0434, 0x6200_8000),
+    (0x1e0430, 0x6200_8000),
+    (0x1e042c, 0x6200_8000),
+    (0x1e0428, 0x6200_8000),
+    (0x1e0424, 0x6200_8000),
+    (0x1e0420, 0x6200_8000),
+    (0x1e0468, 0x6600_0000),
+    (0x1e045c, 0x0000_0000),
+];
+
+/// Stock `RFA_5G_COMMON` (`0x4b4eb0f0`, **col 4 = 80/80+80/160 MHz**) RXBB/TXBB filter & ADC/DAC regs.
+pub const RFA_5G_COMMON_80M_CH: &[(u32, u32)] = RFA_5G_COMMON_160M_CH;
+
 pub const RFA_5G_COMMON_160M_CH: &[(u32, u32)] = &[
     (0x1e0400, 0x8490_8000),
     (0x1e0404, 0x8490_0000),
@@ -587,3 +695,66 @@ pub const RFA_TX_PA_GAIN_RAMP_32: [u32; 32] = [
 
 /// Stock 8-step RFA TX PA bias word (`+0x1e1040..+0x1e105c`). ONLY used in calibrated TX!
 pub const RFA_TX_PA_BIAS_VAL: u32 = 0x9e00_0000;
+
+/// Stock 5 GHz-exclusive QCN5054 TX driver/PA stage table (`RFA_5G_COLD_v210 0x4b4e8a88` rows
+/// 347..354, `+0x1e1180..+0x1e119c`). ONLY used in opt-in calibrated 5 GHz TX!
+pub const RFA_5G_TX_DRIVER_CFG_8: [u32; 8] = [
+    0x7410_624b,
+    0x7410_c24b,
+    0x7411_b24b,
+    0xb410_624a,
+    0xb410_c24a,
+    0xb412_b04a,
+    0xb413_204a,
+    0xb413_f04a,
+];
+
+/// Stock 5 GHz-exclusive QCN5054 TX PA bias bank B (`RFA_5G_COLD_v210 0x4b4e8a88` rows
+/// 339..346, `+0x1e11c0..+0x1e11dc`). ONLY used in opt-in calibrated 5 GHz TX!
+pub const RFA_5G_TX_BIAS_B_8: [u32; 8] = [
+    0x9e00_0000,
+    0x9c00_0000,
+    0x9c00_0000,
+    0x6200_0000,
+    0x6200_0000,
+    0x4000_0000,
+    0x4000_0000,
+    0x0000_0000,
+];
+
+/// Stock 5 GHz-exclusive QCN5054 32-step TX gain ramp bank B (`RFA_5G_COLD_v210 0x4b4e8a88` rows
+/// 355..386, `+0x1e1480..+0x1e14fc`). ONLY used in opt-in calibrated 5 GHz TX!
+pub const RFA_5G_TX_GAIN_RAMP_B_32: [u32; 32] = [
+    0x0006_0000,
+    0x0007_0000,
+    0x0008_0000,
+    0x000a_0000,
+    0x000b_0000,
+    0x000c_0000,
+    0x000d_0000,
+    0x000e_0000,
+    0x0012_0000,
+    0x0014_0000,
+    0x0017_0000,
+    0x001a_0000,
+    0x001d_0000,
+    0x0020_0000,
+    0x0024_0000,
+    0x0028_0000,
+    0x002d_0000,
+    0x0033_0000,
+    0x0039_0000,
+    0x0040_0000,
+    0x0048_0000,
+    0x0051_0000,
+    0x005a_0000,
+    0x0066_0000,
+    0x0072_0000,
+    0x0080_0000,
+    0x008f_0000,
+    0x00a1_0000,
+    0x00b5_0000,
+    0x00b9_0000,
+    0x00dc_0000,
+    0x00ff_0000,
+];

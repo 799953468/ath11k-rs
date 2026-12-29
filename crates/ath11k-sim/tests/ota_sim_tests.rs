@@ -2361,8 +2361,9 @@ fn hk09_0_4rx7_coupled_160m_sec80_demf_enable_and_irq24_xray() {
         0
     );
     assert_eq!(
-        sim.bus.peek_reg(phya0.reg(phy_regs::RXTD_BAND_MODE_CTRL)) & !0x0101,
-        0
+        sim.bus.peek_reg(phya0.reg(phy_regs::RXTD_BAND_MODE_CTRL)) & !0x0001,
+        0x0050,
+        "160 MHz PHYA0 RXTD_BAND_MODE_CTRL must match stock phyRegIni `(cur & 1) | 0x50`"
     );
 
     // 2. Run 2.4 GHz `PHYB` 20 MHz RX bring-up and verify `HcaHwComponentBbQca8074_reset`
@@ -2866,7 +2867,8 @@ fn stage_c_dual_band_1chain_tx_enforces_10dbm_cap_dpd_bypass_txfd_ini_and_pa_rem
         }
     }
 
-    // Verify 1-chain TXTD mask (`0x01`), master PHYA0 PA stays muted, active PHYA1 & PHYB unmuted.
+    // Verify 1-chain TXTD mask (`0x01`), zero RFA PA writes on unpopulated `PHYA0`, and digital
+    // TX abort (`PHYRF_PAPRD_ABORT_CTRL`) released on `PHYA1`, `PHYA0`, and `PHYB` after table commit.
     assert_eq!(
         (sim.bus
             .peek_reg(PhyId::PhyA0_5gHi.reg(phy_regs::TXTD_CHAINMASK_CTRL))
@@ -2888,11 +2890,16 @@ fn stage_c_dual_band_1chain_tx_enforces_10dbm_cap_dpd_bypass_txfd_ini_and_pa_rem
             & 0x0f,
         1
     );
-    assert_ne!(
+    assert_eq!(
+        sim.bus.peek_reg(PhyId::PhyA0_5gHi.reg(0x1e1040)),
+        0,
+        "PHYA0 (no RFIC/PA populated on HK09) must receive zero RFA PA bias writes"
+    );
+    assert_eq!(
         sim.bus
             .peek_reg(PhyId::PhyA0_5gHi.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
         0,
-        "PHYA0 (no RFIC on HK09) must remain PA-muted"
+        "Master PHYA0 digital TX abort bit[14] must clear strictly after PHYA1 PA commit"
     );
     assert_eq!(
         sim.bus

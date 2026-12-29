@@ -22,7 +22,7 @@ use ath11k_wcss_hw::ap_tx::{
     ApBss, ApTxPacket, ApTxRings, ApTxSchedule, TclExit, DATA_FRAME_BASE, DATA_TLV_BASE,
     FRAME_CAPACITY, TCL_EXIT_BASE,
 };
-use ath11k_wcss_hw::rf_cal::{SINGLE_CHAIN_0_MASK, TWO_CHAIN_01_MASK};
+use ath11k_wcss_hw::rf_cal::{COUPLED_5G_CHAIN_4_MASK, SINGLE_CHAIN_0_MASK, TWO_CHAIN_01_MASK};
 use ath11k_wcss_hw::umac_lmac_hw::{
     HtTxRate, HwschTxEvent, LegacyTxRate, PendingHwschTx, TxRate, TxRateSpec,
     HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS,
@@ -1095,6 +1095,8 @@ impl State {
         let ppdu_id = mac.ppdu_seq.max(1);
         let chain_mask = if index == 1 && mac.active_tx_chain_mask == TWO_CHAIN_01_MASK {
             TWO_CHAIN_01_MASK
+        } else if index == 0 && mac.active_tx_chain_mask == COUPLED_5G_CHAIN_4_MASK {
+            COUPLED_5G_CHAIN_4_MASK
         } else {
             SINGLE_CHAIN_0_MASK
         };
@@ -1259,6 +1261,8 @@ impl State {
         let ppdu_id = mac.ppdu_seq.max(1);
         let chain_mask = if index == 1 && mac.active_tx_chain_mask == TWO_CHAIN_01_MASK {
             TWO_CHAIN_01_MASK
+        } else if index == 0 && mac.active_tx_chain_mask == COUPLED_5G_CHAIN_4_MASK {
+            COUPLED_5G_CHAIN_4_MASK
         } else {
             SINGLE_CHAIN_0_MASK
         };

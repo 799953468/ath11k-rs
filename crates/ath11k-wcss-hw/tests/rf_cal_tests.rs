@@ -332,7 +332,7 @@ fn pll_grid_and_fractional_sdm_math_matches_q6_disassembly() {
             PllSynthMode::Grid5Mhz,
             false
         ),
-        0x2000_0000
+        0x2400_0000
     );
     assert_eq!(
         PllConfig::synth_mode_ctrl_word(
@@ -497,20 +497,43 @@ fn zinc_rfa_clocks_and_set_synth_channel_hardware_sequences() {
         0xf0f0_3232
     );
 
-    // Execute set_synth_channel on PHYA0 (5180 MHz, 80 MHz, 4x4)
+    // Execute set_synth_channel on PHYA0 (5180 MHz, 80 MHz, 4x4): stock HK09 `0x4b37500c ->
+    // 0x4b3a4a94 -> 0x4b3b93c0..e8` writes `0xf000_2424` (`m4 << 28`, SYNTH0) on 5G 20/40/80 MHz
+    // vs `0xf0f0_xxxx` on 160 MHz (SYNTH0+SYNTH1) and `0xf000_xxxx` on 2.4 GHz.
     let mut synth_bus = MockRfMmio::new();
     let cfg = set_synth_channel(&mut synth_bus, PhyId::PhyA0_5gHi, 5180, 80, 0x0f)
         .expect("5 GHz synth tune");
     assert_eq!(cfg.pri_chan_idx, 36);
     assert_eq!(
+        synth_bus.get(PhyId::PhyA0_5gHi.reg(phy_regs::IRON2G_SYNTH_CHAN_CFG)),
+        0xf000_2424
+    );
+    let cfg_2g = PllConfig::compute(true, 2412, 0, ChannelBandwidth::Bw20, 0x0f, false)
+        .expect("2.4 GHz synth config");
+    assert_eq!(cfg_2g.reg_synth_chan_cfg, 0xf000_0101);
+    let cfg_5g_20 = PllConfig::compute(false, 5180, 0, ChannelBandwidth::Bw20, 0x0f, false)
+        .expect("5 GHz 20 MHz synth config");
+    assert_eq!(cfg_5g_20.reg_synth_chan_cfg, 0xf000_2424);
+    assert_eq!(
         synth_bus.get(PhyId::PhyA0_5gHi.reg(phy_regs::IRON2G_SYNTH0_SDM_CFG)),
         SYNTH_SDM_CFG_GRID_MODE
     );
     assert_eq!(
+        synth_bus.get(PhyId::PhyA0_5gHi.reg(phy_regs::IRON2G_SYNTH1_SDM_CFG)),
+        SYNTH_SDM_CFG_GRID_MODE
+    );
+    let mode80_writes: Vec<u32> = synth_bus
+        .writes
+        .iter()
+        .filter(|&&(a, _)| a == mode_addr)
+        .map(|&(_, v)| v)
+        .collect();
+    assert_eq!(mode80_writes, vec![0x0400_0000, 0x2400_0000]);
+    assert_eq!(
         synth_bus.get(PhyId::PhyA0_5gHi.reg(phy_regs::IRON2G_SYNTH_GLOBAL_CAL_KICK)),
         0x1000_0000
     );
-    // Verify chain 0 was gated to 0 first and ungated to 1 last
+    // Verify chain 0 was gated to 0 at entry, between Step 1/2, and pre-VCO-cal, and ungated to 1 last
     let ch0_en_addr = PhyId::PhyA0_5gHi
         .iron2g_chain_reg(phy_regs::IRON2G_CH_SYNTH_EN, 0)
         .expect("ch0 en");
@@ -520,7 +543,7 @@ fn zinc_rfa_clocks_and_set_synth_channel_hardware_sequences() {
         .filter(|&&(a, _)| a == ch0_en_addr)
         .map(|&(_, v)| v)
         .collect();
-    assert_eq!(ch0_writes, vec![0, 1]);
+    assert_eq!(ch0_writes, vec![0, 0, 0, 1]);
 }
 
 #[test]
@@ -898,9 +921,9 @@ fn dbs_safe_wake_rx_only_and_1chain_tx_sequences() {
         0
     );
 
-    // 4. HK09 coupled 5 GHz (`PHYA0` master + `PHYA1` slave) 1-chain TX arm skips raw
-    //    `DO_CALIBRATE` on `PHYA1` (protecting 5 GHz CCA / `RX_CLEAR`), keeps `PHYA0` PA muted,
-    //    clamps power <= 10 dBm, and unmutes only `PHYA1` PA!
+    // 4. HK09 coupled 5 GHz (`PHYA0` digital master + `PHYA1` physical QCN5054 slave) 1-chain TX
+    //    arm skips raw `DO_CALIBRATE` on `PHYA1`, clamps power <= 10 dBm, holds BOTH `PHYA0` &
+    //    `PHYA1` aborted during setup, and clears `PHYA0` digital TX abort strictly after `PHYA1`.
     let mut hk09_bus = MockRfMmio::new();
     let hk09_rep =
         ath11k_wcss_hw::rf_cal::enable_hk09_5g_1chain_calibrated_tx(&mut hk09_bus, None, 80)
@@ -914,14 +937,23 @@ fn dbs_safe_wake_rx_only_and_1chain_tx_sequences() {
         "PHYA1 must NOT assert raw DO_CALIBRATE during Stage C TX arm (protects 5G RX_CLEAR)"
     );
     assert_eq!(
-        hk09_bus.get(PhyId::PhyA0_5gHi.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
-        phy_regs::PHYRF_PA_MUTE_BIT,
-        "Master PHYA0 must keep PA mute bit asserted"
-    );
-    assert_eq!(
         hk09_bus.get(PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
         0,
         "Slave PHYA1 must unmute PA after table setup"
+    );
+    assert_eq!(
+        hk09_bus.get(PhyId::PhyA0_5gHi.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        0,
+        "Master PHYA0 digital TX abort bit[14] must clear strictly last (no RFIC on PHYA0)"
+    );
+    ath11k_wcss_hw::rf_cal::mute_tx_pa_coupled(&mut hk09_bus, PhyId::PhyA0_5gHi, PhyId::PhyA1_5gLo);
+    assert_eq!(
+        hk09_bus.get(PhyId::PhyA0_5gHi.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        phy_regs::PHYRF_PA_MUTE_BIT
+    );
+    assert_eq!(
+        hk09_bus.get(PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
+        phy_regs::PHYRF_PA_MUTE_BIT
     );
 }
 
@@ -1096,15 +1128,29 @@ fn wave_4a_5g_txglut5g_all_11_bdfs_and_hk09_1chain_tx() {
     assert_eq!(rep.tx_chain_mask, SINGLE_CHAIN_0_MASK);
     assert_eq!(rep.target_power_qdbm, MAX_SAFE_1CHAIN_TX_POWER_QDBM);
     assert_eq!(rep.cal_polls, 0);
-    // Master PHYA0 PA stays strictly muted; slave PHYA1 PA released after table commit.
-    assert_eq!(
-        bus.get(PhyId::PhyA0_5gHi.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
-        phy_regs::PHYRF_PA_MUTE_BIT
-    );
-    assert_eq!(
-        bus.get(PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)),
-        0
-    );
+    // Both PHYA0 (digital TX_ABORT gate; unpopulated RFA) and PHYA1 (physical QCN5054 PA)
+    // are held muted during setup and released strictly last after TxGlut5g commit, then
+    // re-muted atomically by `mute_tx_pa_coupled`.
+    let a0_abort = PhyId::PhyA0_5gHi.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL);
+    let a1_abort = PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL);
+    let a0_mute_pos = bus
+        .writes
+        .iter()
+        .position(|&(a, v)| a == a0_abort && v == phy_regs::PHYRF_PA_MUTE_BIT)
+        .expect("PHYA0 held in digital TX abort during setup");
+    let a1_unmute_pos = bus
+        .writes
+        .iter()
+        .position(|&(a, v)| a == a1_abort && v == 0)
+        .expect("PHYA1 PA unmuted after GLUT commit");
+    let a0_unmute_pos = bus
+        .writes
+        .iter()
+        .position(|&(a, v)| a == a0_abort && v == 0)
+        .expect("PHYA0 digital TX abort cleared strictly last");
+    assert!(a0_mute_pos < a1_unmute_pos && a1_unmute_pos < a0_unmute_pos);
+    assert_eq!(bus.get(a0_abort), 0);
+    assert_eq!(bus.get(a1_abort), 0);
     // PHYA1 chain 0 GLUT bank (+0x1a0558) programmed with valid bit[16]; chains 1..3 untouched.
     assert_ne!(bus.get(PhyId::PhyA1_5gLo.reg(0x001a_0558)) & (1 << 16), 0);
     assert_eq!(bus.get(PhyId::PhyA1_5gLo.reg(0x001a_05d8)), 0);
@@ -1115,5 +1161,210 @@ fn wave_4a_5g_txglut5g_all_11_bdfs_and_hk09_1chain_tx() {
         bus.get(PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_CAL_CTRL)),
         0,
         "PHYA1 must skip raw DO_CALIBRATE"
+    );
+    // Coupled mute re-asserts PA_MUTE_BIT on BOTH PHYA0 and PHYA1.
+    ath11k_wcss_hw::rf_cal::mute_tx_pa_coupled(&mut bus, PhyId::PhyA0_5gHi, PhyId::PhyA1_5gLo);
+    assert_eq!(bus.get(a0_abort), phy_regs::PHYRF_PA_MUTE_BIT);
+    assert_eq!(bus.get(a1_abort), phy_regs::PHYRF_PA_MUTE_BIT);
+}
+
+#[test]
+fn hk09_coupled_rx_chain_mask_20mhz_sets_full_rate_and_nfcal_sample_en() {
+    let mut bus = MockRfMmio::new();
+    let phya0 = PhyId::PhyA0_5gHi;
+    let phya1 = PhyId::PhyA1_5gLo;
+    bus.seed(phya0.reg(phy_regs::PCSS_GLOBAL_CONFIG_L), 0x0bdf);
+    bus.seed(phya1.reg(phy_regs::PCSS_GLOBAL_CONFIG_L), 0x0bdf);
+
+    ath11k_wcss_hw::rf_cal::apply_hk09_coupled_rx_chain_mask(&mut bus, 20, 0);
+
+    // Full-rate clock bits[1:0] cleared on BOTH PHYA0 & PHYA1 even on 20 MHz NOHT!
+    assert_eq!(bus.get(phya0.reg(phy_regs::PCSS_GLOBAL_CONFIG_L)), 0x0bdc);
+    assert_eq!(bus.get(phya1.reg(phy_regs::PCSS_GLOBAL_CONFIG_L)), 0x0bdc);
+    // RXTD_NFCAL_SAMPLE_EN programmed to `0x003f_fc06` on BOTH PHYA0 & PHYA1 on 20 MHz
+    // (`0x013f_fc06` is 160 MHz only); SEC80 & PHYA1 active chain masks left untouched.
+    assert_eq!(
+        bus.get(phya0.reg(phy_regs::RXTD_NFCAL_SAMPLE_EN)),
+        0x003f_fc06
+    );
+    assert_eq!(
+        bus.get(phya1.reg(phy_regs::RXTD_NFCAL_SAMPLE_EN)),
+        0x003f_fc06
+    );
+    assert_eq!(
+        bus.get(phya0.reg(phy_regs::RXTD_ACTIVE_CHAIN_MASK)),
+        0x0400_000f
+    );
+    assert_eq!(bus.get(phya1.reg(phy_regs::RXTD_ACTIVE_CHAIN_MASK)), 0);
+    assert_eq!(
+        bus.get(phya1.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20)) & 0x000f_0000,
+        0
+    );
+    assert_eq!(bus.get(phya0.reg(phy_regs::RXTD_NFCAL_SAMPLE_EN_SEC80)), 0);
+    // Coupled XBAR on PHYA0 (+0x1a0138/+0x1a0140) and slave forwarding on PHYA1 (+0x1a0060).
+    assert_eq!(
+        bus.get(phya0.reg(phy_regs::PHYRF_CHAIN_ADC_MAP)),
+        0x0068_8fac
+    );
+    assert_eq!(
+        bus.get(phya0.reg(phy_regs::PHYRF_RX_CHAIN_RF_MAP)),
+        0x0068_8fac << 1
+    );
+    assert_eq!(
+        bus.get(phya1.reg(phy_regs::PHYRF_COUPLED_SLAVE_CTRL)),
+        0x000c_0002
+    );
+
+    // 5 GHz 20 MHz BB_MODE (col 2), RXTD_BAND_MODE_CTRL (`0x150`), RFA_5G_COMMON (col 2 = 20 MHz),
+    // and TXFD BB_MODE desc[2] checks.
+    let mut bw20_bus = MockRfMmio::new();
+    ath11k_wcss_hw::rf_cal::apply_phya_5g_rx_bb_ini_for_bw(&mut bw20_bus, phya0, 20);
+    assert_eq!(
+        bw20_bus.get(phya0.reg(phy_regs::PCSS_GLOBAL_CONFIG_L)),
+        0x0000_09c0
+    );
+    assert_eq!(
+        bw20_bus.get(phya0.reg(phy_regs::RXTD_BAND_MODE_CTRL)),
+        0x0000_0150
+    );
+    assert_eq!(bw20_bus.get(phya0.reg(0x001a_0068)), 0x0012_0002);
+    assert_eq!(bw20_bus.get(phya0.reg(0x001a_0088)), 0x0000_01ff);
+    assert_eq!(bw20_bus.get(phya0.reg(0x0012_211c)), 0x0001_0000);
+    assert_eq!(
+        bw20_bus.get(phya0.reg(phy_regs::RXTD_NFCAL_SAMPLE_EN_SEC80)),
+        0
+    );
+    // 5 GHz `phySetRxfePerNrx` (`0x4b375980..0x4b375b04`): keep `+0x128308` at `BB_INIT_0` (`0xca`,
+    // NOT 2.4G's `0xc1`) and program `+0x1281bc` `[26:18]=0xe6, [17:9]=0x80, [8:0]=0x46`.
+    assert_eq!(
+        bw20_bus.get(phya0.reg(phy_regs::RXTD_RXFE_NRX_GAIN)),
+        0x7c00_00ca
+    );
+    assert_eq!(
+        bw20_bus.get(phya0.reg(phy_regs::RXTD_AGC_CCA_TIMING)),
+        (0xe6u32 << 18) | (0x80u32 << 9) | 0x46u32
+    );
+    ath11k_wcss_hw::rf_cal::apply_phya1_5g_160_rx_rfa_ini(&mut bw20_bus, 20);
+    assert_eq!(bw20_bus.get(phya1.reg(0x001d_6140)), 0xe60e_8000);
+    assert_eq!(
+        bw20_bus.get(phya1.reg(phy_regs::IRON2G_CH_RX_FE_BW)),
+        phy_regs::IRON2G_5G_RX_FE_BW_20M
+    );
+    assert_eq!(bw20_bus.get(phya1.reg(0x001e_0400)), 0x0491_0000);
+    assert_eq!(bw20_bus.get(phya1.reg(0x001e_0404)), 0x4491_0000);
+    assert_eq!(bw20_bus.get(phya1.reg(0x001e_040c)), 0x4bc3_9c80);
+    assert_eq!(bw20_bus.get(phya1.reg(0x001e_0464)), 0x2222_4000);
+    assert_eq!(bw20_bus.get(phya1.reg(0x001e_0468)), 0x4400_0000);
+    // Verify `0x1e0080`/`0x1e0084` are written AFTER the last RX Gain LUT SRAM word (`0x1e55fc`).
+    let last_lut_pos = bw20_bus
+        .writes
+        .iter()
+        .rposition(|(a, _)| *a == phya1.reg(phy_regs::IRON2G_CH_RXGAIN_20M_LUT_BASE + 383 * 4))
+        .expect("RX Gain LUT must be written");
+    let gain_ctrl_pos = bw20_bus
+        .writes
+        .iter()
+        .rposition(|(a, v)| *a == phya1.reg(phy_regs::IRON2G_CH_RX_GAIN_CTRL) && *v == 0xbff4_0000)
+        .expect("0x1e0084 = 0xbff4_0000 must be written");
+    assert!(gain_ctrl_pos > last_lut_pos);
+    // Verify 40M/80M/160M 5 GHz `RFA_5G_FE` columns (`0xc040_0000` / `0xd040_0000`).
+    let mut bw40_bus = MockRfMmio::new();
+    ath11k_wcss_hw::rf_cal::apply_phya1_5g_160_rx_rfa_ini(&mut bw40_bus, 40);
+    assert_eq!(
+        bw40_bus.get(phya1.reg(phy_regs::IRON2G_CH_RX_FE_BW)),
+        phy_regs::IRON2G_5G_RX_FE_BW_40M
+    );
+    let mut bw80_bus = MockRfMmio::new();
+    ath11k_wcss_hw::rf_cal::apply_phya1_5g_160_rx_rfa_ini(&mut bw80_bus, 80);
+    assert_eq!(
+        bw80_bus.get(phya1.reg(phy_regs::IRON2G_CH_RX_FE_BW)),
+        phy_regs::IRON2G_5G_RX_FE_BW_80M
+    );
+    ath11k_wcss_hw::rf_cal::apply_txfd_tx_ini(&mut bw20_bus, phya0);
+    assert_eq!(bw20_bus.get(phya0.reg(0x0011_8dc0)), 0xbea5_6b33);
+    assert_eq!(bw20_bus.get(phya0.reg(0x0011_8dbc)), 0x1306_0100);
+    // Verify 5 GHz calibrated TX seeds `TPC_GEN_CTRL` and programs all 48 5G-only TX RFA regs.
+    let rep_5g = ath11k_wcss_hw::rf_cal::enable_hk09_5g_1chain_tx_with_glut(
+        &mut bw20_bus,
+        BdfTpcAgcParams::conservative_defaults(0x01),
+        40,
+        None,
+    )
+    .expect("5G 1-chain TX arm must succeed");
+    assert_eq!(rep_5g.target_power_qdbm, 40);
+    assert_eq!(
+        bw20_bus.get(phya0.reg(phy_regs::PHYRF_TPC_GEN_CTRL_L)),
+        0x0543_9f00
+    );
+    assert_eq!(bw20_bus.get(phya1.reg(0x001e_1180)), 0x7410_624b);
+    assert_eq!(bw20_bus.get(phya1.reg(0x001e_119c)), 0xb413_f04a);
+    assert_eq!(bw20_bus.get(phya1.reg(0x001e_11c0)), 0x9e00_0000);
+    assert_eq!(bw20_bus.get(phya1.reg(0x001e_11dc)), 0x0000_0000);
+    assert_eq!(bw20_bus.get(phya1.reg(0x001e_1480)), 0x0006_0000);
+    assert_eq!(bw20_bus.get(phya1.reg(0x001e_14fc)), 0x00ff_0000);
+
+    // Full 5 GHz 20 MHz HK09 bring-up: verify `0xf000_2424` synth chan cfg (SYNTH0 lock),
+    // `PHYA0`+`PHYA1` `apply_rfa_support_rx_ini` + `phyReset` tail EDCCA (`0x0007_c013`,
+    // `0x209c_402a`), zero `PHYA0` RFA writes, `PHYA1 + 0x1284b8 = 0x003f_fc06`, and
+    // `PHYA0`-first NFCal latch in 0.5 dBm Q9.1 units (`-120.0..=-60.0 dBm` = `-240..=-120`
+    // half-dBm; nominal `-95.0 dBm = 0x0342`).
+    let mut hk20_bus = MockRfMmio::new();
+    hk20_bus.seed(rfa_clk_regs::WCMN_PHY_SW_RESET, 0);
+    hk20_bus.seed(phya1.reg(phy_regs::IRON2G_RFA_CHIP_ID), 0x1505_0210);
+    hk20_bus.seed(phya0.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED), 0x0346); // -93.0 dBm (-186 half-dBm) on PHYA0
+    hk20_bus.seed(phya1.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED), 0x0010); // bogus +8.0 dBm on PHYA1
+    let hk20_rep = ath11k_wcss_hw::rf_cal::bring_up_hk09_5g_phya1_rx_only_on_channel(
+        &mut hk20_bus,
+        5180,
+        20,
+        0,
+        0x0f,
+        BdfTpcAgcParams::conservative_defaults(0x0f),
+    )
+    .expect("HK09 5G 20 MHz bring-up");
+    assert_eq!(hk20_rep.pll.reg_synth_chan_cfg, 0xf000_2424);
+    assert_eq!(
+        hk20_bus.get(phya1.reg(phy_regs::IRON2G_SYNTH_CHAN_CFG)),
+        0xf000_2424
+    );
+    assert_eq!(
+        hk20_bus.get(phya0.reg(phy_regs::RXTD_EDCCA_THR_0)),
+        0x0007_c013
+    );
+    assert_eq!(
+        hk20_bus.get(phya1.reg(phy_regs::RXTD_EDCCA_THR_0)),
+        0x0007_c013
+    );
+    assert_eq!(
+        hk20_bus.get(phya0.reg(phy_regs::RXTD_EDCCA_THR_2)),
+        0x209c_402a
+    );
+    assert_eq!(
+        hk20_bus.get(phya1.reg(phy_regs::RXTD_EDCCA_THR_2)),
+        0x209c_402a
+    );
+    assert_eq!(
+        hk20_bus.get(phya0.reg(phy_regs::PHYRF_CH_RFA_SUPPORT_LANE)),
+        phy_regs::PHYRF_CH_RFA_SUPPORT_LANE_VAL
+    );
+    assert_eq!(
+        hk20_bus.get(phya1.reg(phy_regs::RXTD_NFCAL_SAMPLE_EN)),
+        0x003f_fc06
+    );
+    assert_eq!(hk20_rep.latched_nf, 0x0346);
+    // Out-of-range cold-reset (`0x039c` = -50.0 dBm) falls back to nominal `-95.0 dBm` (`0x0342`).
+    let mut nf_fb_bus = MockRfMmio::new();
+    nf_fb_bus.seed(phya0.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED), 0x039c);
+    nf_fb_bus.seed(phya1.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED), 0x039c);
+    let (_, _, fb_nf10) =
+        AgcAniController::trigger_and_latch_nf_cal_coupled(&mut nf_fb_bus, phya0, phya1, 10);
+    assert_eq!(fb_nf10, 0x0342);
+    // Zero `PHYA0` RFA writes (`0x0c5c_0000..0x0c60_0000`).
+    assert!(
+        !hk20_bus
+            .writes
+            .iter()
+            .any(|&(a, _)| (0x0c5c_0000..0x0c60_0000).contains(&a)),
+        "PHYA0 has no RFIC populated and must receive zero RFA writes"
     );
 }

@@ -1130,11 +1130,20 @@ impl WcssSimBus {
             && cm == 0x01
             && st.olpc_target_pwr_qdbm <= 40
             && self.peek_reg(PhyId::PhyA1_5gLo.reg(phy_regs::IRON2G_CH_RXDCO_LUT_BASE)) != 0;
-        st.olpc_mode_enabled
-            && st.olpc_target_pwr_qdbm > 0
-            && st.olpc_target_pwr_qdbm <= 126
-            && (st.olpc_chain_gain_configured & cm) == cm
-            && (st.cal_completions > 0 || phya1_preseeded_1chain)
+        let phya0_coupled_digital_master = phy_idx == PhyId::PhyA0_5gHi as usize
+            && cm == 0x01
+            && self.peek_reg(PhyId::PhyA0_5gHi.reg(0x1e1040)) == 0
+            && (self.peek_reg(PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_COUPLED_SLAVE_CTRL))
+                & 0x000c_0000)
+                == 0x000c_0000
+            && self.peek_reg(PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL)) == 0
+            && self.is_phy_calibrated_for_tx(PhyId::PhyA1_5gLo as usize, 0x01);
+        phya0_coupled_digital_master
+            || (st.olpc_mode_enabled
+                && st.olpc_target_pwr_qdbm > 0
+                && st.olpc_target_pwr_qdbm <= 126
+                && (st.olpc_chain_gain_configured & cm) == cm
+                && (st.cal_completions > 0 || phya1_preseeded_1chain))
     }
 
     fn handle_phy_write(&mut self, phy: PhyId, off: u32, val: u32) {

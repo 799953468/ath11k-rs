@@ -535,6 +535,8 @@ mod ipq8074_impl {
         }
         let (eff_mask, max_half_dbm) = if tx_chain_mask == 0x03 {
             (0x03u32, 28u8)
+        } else if tx_chain_mask == 0x10 {
+            (0x10u32, 20u8)
         } else {
             (0x01u32, 20u8)
         };

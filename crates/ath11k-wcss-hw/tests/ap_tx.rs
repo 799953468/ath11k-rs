@@ -892,6 +892,47 @@ fn wave_3b1_2chain_14dbm_and_2ss_ampdu_enforcement() {
     assert!(pkt_check
         .build_with_tx_rate(one_chain, spec_2ss, Some(&mut peer), &mut frame, &mut tlvs)
         .is_err());
+    // Accept HK09 coupled 5 GHz 1-chain mask (0x10) <= 10.0 dBm, 1SS; reject > 10.0 dBm or 2SS.
+    let coupled_5g_ok = ApTxSchedule {
+        mac_id: 0,
+        chain_mask: 0x10,
+        power_half_dbm: 20,
+        ..base_sched
+    };
+    let spec_5g_1ss = TxRateSpec::legacy(ath11k_wcss_hw::umac_lmac_hw::LegacyTxRate::Ofdm6M, 1);
+    assert!(pkt_check
+        .build_with_tx_rate(
+            coupled_5g_ok,
+            spec_5g_1ss,
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs
+        )
+        .is_ok());
+    // Verify PDG_FES_SETUP (+0x0e4) encodes full 8-bit chain_mask (0x10 << 1 = 0x20).
+    let w_e4 = u32::from_le_bytes(tlvs[0x0e4..0x0e8].try_into().unwrap());
+    assert_eq!((w_e4 >> 1) & 0xff, 0x10);
+    assert!(pkt_check
+        .build_with_tx_rate(
+            ApTxSchedule {
+                power_half_dbm: 22,
+                ..coupled_5g_ok
+            },
+            spec_5g_1ss,
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs
+        )
+        .is_err());
+    assert!(pkt_check
+        .build_with_tx_rate(
+            coupled_5g_ok,
+            spec_2ss,
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs
+        )
+        .is_err());
     // Reject unsupported chain masks (0x02, 0x07, 0x0f).
     for bad_mask in [0x00, 0x02, 0x07, 0x0f] {
         let bad_sched = ApTxSchedule {

@@ -1070,6 +1070,8 @@ mod ipq8074_impl {
         #[cfg(feature = "experimental_ota_tx_1chain")]
         queued_mgmt: [Option<StagedMgmtTx>; MGMT_TX_SLOTS_PER_MAC - 1],
         #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        cca_wdog_hb_seen: bool,
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
         cca_wdog_last_byte: u8,
         #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
         cca_wdog_last_rx_cnt: u32,
@@ -1248,6 +1250,8 @@ mod ipq8074_impl {
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 queued_mgmt: [None; MGMT_TX_SLOTS_PER_MAC - 1],
                 #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                cca_wdog_hb_seen: false,
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
                 cca_wdog_last_byte: 0,
                 #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
                 cca_wdog_last_rx_cnt: 0,
@@ -1272,6 +1276,7 @@ mod ipq8074_impl {
 
         #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
         fn reset_2g_cca_watchdog(&mut self, clear_count: bool) {
+            self.cca_wdog_hb_seen = false;
             self.cca_wdog_last_byte = 0;
             self.cca_wdog_last_rx_cnt = 0;
             self.cca_wdog_last_q6_rx = 0;
@@ -2293,6 +2298,8 @@ mod ipq8074_impl {
             st.ppdu_seq = if next_pid == 0 { 1 } else { next_pid };
             let chain_mask = if !is_5ghz && st.active_tx_chain_mask == rf_cal::TWO_CHAIN_01_MASK {
                 rf_cal::TWO_CHAIN_01_MASK
+            } else if is_5ghz && st.active_tx_chain_mask == rf_cal::COUPLED_5G_CHAIN_4_MASK {
+                rf_cal::COUPLED_5G_CHAIN_4_MASK
             } else {
                 rf_cal::SINGLE_CHAIN_0_MASK
             };
@@ -2436,17 +2443,30 @@ mod ipq8074_impl {
         // Always use `HexagonPhysicalMmio` (NEVER `DirectPhysicalMmio`!).
         let mut rf_bus = HexagonPhysicalMmio::new();
 
-        // Strictly require PLL lock (`+0x1d6024 bit[14] == 1`) AND `PHY_ON_ACK`
+        // Strictly require PLL lock (`+0x1d6024 bit[14] == 1` on Synth0, or `+0x1d6824 bit[14] == 1`
+        // on Synth1 for HK09 coupled 5 GHz 20/40/80 MHz where `IRON2G_SYNTH_CHAN_CFG = 0x00f0_xxxx`
+        // runs exclusively on Synth1 while Synth0 is powered down per stock `q6_fw.elf`
+        // `set_synth_channel 0x4b3b9400..2c` / `0x4b3b9780`) AND `PHY_ON_ACK`
         // (`WMAC + 0x0fd1c bit[3] == 1` or `master_phy + 0x1a0090 bit[10] == 1`) BEFORE
         // loading TX tables and unmuting `PHYRF + 0x1A1B4C`. Bound-poll on `wifi reload` /
         // `VDEV_RESTART` so a trailing `MACTX_PHY_ON` ACK never leaves TX disarmed (`0 dBm`).
+        const IRON2G_SYNTH1_PLL_STAT: u32 = phy_regs::IRON2G_SYNTH0_PLL_STAT + 0x0800;
         let mut pll_locked = false;
         let mut phy_on_acked = false;
         let mut retried_phy_on = false;
         let mut wait_iter = 0u32;
         while wait_iter < 16_000 {
-            let pll_stat = rf_bus.read32(rf_phy.reg(phy_regs::IRON2G_SYNTH0_PLL_STAT));
-            pll_locked = (pll_stat & phy_regs::IRON2G_SYNTH0_PLL_LOCK_BIT) != 0;
+            let pll0_stat = rf_bus.read32(rf_phy.reg(phy_regs::IRON2G_SYNTH0_PLL_STAT));
+            let pll0_ok = pll0_stat != rf_cal::RFA_CHIP_ID_FAULT_SENTINEL
+                && (pll0_stat & phy_regs::IRON2G_SYNTH0_PLL_LOCK_BIT) != 0;
+            let pll1_ok = if is_5ghz && master_phy != rf_phy {
+                let pll1_stat = rf_bus.read32(rf_phy.reg(IRON2G_SYNTH1_PLL_STAT));
+                pll1_stat != rf_cal::RFA_CHIP_ID_FAULT_SENTINEL
+                    && (pll1_stat & phy_regs::IRON2G_SYNTH0_PLL_LOCK_BIT) != 0
+            } else {
+                false
+            };
+            pll_locked = pll0_ok || pll1_ok;
             let rx_ready = io.read32(mac.phys_base() + RxPcuController::WMAC_RX_READY_STATUS_OFF);
             let phy_on_stat = rf_bus.read32(master_phy.reg(phy_regs::PHYRF_SW_PHY_ON_STAT));
             phy_on_acked = (rx_ready & (1 << 3)) != 0 || (phy_on_stat & (1 << 10)) != 0;
@@ -2465,7 +2485,8 @@ mod ipq8074_impl {
             rf_cal::mute_tx_pa_coupled(&mut rf_bus, master_phy, rf_phy);
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             unsafe {
-                (*RADIO_STATE.0.get()).macs[mac_idx].tx_m3_arm_status = 7;
+                (*RADIO_STATE.0.get()).macs[mac_idx].tx_m3_arm_status =
+                    if !phy_on_acked { 7 } else { 9 };
             }
             return;
         }
@@ -2500,6 +2521,10 @@ mod ipq8074_impl {
                 Ok(r) => r,
                 Err(_) => {
                     rf_cal::mute_tx_pa_coupled(&mut rf_bus, master_phy, rf_phy);
+                    // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                    unsafe {
+                        (*RADIO_STATE.0.get()).macs[mac_idx].tx_m3_arm_status = 6;
+                    }
                     return;
                 }
             }
@@ -2530,20 +2555,33 @@ mod ipq8074_impl {
                 Ok(r) => r,
                 Err(_) => {
                     rf_cal::mute_tx_pa_coupled(&mut rf_bus, master_phy, rf_phy);
+                    // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                    unsafe {
+                        (*RADIO_STATE.0.get()).macs[mac_idx].tx_m3_arm_status = 6;
+                    }
                     return;
                 }
             }
         };
 
-        let eff_chain_mask = if !is_5ghz && arm_rep.tx_chain_mask == rf_cal::TWO_CHAIN_01_MASK {
+        let eff_chain_mask = if is_5ghz && master_phy != rf_phy {
+            // HK09 coupled 5 GHz: physical RF chain 0 on slave `PHYA1` is MAC/AMPI chain 4 (`0x10`).
+            rf_cal::COUPLED_5G_CHAIN_4_MASK
+        } else if !is_5ghz && arm_rep.tx_chain_mask == rf_cal::TWO_CHAIN_01_MASK {
             rf_cal::TWO_CHAIN_01_MASK
         } else {
             rf_cal::SINGLE_CHAIN_0_MASK
         };
+        // Local PHY TXTD chain mask on `PHYA0`/`PHYA1` is still local chain 0 (`0x01`).
+        let local_phy_mask = if is_5ghz && master_phy != rf_phy {
+            rf_cal::SINGLE_CHAIN_0_MASK
+        } else {
+            eff_chain_mask
+        };
         let max_safe_half_dbm = if eff_chain_mask == rf_cal::TWO_CHAIN_01_MASK {
             28u8 // Wave 3B-1 hard cap <= 14.0 dBm on 2x2 (0x03)
         } else {
-            20u8 // Stage C hard cap <= 10.0 dBm on 1x1 (0x01)
+            20u8 // Stage C / Wave 4A hard cap <= 10.0 dBm on 1x1 (0x01 / coupled 0x10)
         };
         let limit_half_dbm =
             unsafe { (*RADIO_STATE.0.get()).macs[mac_idx].tx_power_limit_half_dbm };
@@ -2561,10 +2599,10 @@ mod ipq8074_impl {
             // Single clean reload recovery: re-apply M3 `GlobalSw::phyOn` (`opcode 3`) so
             // `tlv_fifo_armed == 1` and re-ensure RF PA unmute before retrying `opcode 6` once.
             let _ = m3_loader::trigger_phy_on_or_reboot(master_phy.phys_base());
+            rf_cal::enable_txtd_and_phyrf_tx(&mut rf_bus, rf_phy, local_phy_mask);
             if rf_phy != master_phy {
-                rf_cal::enable_txtd_only(&mut rf_bus, master_phy, eff_chain_mask);
+                rf_cal::enable_txtd_and_phyrf_tx(&mut rf_bus, master_phy, local_phy_mask);
             }
-            rf_cal::enable_txtd_and_phyrf_tx(&mut rf_bus, rf_phy, eff_chain_mask);
             m3_tx_st = m3_loader::arm_ota_tx_with_chain_mask(
                 master_phy.phys_base(),
                 chan_num,
@@ -2580,7 +2618,7 @@ mod ipq8074_impl {
                 let fail_code = if m3_tx_st != 1 {
                     (m3_tx_st & 0x7) as u8
                 } else {
-                    7
+                    8
                 };
                 (*RADIO_STATE.0.get()).macs[mac_idx].tx_m3_arm_status = fail_code;
             }
@@ -2588,7 +2626,18 @@ mod ipq8074_impl {
         }
 
         let hwsch = HwschController::new(mac);
+        // Empty rings 8/9 against hardware-owned `R2_CMD_RING_TP` before `init_fes_scheduler`
+        // so warm resync / `VDEV_RESTART` never fetches stale descriptors during unpause.
+        let pre_bcn_tp =
+            hwsch.read_cmd_ring_tp(io, HWSCH_RING_BEACON).unwrap_or(0) % HWSCH_CMD_RING_ENTRIES;
+        let pre_mgmt_tp =
+            hwsch.read_cmd_ring_tp(io, HWSCH_RING_MGMT).unwrap_or(0) % HWSCH_CMD_RING_ENTRIES;
+        let _ = hwsch.write_cmd_ring_hp(io, HWSCH_RING_BEACON, pre_bcn_tp);
+        let _ = hwsch.write_cmd_ring_hp(io, HWSCH_RING_MGMT, pre_mgmt_tp);
         hwsch.init_fes_scheduler(io, 0xffff);
+        // Gate scheduler fetch while zeroing DDR and reprogramming rings so `setup_cmd_ring`'s
+        // `HP = 0` write cannot trigger garbage fetches when HW-owned `TP != 0` on warm resync.
+        io.write32_barrier(hwsch.reg(HwschController::SCHED_ENABLE), 0);
 
         let bcn_ring = bcn_cmd_ring_paddr(mac_idx);
         let mgmt_ring = mgmt_cmd_ring_paddr(mac_idx);
@@ -2624,6 +2673,20 @@ mod ipq8074_impl {
             HWSCH_STATUS_RING_DWORDS,
             u64::from(st_shadow),
         );
+        // Re-sync SW and HW pointers to hardware-owned `TP`/`HP` (`0` on cold boot, live index
+        // on warm resync / `VDEV_RESTART`) before re-enabling `SCHED_ENABLE`.
+        let bcn_tp =
+            hwsch.read_cmd_ring_tp(io, HWSCH_RING_BEACON).unwrap_or(0) % HWSCH_CMD_RING_ENTRIES;
+        let mgmt_tp =
+            hwsch.read_cmd_ring_tp(io, HWSCH_RING_MGMT).unwrap_or(0) % HWSCH_CMD_RING_ENTRIES;
+        let _ = hwsch.write_cmd_ring_hp(io, HWSCH_RING_BEACON, bcn_tp);
+        let _ = hwsch.write_cmd_ring_hp(io, HWSCH_RING_MGMT, mgmt_tp);
+        let st_hp = hwsch.read_status_ring_hp(io) % (HWSCH_STATUS_RING_DWORDS as u16);
+        hwsch.write_status_ring_tp(io, st_hp);
+        let (aux_hp_raw, _) = hwsch.read_aux_srng_hp_tp(io);
+        let aux_hp = aux_hp_raw % (HwschController::AUX_SRNG_SIZE_DWORDS as u16);
+        hwsch.write_aux_srng_tp(io, aux_hp);
+        io.write32_barrier(hwsch.reg(HwschController::SCHED_ENABLE), 0x0007_0f01);
         let _ = hwsch.set_edca_backoff_timer(io, 0, 0);
         let _ = hwsch.set_edca_backoff_timer(io, 1, 0);
         let _ = hwsch.set_edca_backoff_timer(io, 2, 0);
@@ -2663,7 +2726,7 @@ mod ipq8074_impl {
             io.write32(wmac_base + 0x0001c, 0x0000_156c);
             io.barrier();
         } else {
-            txpcu.configure_5g_responses(io, clamped_half_dbm);
+            txpcu.configure_5g_responses_with_chain_mask(io, eff_chain_mask, clamped_half_dbm);
         }
         // Enable the individual DMA counters, including MPDUs, fetched data,
         // flush requests and GXI latency. A test-bus value alone can be idle
@@ -2681,11 +2744,11 @@ mod ipq8074_impl {
             st.active_tx_chain_mask = eff_chain_mask;
             st.tx_power_half_dbm = clamped_half_dbm;
             st.tx_m3_arm_status = (m3_tx_st & 0x7) as u8;
-            st.hwsch_bcn_hp = 0;
-            st.hwsch_mgmt_hp = 0;
-            st.hwsch_status_tp = 0;
+            st.hwsch_bcn_hp = bcn_tp;
+            st.hwsch_mgmt_hp = mgmt_tp;
+            st.hwsch_status_tp = st_hp;
             st.current_fes = None;
-            st.hwsch_aux_tp = 0;
+            st.hwsch_aux_tp = aux_hp;
             st.aux_entry0_seen = false;
             st.next_bcn_tsf = None;
             st.pending_bcn = None;
@@ -2779,6 +2842,8 @@ mod ipq8074_impl {
         TxPcuController::new(mac).disable_ota_tx(io);
 
         // 2. Disarm M3 RX (`opcode 5`), then run clean `MACTX_PHY_OFF -> MACTX_PHY_ON`.
+        //    Do NOT call `trigger_phy_on_or_reboot(PHYA1)` on coupled 5 GHz: slave `PHYA1`'s
+        //    coupled `0x000c_0002` forwarding, synth, and RXDCO state stay intact across resync.
         let _ = m3_loader::disarm_cck_rx_2g(phy_base);
         RxPcuController::new(mac).restart_pcu_receive(io);
 
@@ -2798,14 +2863,12 @@ mod ipq8074_impl {
         let hwsch = HwschController::new(mac);
         let after_tsf = hwsch.read_tsf1_lo(io);
         let after_rx = io.read32(mac.phys_base() + RxPcuController::WMAC_MIB_RX_FRAME_CNT_TRUE_OFF);
-        let after_cca_byte = if mac_idx == 1 {
-            ((rf_bus.read32(phy_base + 0x09b4) >> 16) & 0xff) as u8
-        } else {
-            ((rf_bus.read32(master_phy.reg(phy_regs::RXTD_LIVE_CCA_STAT)) >> 24) & 0xff) as u8
-        };
+        let after_hb = rf_bus.read32(phy_base + 0x09b4);
+        let after_cca_byte = ((after_hb >> 16) & 0xff) as u8;
         // SAFETY: Single-threaded bare-metal Q6 T0 execution.
         unsafe {
             let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+            st.cca_wdog_hb_seen = (after_hb >> 24) != 0;
             st.cca_wdog_last_byte = after_cca_byte;
             st.cca_wdog_last_rx_cnt = after_rx;
             st.cca_wdog_last_q6_rx = st.rx_pkts;
@@ -2852,25 +2915,25 @@ mod ipq8074_impl {
         unsafe { (*RADIO_STATE.0.get()).macs[mac_idx].tx_armed }
     }
 
-    /// Dual-band (`0` = 5 GHz `PHYA0+PHYA1`, `1` = 2.4 GHz `PHYB`) combined RX (`RXTD_LIVE_CCA`)
-    /// & TX (`TXPCU != 0` stalled `>= 500 ms`) watchdog.
+    /// Dual-band (`0` = 5 GHz `PHYA0+PHYA1`, `1` = 2.4 GHz `PHYB`) TX-stall watchdog
+    /// (zero TX completion progress while actively beaconing or holding an in-flight TX),
+    /// plus 2.4 GHz-only (`mac_idx == 1`) frozen-`RXTD_LIVE_CCA` watchdog (5 GHz quiet channels
+    /// with zero STAs legitimately hold flat RSSI and `RX = 0`).
     #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
     fn poll_cca_and_tx_watchdog(io: &mut PhysMmio, mac_idx: usize) {
-        const CCA_STUCK_TIMEOUT_US: u32 = 1_500_000;
-        const TXPCU_STUCK_TIMEOUT_US: u32 = 500_000;
+        const CCA_STUCK_TIMEOUT_2G_US: u32 = 1_500_000;
+        const TX_STUCK_INFLIGHT_TIMEOUT_US: u32 = 500_000;
+        const TX_STUCK_BCN_TIMEOUT_US: u32 = 1_500_000;
         let mac = mac_idx_to_wmac(mac_idx);
         let (master_phy, _) = mac_idx_to_master_and_rf_phy(mac_idx);
         let hwsch = HwschController::new(mac);
         let now_tsf = hwsch.read_tsf1_lo(io);
-        let txpcu_state = io.read32(mac.phys_base() + 0x11014);
+        let bcn_hw_tp = hwsch.read_cmd_ring_tp(io, HWSCH_RING_BEACON).ok();
+        let mgmt_hw_tp = hwsch.read_cmd_ring_tp(io, HWSCH_RING_MGMT).ok();
         let rf_bus = HexagonPhysicalMmio::new();
-        let (cca_raw, cca_byte) = if mac_idx == 1 {
-            let hb = rf_bus.read32(master_phy.phys_base() + 0x09b4);
-            (hb, ((hb >> 16) & 0xff) as u8)
-        } else {
-            let cca = rf_bus.read32(master_phy.reg(phy_regs::RXTD_LIVE_CCA_STAT));
-            (cca, ((cca >> 24) & 0xff) as u8)
-        };
+        let hb = rf_bus.read32(master_phy.phys_base() + 0x09b4);
+        let systick = (hb >> 24) as u8;
+        let cca_byte = ((hb >> 16) & 0xff) as u8;
         let rx_cnt = io.read32(mac.phys_base() + RxPcuController::WMAC_MIB_RX_FRAME_CNT_TRUE_OFF);
 
         // SAFETY: Single-threaded bare-metal Q6 T0 execution. Release borrow before recovery!
@@ -2881,25 +2944,49 @@ mod ipq8074_impl {
             if !st.vdev_up || !st.rx_armed || !st.tx_armed {
                 (false, false)
             } else {
-                // 1. Check `TXPCU != 0` stalled >= 500 ms with zero TX completion progress.
+                // 1. Check real TX-stall progress while honoring `tx_wdog_cooldown_until_tsf`.
+                //    Note: `WMAC + 0x11014` (`TXPCU_R1+0x14`) increments with RX/selfgen traffic
+                //    and stays permanently non-zero once RX arrives, so never gate on `!= 0`.
                 let tx_progress = st.ring9_fes_end_count.wrapping_add(st.bcn_tx_ok);
-                let tx_stalled = if txpcu_state == 0 || tx_progress != st.tx_wdog_last_tx_cnt {
-                    st.tx_wdog_last_tx_cnt = tx_progress;
-                    st.tx_wdog_stuck_since_tsf = if txpcu_state == 0 {
-                        None
+                let tx_inflight = st.pending_bcn.is_some()
+                    || st.pending_mgmt.is_some()
+                    || data_scheduled
+                    || bcn_hw_tp != Some(st.hwsch_bcn_hp)
+                    || mgmt_hw_tp != Some(st.hwsch_mgmt_hp);
+                let tx_expected = tx_inflight || st.active_bcn_count() > 0;
+                let tx_timeout_us = if tx_inflight {
+                    TX_STUCK_INFLIGHT_TIMEOUT_US
+                } else {
+                    TX_STUCK_BCN_TIMEOUT_US
+                };
+                let tx_stalled = if let Some(until) = st.tx_wdog_cooldown_until_tsf {
+                    if now_tsf.wrapping_sub(until) >= 0x8000_0000 {
+                        st.tx_wdog_last_tx_cnt = tx_progress;
+                        st.tx_wdog_stuck_since_tsf = None;
+                        false
                     } else {
-                        Some(now_tsf)
-                    };
+                        st.tx_wdog_cooldown_until_tsf = None;
+                        st.tx_wdog_last_tx_cnt = tx_progress;
+                        st.tx_wdog_stuck_since_tsf = None;
+                        false
+                    }
+                } else if !tx_expected || tx_progress != st.tx_wdog_last_tx_cnt {
+                    st.tx_wdog_last_tx_cnt = tx_progress;
+                    st.tx_wdog_stuck_since_tsf = if tx_expected { Some(now_tsf) } else { None };
                     false
                 } else if let Some(since) = st.tx_wdog_stuck_since_tsf {
-                    now_tsf.wrapping_sub(since) >= TXPCU_STUCK_TIMEOUT_US
+                    now_tsf.wrapping_sub(since) >= tx_timeout_us
                 } else {
                     st.tx_wdog_stuck_since_tsf = Some(now_tsf);
                     false
                 };
 
-                // 2. Check frozen `RXTD_LIVE_CCA` >= 1.5 s with zero RX progress while TX idle.
-                let cca_stalled = if tx_stalled {
+                // 2. Check frozen `RXTD_LIVE_CCA` strictly on 2.4 GHz (`mac_idx == 1`) after live
+                //    M3 `0x09B4` heartbeat (`systick != 0`) has been observed.
+                if systick != 0 {
+                    st.cca_wdog_hb_seen = true;
+                }
+                let cca_stalled = if mac_idx != 1 || tx_stalled || !st.cca_wdog_hb_seen {
                     false
                 } else if let Some(until) = st.cca_wdog_cooldown_until_tsf {
                     if now_tsf.wrapping_sub(until) >= 0x8000_0000 {
@@ -2908,7 +2995,7 @@ mod ipq8074_impl {
                         st.cca_wdog_cooldown_until_tsf = None;
                         false
                     }
-                } else if cca_raw == 0 {
+                } else if hb == 0 {
                     st.cca_wdog_stuck_since_tsf = None;
                     false
                 } else {
@@ -2924,7 +3011,7 @@ mod ipq8074_impl {
                         st.cca_wdog_stuck_since_tsf = Some(now_tsf);
                         false
                     } else if let Some(since) = st.cca_wdog_stuck_since_tsf {
-                        now_tsf.wrapping_sub(since) >= CCA_STUCK_TIMEOUT_US
+                        now_tsf.wrapping_sub(since) >= CCA_STUCK_TIMEOUT_2G_US
                             && st.pending_bcn.is_none()
                             && st.pending_mgmt.is_none()
                             && !data_scheduled
@@ -3001,7 +3088,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx247 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx274 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx124 m3=a0:");
         #[cfg(all(
@@ -3588,6 +3675,14 @@ mod ipq8074_impl {
                         umac_lmac_hw::CoupledRxWatchdog::new();
                 }
             }
+        } else if !was_up {
+            // `on_vdev_stop` pauses `RXPCU` (`bit[15]=1`) without clearing `rx_armed`; ensure
+            // `RXPCU` is explicitly unpaused on `wifi down/up` / `VDEV_RESTART`.
+            io.rmw_keep(
+                rxpcu.wmac_reg(RxPcuController::RXPCU_PAUSE_WMAC_OFF),
+                !(1u32 << 15),
+                0,
+            );
         }
 
         // `0.4rx9g` + `0.4rx11`: arm dual-band M3 RX (5 GHz 160 MHz OFDM on `PHYA0` for `pdev_id == 1`,
@@ -4596,6 +4691,7 @@ mod ipq8074_impl {
                 }
                 if armed {
                     let hwsch = HwschController::new(mac_idx_to_wmac(mac_idx));
+                    let mut status_unpause_mask = 0u16;
 
                     // Snapshot command completions first, then collect all available
                     // exchange results before retiring those commands. A hardware
@@ -4684,6 +4780,11 @@ mod ipq8074_impl {
                                 {
                                     let w2 = word(2);
                                     let ring_id = ((w2 >> 16) & 0x1f) as u8;
+                                    if ((w2 >> 23) & 0x0f) != 0
+                                        && matches!(ring_id, HWSCH_RING_BEACON | HWSCH_RING_MGMT)
+                                    {
+                                        status_unpause_mask |= 1u16 << ring_id;
+                                    }
                                     if ring_id == HWSCH_RING_MGMT {
                                         let w3 = word(3);
                                         let exec_status = ((w2 >> 27) & 0x0f) as u8;
@@ -4787,6 +4888,23 @@ mod ipq8074_impl {
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    // Ensure transient post-flush pauses (`RING_PAUSED_STATUS`, e.g. `0x0300` on
+                    // `cmd_status=7 FLUSHED`) are immediately cleared on Ring 8 (Beacon) & Ring 9
+                    // (Mgmt/Data), whether reported via primary Status Ring or Aux SRNG.
+                    const ACTIVE_TX_RINGS_MASK: u16 =
+                        (1u16 << HWSCH_RING_BEACON) | (1u16 << HWSCH_RING_MGMT);
+                    let live_paused = hwsch.read_active_ring_mask(&io) & ACTIVE_TX_RINGS_MASK;
+                    let clear_paused = status_unpause_mask | live_paused;
+                    if clear_paused != 0 {
+                        io.write32_barrier(
+                            hwsch.reg(HwschController::RING_PAUSED_STATUS),
+                            u32::from(clear_paused),
+                        );
+                        if (hwsch.read_active_ring_mask(&io) & ACTIVE_TX_RINGS_MASK) != 0 {
+                            let _ = hwsch.resume_all_rings(&mut io, 64);
                         }
                     }
 
@@ -5850,7 +5968,12 @@ mod ipq8074_impl {
                 pdev_stats_buf,
                 0x64,
                 (u32::from(st.tx_wdog_recoveries.min(0xff)) << 24)
-                    | (u32::from(st.cca_wdog_recoveries.min(0xff)) << 16)
+                    | (u32::from(if st.tx_m3_arm_status <= 1 {
+                        0
+                    } else {
+                        st.tx_m3_arm_status & 0x0f
+                    }) << 20)
+                    | (u32::from(st.cca_wdog_recoveries.min(0x0f)) << 16)
                     | (st.bcn_submitted & 0xffff),
             );
             #[cfg(not(feature = "hk09_5g_phya1"))]
@@ -6025,13 +6148,13 @@ mod ipq8074_impl {
             // - `+0x9c` (`mpdus_truncated` / `"Num of MPDUS truncated "`):
             //   `PDMEM + 0x09BC` (`MACTX_PHY_DESC` word 2)
             // - `+0xb0` (`r0_frags` / `"Extra frags on rings 0"`):
-            //   `PDMEM + 0x099C` (`len14` MRI w0: `ROBE4+0x4078[15:0]<<16 | ROBE+0x0020[15:0]`)
+            //   `PDMEM + 0x09D4` (`RXTD_EV_STAT<<16 | EV_ABORT<<8 | DEMFRONT_ERR_CODE_28`)
             // - `+0xb4` (`r1_frags` / `"Extra frags on rings 1"`):
-            //   `PDMEM + 0x09A0` (`len14` MRI w1: full `ROBE+0x00C0` `ROBE_PPDU_CNT_STAT`)
+            //   `PDMEM + 0x09DC` (`robe_sig<<24 | demf_stage<<16 | max_sym<<8 | irq_seen_mask`)
             // - `+0xb8` (`r2_frags` / `"Extra frags on rings 2"`):
-            //   `PDMEM + 0x09A4` (`len14` MRI w2: `ROBE+0x00C4[15:0]<<16 | ROBE2+0x2018[15:0]`)
+            //   `PDMEM + 0x09EC` (`sticky raw_demf<<16 | raw_robe2`)
             // - `+0xbc` (`r3_frags` / `"Extra frags on rings 3"`):
-            //   `PDMEM + 0x09A8` (`len14` MRI w3: `ROBE+0x0180[11:0]<<20 | ROBE+0x0184[3:0]<<16 | ROBE+0x00C8[7:0]<<8 | DEMF+0x0018[7:0]`)
+            //   `PDMEM + 0x09F0` (`OfdmIrq::Detection<<16 | OfdmIrq::Fft`)
             // (`+0xa4` `mpdus_expired` stays `WMAC + 0x09288` `mcmn_phy_on_status`.)
             let tx_m3_base = mac_idx_to_master_and_rf_phy(mac_idx).0.phys_base();
             write_u32_le_slice(pdev_stats_buf, 0x24, rf_bus.read32(tx_m3_base + 0x09ac));
@@ -6042,10 +6165,23 @@ mod ipq8074_impl {
             write_u32_le_slice(pdev_stats_buf, 0x7c, rf_bus.read32(tx_m3_base + 0x09c8));
             write_u32_le_slice(pdev_stats_buf, 0x98, rf_bus.read32(tx_m3_base + 0x09b8));
             write_u32_le_slice(pdev_stats_buf, 0x9c, rf_bus.read32(tx_m3_base + 0x09bc));
-            write_u32_le_slice(pdev_stats_buf, 0xb0, rf_bus.read32(tx_m3_base + 0x099c));
-            write_u32_le_slice(pdev_stats_buf, 0xb4, rf_bus.read32(tx_m3_base + 0x09a0));
-            write_u32_le_slice(pdev_stats_buf, 0xb8, rf_bus.read32(tx_m3_base + 0x09a4));
-            write_u32_le_slice(pdev_stats_buf, 0xbc, rf_bus.read32(tx_m3_base + 0x09a8));
+            write_u32_le_slice(pdev_stats_buf, 0xb0, rf_bus.read32(tx_m3_base + 0x09d4));
+            write_u32_le_slice(pdev_stats_buf, 0xb4, rf_bus.read32(tx_m3_base + 0x09dc));
+            write_u32_le_slice(pdev_stats_buf, 0xb8, rf_bus.read32(tx_m3_base + 0x09ec));
+            write_u32_le_slice(pdev_stats_buf, 0xbc, rf_bus.read32(tx_m3_base + 0x09f0));
+            if mac_idx == 0 {
+                // `0.5tx270`: expose always-on 5 GHz `bad_lsig` + `cfo_raw` X-ray (`PDMEM + 0x099C..0x09A8`)
+                // while keeping `+0xb0..+0xbc` (`0x09D4/0x09DC/0x09EC/0x09F0`), `+0x50`/`+0x54`, `+0x58`
+                // (`rx_last_ofdm_len_fc`), and 2.4 GHz completely untouched:
+                // - `+0x94` (`"Num of MPDUS SW flushed "`): `0x099C` latest 5G `bad_lsig` `lsig_capture[0]`
+                // - `+0x8c` (`"Num sequences restarted "`): `0x09A0` `(last_cfo_raw & !0xFFFF) | (sym_cnt<<8) | flags`
+                // - `+0x98` (`"Num of MPDUS HW filtered "`): `0x09A4` latest 5G `bad_lsig` `lsig_capture[1]`
+                // - `+0x9c` (`"Num of MPDUS truncated "`): `0x09A8` `(last_ok_cfo_raw & !0xFFFF) | (sw_rst<<8) | preempt`
+                write_u32_le_slice(pdev_stats_buf, 0x94, rf_bus.read32(tx_m3_base + 0x099c));
+                write_u32_le_slice(pdev_stats_buf, 0x8c, rf_bus.read32(tx_m3_base + 0x09a0));
+                write_u32_le_slice(pdev_stats_buf, 0x98, rf_bus.read32(tx_m3_base + 0x09a4));
+                write_u32_le_slice(pdev_stats_buf, 0x9c, rf_bus.read32(tx_m3_base + 0x09a8));
+            }
         }
     }
 

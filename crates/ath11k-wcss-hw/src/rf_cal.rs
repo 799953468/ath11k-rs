@@ -79,6 +79,9 @@ pub const SINGLE_CHAIN_0_MASK: u8 = 0x01;
 /// 2-chain (`chains 0 & 1`) RF chain mask for Wave 3B-1 2.4 GHz `2x2` calibrated TX.
 pub const TWO_CHAIN_01_MASK: u8 = 0x03;
 
+/// Wave 4A HK09 coupled 5 GHz 1-chain TX mask (`chain 4` = local chain 0 on `PHYA1` QCN5054).
+pub const COUPLED_5G_CHAIN_4_MASK: u8 = 0x10;
+
 /// `ZINC_RFA_CMN`, `WCMN` & `PMM` / `CC` physical MMIO register addresses.
 pub mod rfa_clk_regs {
     use crate::hwio::wcss;
@@ -387,13 +390,19 @@ pub mod phy_regs {
     pub const PHYRF_CH_TPC_PDET_ERR: u32 = 0x001b_3320;
 
     /// Per-chain `IRON2G` RX baseband filter / ADC bandwidth config (`rf_2g_fe 0x4b4eb068` /
-    /// `rf_5g_fe 0x4b4ede88`: `+0x1e0868 + ch*0x8000`; `0x8040_0000` 20M, `0x9040_0000` 40M,
-    /// `0xb040_0000` 80M, `0xc040_0000` 160M).
+    /// `rf_5g_fe 0x4b4ede88`: `+0x1e0868 + ch*0x8000`).
+    /// - 2.4 GHz (`rf_2g_fe`): `0x8040_0000` (20M), `0x9040_0000` (40M).
+    /// - 5 GHz (`rf_5g_fe` `0x4b4ede88`, `rfaConfig 0x4b3a35c0`: `r23 = r22 + 3` -> cols 3/4/5):
+    ///   `0xb040_0000` (20M), `0xc040_0000` (40M), `0xd040_0000` (80/160M).
     pub const IRON2G_CH_RX_FE_BW: u32 = 0x001e_0868;
     pub const IRON2G_RX_FE_BW_20M: u32 = 0x8040_0000;
     pub const IRON2G_RX_FE_BW_40M: u32 = 0x9040_0000;
     pub const IRON2G_RX_FE_BW_80M: u32 = 0xb040_0000;
     pub const IRON2G_RX_FE_BW_160M: u32 = 0xc040_0000;
+    pub const IRON2G_5G_RX_FE_BW_20M: u32 = 0xb040_0000;
+    pub const IRON2G_5G_RX_FE_BW_40M: u32 = 0xc040_0000;
+    pub const IRON2G_5G_RX_FE_BW_80M: u32 = 0xd040_0000;
+    pub const IRON2G_5G_RX_FE_BW_160M: u32 = 0xd040_0000;
 
     // --- IRON2G RF Bridge, Serial Master, Chip ID & Synthesizer ---
     /// Serial bus clock divider config (`0x50`).
@@ -1288,13 +1297,16 @@ pub fn apply_txfd_tx_ini<B: RfMmio>(bus: &mut B, phy: PhyId) {
         i += 1;
     }
 
-    // 2. `BB_INIT_0 desc[4]`: 9 TXFD baseband control registers.
+    // 2. `BB_INIT_0 desc[4]`: 9 TXFD baseband control registers + `BB_MODE desc[2]`
+    //    (`0x4b4f4f78`: `+0x118dc0 = 0xbea5_6b33`, `+0x118dbc = 0x1306_0100` for 20/40/80 MHz).
     i = 0;
     while i < crate::txfd_tx_ini::TXFD_BB_INIT_CTRL_9.len() {
         let (reg, val) = crate::txfd_tx_ini::TXFD_BB_INIT_CTRL_9[i];
         bus.write32(phy.reg(reg), val);
         i += 1;
     }
+    bus.write32(phy.reg(0x118dc0), 0xbea5_6b33);
+    bus.write32(phy.reg(0x118dbc), 0x1306_0100);
 
     // 3. `BB_INIT_0 desc[5]`: 85 TXFD_MAC tone/pilot mapper registers.
     i = 0;
@@ -2020,10 +2032,17 @@ impl PllConfig {
     }
 
     /// Compute the `IRON2G_SYNTH_MODE_CTRL` (`+0x1d418c`) control word for band, BW, and mode.
+    ///
+    /// Verified against stock `q6_fw.elf` `set_synth_channel` (`0x4b3b959c..0x4b3b97e8`):
+    /// - 2.4 GHz: `0x0000_0000`
+    /// - 5 GHz 160 MHz / ADFS: `0xb400_0000` (after Step 1 `0x1400_0000`)
+    /// - 5 GHz 20/40/80 MHz (`Grid5Mhz` AND `FractionalSdm`): **`0x2400_0000`** (`bit[26] = 1`
+    ///   Synth0 enable, after Step 1 `0x0400_0000`; leaving `bit[26] = 0` `0x2000_0000` keeps
+    ///   QCN5054 Synth0 unlocked in 20/40/80 MHz!).
     pub const fn synth_mode_ctrl_word(
         is_2g: bool,
         bw: ChannelBandwidth,
-        synth_mode: PllSynthMode,
+        _synth_mode: PllSynthMode,
         is_adfs: bool,
     ) -> u32 {
         if is_2g {
@@ -2031,11 +2050,31 @@ impl PllConfig {
         } else if is_adfs || bw.is_wide_160() {
             0xb400_0000
         } else {
-            match synth_mode {
-                PllSynthMode::Grid5Mhz => 0x2000_0000,
-                PllSynthMode::FractionalSdm => 0x2400_0000,
-            }
+            0x2400_0000
         }
+    }
+
+    /// Compute the `IRON2G_SYNTH_CHAN_CFG` (`+0x1d4188`) word packing channel indices and chain masks
+    /// for a given band, bandwidth, and chain mask (`q6_fw.elf 0x4b37500c..4c -> 0x4b3a4a94
+    /// (r18[+0x1b]=1) -> 0x4b3b93c0..e8 / 0x4b3b97ac`):
+    /// - 2.4 GHz (`is_2g == true`): `m4 << 28` (`0xf000_0000`, SYNTH0).
+    /// - 5 GHz coupled DBS 160/80+80 MHz (`bw >= 3`): `(m4 << 28) | (m4 << 20)` (`0xf0f0_0000`, SYNTH0 + SYNTH1).
+    /// - 5 GHz coupled DBS 20/40/80 MHz (`bw < 3`): `m4 << 28` (`0xf000_0000`, SYNTH0; proven in `0.5tx254`/`0.5tx255`
+    ///   while `0x00f0_xxxx` in `0.5tx256`/`0.5tx257` left BOTH `SYNTH0` and `SYNTH1` unlocked `arm_err=9`!).
+    pub const fn synth_chan_cfg_word_for_band(
+        is_2g: bool,
+        pri_idx: u8,
+        sec_idx: u8,
+        bw: ChannelBandwidth,
+        chain_mask: u8,
+    ) -> u32 {
+        let m4 = (chain_mask & 0x0f) as u32;
+        let upper_mask = if !is_2g && bw.is_wide_160() {
+            (m4 << 28) | (m4 << 20)
+        } else {
+            m4 << 28
+        };
+        upper_mask | ((pri_idx as u32) << 8) | (sec_idx as u32)
     }
 
     /// Compute the `IRON2G_SYNTH_CHAN_CFG` (`+0x1d4188`) word packing channel indices and chain masks.
@@ -2045,13 +2084,7 @@ impl PllConfig {
         bw: ChannelBandwidth,
         chain_mask: u8,
     ) -> u32 {
-        let m4 = (chain_mask & 0x0f) as u32;
-        let upper_mask = if bw.is_wide_160() {
-            (m4 << 28) | (m4 << 20)
-        } else {
-            m4 << 28
-        };
-        upper_mask | ((pri_idx as u32) << 8) | (sec_idx as u32)
+        Self::synth_chan_cfg_word_for_band(false, pri_idx, sec_idx, bw, chain_mask)
     }
 
     /// Build a complete [`PllConfig`] for `(is_2g, freq1_mhz, freq2_mhz, bw, chain_mask, force_sdm)`.
@@ -2110,7 +2143,7 @@ impl PllConfig {
         };
         let reg_synth_mode_ctrl = Self::synth_mode_ctrl_word(is_2g, bw, synth_mode, false);
         let reg_synth_chan_cfg =
-            Self::synth_chan_cfg_word(pri_chan_idx, sec_chan_idx, bw, chain_mask);
+            Self::synth_chan_cfg_word_for_band(is_2g, pri_chan_idx, sec_chan_idx, bw, chain_mask);
         let tank_tuning = Self::vco_tank_tuning(center_freq1_mhz, sec_freq);
 
         Ok(Self {
@@ -2205,7 +2238,32 @@ pub fn set_synth_channel_ex<B: RfMmio>(
         bus.write32(phy.reg(phy_regs::IRON2G_SYNTH0_CAL_TRIG_1), 0x0000_0000);
         bus.write32(phy.reg(phy_regs::IRON2G_SYNTH0_CAL_TRIG_2), 0x0000_0000);
 
-        // 3. Configure SDM / grid dividers & channel index.
+        // 3. Exact stock 2-step 5 GHz QCN5054 pre-arm (`0x4b3b95e0..0x4b3b97e8`):
+        //    - 160 MHz: `SYNTH1_SDM_CFG = 0x42aaaa`, step 1 `0x1400_0000` + `sec_idx`, gate 4
+        //      chains, `SYNTH0_SDM_CFG`, step 2 `0xb400_0000` + `(pri_idx << 8) | sec_idx`.
+        //    - 20/40/80 MHz (`0x4b3b97d8 -> 0x4b3b960c`): `SYNTH1_SDM_CFG = 0x42aaaa`, step 1
+        //      `0x0400_0000` + `sec_idx`, gate 4 chains, `SYNTH0_SDM_CFG`, step 2 `0x2400_0000`
+        //      (`bit[26] = 1`!) + `(pri_idx << 8) | sec_idx`.
+        bus.write32(
+            phy.reg(phy_regs::IRON2G_SYNTH1_SDM_CFG),
+            SYNTH_SDM_CFG_GRID_MODE,
+        );
+        let pre_arm_mode = if cfg.bw.is_wide_160() {
+            0x1400_0000u32
+        } else {
+            0x0400_0000u32
+        };
+        bus.write32(phy.reg(phy_regs::IRON2G_SYNTH_MODE_CTRL), pre_arm_mode);
+        bus.write32(
+            phy.reg(phy_regs::IRON2G_SYNTH_CHAN_CFG),
+            u32::from(cfg.sec_chan_idx),
+        );
+        let mut gch = 0u8;
+        while gch < CHAINS_PER_PHY {
+            let en_reg = phy.iron2g_chain_reg(phy_regs::IRON2G_CH_SYNTH_EN, gch)?;
+            bus.write32(en_reg, 0);
+            gch += 1;
+        }
         bus.write32(phy.reg(phy_regs::IRON2G_SYNTH0_SDM_CFG), cfg.reg_sdm_cfg);
         if cfg.synth_mode == PllSynthMode::FractionalSdm {
             bus.write32(
@@ -2213,37 +2271,14 @@ pub fn set_synth_channel_ex<B: RfMmio>(
                 cfg.reg_sdm_n_frac,
             );
         }
-        if cfg.bw.is_wide_160() {
-            bus.write32(
-                phy.reg(phy_regs::IRON2G_SYNTH1_SDM_CFG),
-                SYNTH_SDM_CFG_GRID_MODE,
-            );
-            // Verified 2-step 5 GHz 160 MHz pre-arm (`0x4b3b95e0..0x4b3b963c`):
-            // step 1: mode = 0x1400_0000, chan = sec_idx
-            // step 2: mode = 0xb400_0000, chan = (pri_idx << 8) | sec_idx
-            bus.write32(phy.reg(phy_regs::IRON2G_SYNTH_MODE_CTRL), 0x1400_0000);
-            bus.write32(
-                phy.reg(phy_regs::IRON2G_SYNTH_CHAN_CFG),
-                u32::from(cfg.sec_chan_idx),
-            );
-            bus.write32(
-                phy.reg(phy_regs::IRON2G_SYNTH_MODE_CTRL),
-                cfg.reg_synth_mode_ctrl,
-            );
-            bus.write32(
-                phy.reg(phy_regs::IRON2G_SYNTH_CHAN_CFG),
-                (u32::from(cfg.pri_chan_idx) << 8) | u32::from(cfg.sec_chan_idx),
-            );
-        } else {
-            bus.write32(
-                phy.reg(phy_regs::IRON2G_SYNTH_MODE_CTRL),
-                cfg.reg_synth_mode_ctrl,
-            );
-            bus.write32(
-                phy.reg(phy_regs::IRON2G_SYNTH_CHAN_CFG),
-                cfg.reg_synth_chan_cfg,
-            );
-        }
+        bus.write32(
+            phy.reg(phy_regs::IRON2G_SYNTH_MODE_CTRL),
+            cfg.reg_synth_mode_ctrl,
+        );
+        bus.write32(
+            phy.reg(phy_regs::IRON2G_SYNTH_CHAN_CFG),
+            (u32::from(cfg.pri_chan_idx) << 8) | u32::from(cfg.sec_chan_idx),
+        );
 
         // 4. Program 13-subband per-chain VCO tank tuning (`0x4b3a37b0`).
         let mut tch = 0u8;
@@ -2259,7 +2294,14 @@ pub fn set_synth_channel_ex<B: RfMmio>(
             tch += 1;
         }
 
-        // 5. Kick synth VCO calibration (`0x4b3b9760..0x4b3b97b0`).
+        // 5. Gate all 4 chains again (`0x4b3b9748..5c`) and kick synth VCO calibration
+        //    (`0x4b3b9760..0x4b3b97b0`).
+        let mut kch = 0u8;
+        while kch < CHAINS_PER_PHY {
+            let en_reg = phy.iron2g_chain_reg(phy_regs::IRON2G_CH_SYNTH_EN, kch)?;
+            bus.write32(en_reg, 0);
+            kch += 1;
+        }
         bus.write32(phy.reg(phy_regs::IRON2G_SYNTH1_CAL_TRIG_0), 0x0001_0000);
         bus.write32(phy.reg(phy_regs::IRON2G_SYNTH0_CAL_TRIG_0), 0x0001_0000);
         bus.write32(phy.reg(phy_regs::IRON2G_SYNTH1_CAL_TRIG_0), 0x0001_0000);
@@ -3299,7 +3341,8 @@ impl AgcAniController {
 
         // Pass 2 (`+0x1282e8` sec80 chains, `0x4b39223c..0x4b3922b0`): only run if Pass 1 completed
         // so `WMI_VDEV_START` can never exceed Linux `ath11k`'s 1-second `-110` timeout!
-        if done && ((m_mask_e8 >> 8) & 0xff) != 0 {
+        let is_160_coupled = ((m_mask_e8 >> 8) & 0xff) != 0;
+        if done && is_160_coupled {
             bus.write32(m_d8, m_mask_e8);
             if s_mask_e8 != 0 {
                 bus.write32(s_d8, s_mask_e8);
@@ -3330,17 +3373,27 @@ impl AgcAniController {
             bus.write32(m_ctl, post_ctl2 & 0xffff_000f);
         }
 
-        // Fallback safety net: if master-triggered coupled NFCal finished without updating live
-        // thermal NF (`0`/`0x0200`/`0x039c`), also pulse `slave_phy` (`PHYA1 + 0x128480 = 1`)
-        // with a strictly bounded cap (`<= max_polls / 2`) so `WMI_VDEV_START` never times out.
+        // Valid live thermal NF sanity range (`RXTD_CHn_NFCAL_MEASURED` / `LOAD` use 0.5 dBm
+        // Q9.1 signed 10-bit units: `-120.0..=-60.0 dBm` = `-240..=-120` half-dBm; cold reset
+        // `0x039c` = `-100` half-dBm = `-50.0 dBm`; nominal fallback `-95.0 dBm` = `-190` = `0x0342`).
+        const NOMINAL_5G_NF10: u32 = 0x0342;
+        let is_valid_thermal_nf = |v: u32| -> bool {
+            if v == 0 || v == 0x0200 {
+                return false;
+            }
+            let half_dbm = Self::sign_extend_nf10(v);
+            (-240..=-120).contains(&half_dbm)
+        };
+        let is_live_nf = |v: u32| -> bool { v != 0x039c && is_valid_thermal_nf(v) };
+
+        // Fallback safety net (160 MHz coupled mode): if master-triggered coupled NFCal finished
+        // without updating live thermal NF, also pulse `slave_phy` (`PHYA1 + 0x128480 = 1`).
         let s0_chk = bus.read32(slave_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED));
         let m0_chk = bus.read32(master_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED));
-        let has_live_chk = |w: u32| -> bool {
-            let lo = w & 0x03ff;
-            let hi = (w >> 16) & 0x03ff;
-            (lo != 0 && lo != 0x0200 && lo != 0x039c) || (hi != 0 && hi != 0x0200 && hi != 0x039c)
-        };
+        let has_live_chk =
+            |w: u32| -> bool { is_live_nf(w & 0x03ff) || is_live_nf((w >> 16) & 0x03ff) };
         if done
+            && is_160_coupled
             && !has_live_chk(s0_chk)
             && !has_live_chk(m0_chk)
             && !has_live_chk(p1_s[0])
@@ -3377,11 +3430,14 @@ impl AgcAniController {
             bus.write32(s_ctl, post_s_ctl & 0xffff_000f);
         }
 
-        // 5. Read per-chain measured NF from `slave_phy` (`PHYA1` chains 4..7) with fallback to
-        //    `master_phy` (`PHYA0` Xbar-routed chains 0..3) and Pass 1 snapshots, inspecting BOTH
-        //    `bits[9:0]` and `bits[25:16]` (`0x4b392780` 160 MHz secondary field; avoids latching
-        //    reset default `0x039c` when live thermal NF like `0x0342` = `-95.0 dBm` is present!).
-        let is_live_nf = |v: u32| -> bool { v != 0 && v != 0x0200 && v != 0x039c };
+        // 5. Read per-chain measured NF:
+        //    - On 20/40/80 MHz (`!is_160_coupled`), stock `phy_dev_NFCal` (`0x4b392120..0x4b39215c`)
+        //      routes all 4 `PHYA1` chains via Xbar into master `PHYA0`, so prioritize `PHYA0`
+        //      (`m_meas` / `p1_m`) FIRST and never let bogus `PHYA1` readings poison `PHYA0`.
+        //    - On 160 MHz (`is_160_coupled`), inspect `PHYA1` (`s_meas`) first, then `PHYA0`.
+        //    - Clamp/validate to thermal range `-120.0..=-60.0 dBm` (`-240..=-120` half-dBm) with
+        //      nominal `-95.0 dBm` (`-190` = `0x0342`) fallback so invalid readings can never
+        //      permanently trip ED-CCA!
         let mut ch_nf = [0i16; 4];
         let mut ch0_nf10 = 0u32;
         let mut ch = 0usize;
@@ -3389,28 +3445,49 @@ impl AgcAniController {
             let stride = (ch as u32) * phy_regs::RXTD_CH_NFCAL_STRIDE;
             let s_meas = bus.read32(slave_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED + stride));
             let m_meas = bus.read32(master_phy.reg(phy_regs::RXTD_CH0_NFCAL_MEASURED + stride));
-            let candidates = [
-                s_meas & 0x03ff,
-                (s_meas >> 16) & 0x03ff,
-                p1_s[ch] & 0x03ff,
-                (p1_s[ch] >> 16) & 0x03ff,
-                m_meas & 0x03ff,
-                (m_meas >> 16) & 0x03ff,
-                p1_m[ch] & 0x03ff,
-                (p1_m[ch] >> 16) & 0x03ff,
-            ];
-            let mut nf10 = if (s_meas & 0x03ff) != 0x0200 && (s_meas & 0x03ff) != 0 {
-                s_meas & 0x03ff
+            let candidates = if is_160_coupled {
+                [
+                    s_meas & 0x03ff,
+                    (s_meas >> 16) & 0x03ff,
+                    p1_s[ch] & 0x03ff,
+                    (p1_s[ch] >> 16) & 0x03ff,
+                    m_meas & 0x03ff,
+                    (m_meas >> 16) & 0x03ff,
+                    p1_m[ch] & 0x03ff,
+                    (p1_m[ch] >> 16) & 0x03ff,
+                ]
             } else {
-                m_meas & 0x03ff
+                [
+                    m_meas & 0x03ff,
+                    (m_meas >> 16) & 0x03ff,
+                    p1_m[ch] & 0x03ff,
+                    (p1_m[ch] >> 16) & 0x03ff,
+                    s_meas & 0x03ff,
+                    (s_meas >> 16) & 0x03ff,
+                    p1_s[ch] & 0x03ff,
+                    (p1_s[ch] >> 16) & 0x03ff,
+                ]
             };
+            let mut nf10 = NOMINAL_5G_NF10;
+            let mut found = false;
             let mut ci = 0usize;
             while ci < candidates.len() {
                 if is_live_nf(candidates[ci]) {
                     nf10 = candidates[ci];
+                    found = true;
                     break;
                 }
                 ci += 1;
+            }
+            if !found {
+                ci = 0;
+                while ci < candidates.len() {
+                    if is_valid_thermal_nf(candidates[ci]) {
+                        nf10 = candidates[ci];
+                        break;
+                    }
+                    ci += 1;
+                }
             }
             if ch == 0 {
                 ch0_nf10 = nf10;
@@ -4285,15 +4362,20 @@ pub fn apply_phyb_2g_rx_bb_ini<B: RfMmio>(bus: &mut B, phy: PhyId) {
 }
 
 /// Apply stock 4-chain `phySetRxfePerNrx` (`0x4b375960..0x4b375b04`, ROM tables `0x4b4613b4..0x4b4614f4`
-/// for `nrx == 4`) to `phy`: programs `+0x128308[7:0]=0xc1`, `+0x128248[7:0]=0xba` (2G),
-/// `+0x128060[3:0]=9`, `+0x128068[3:0]=9`, `+0x1280c0[8:0]=0x0a`, and `+0x1281a8`.
+/// for `nrx == 4`) to `phy`:
+/// - `2.4 GHz` (`phy_id == 1` ONLY, `0x4b375980`): `+0x128308[7:0] = 0xc1`, `+0x128248[7:0] = 0xba`.
+///   On 5 GHz, `+0x128308` keeps `BB_INIT_0`'s `0x7c00_00ca` (`0xca`, NOT `0xc1`!).
+/// - All PHYs: `+0x128060[3:0] = 9`, `+0x128068[3:0] = 9`, `+0x1280c0[8:0] = 0x0a`, `+0x1281a8`.
+/// - 5 GHz (`!phy.is_2g()`): also programs `+0x1281bc` (`RXTD_AGC_CCA_TIMING`) bits `[26:18] = 0xe6`,
+///   `[17:9] = 0x80`, `[8:0] = 0x46` (`0x4b375ab8..0x4b375b04`, preserved across `apply_post_rfa_rx_bb_config`'s
+///   `& 0x07ff_fe00 | 0x28` update).
 pub fn apply_phy_rxfe_per_nrx_4ch<B: RfMmio>(bus: &mut B, phy: PhyId) {
-    let r308 = bus.read32(phy.reg(phy_regs::RXTD_RXFE_NRX_GAIN));
-    bus.write32(
-        phy.reg(phy_regs::RXTD_RXFE_NRX_GAIN),
-        (r308 & !0xffu32) | 0x0000_00c1,
-    );
     if phy.is_2g() {
+        let r308 = bus.read32(phy.reg(phy_regs::RXTD_RXFE_NRX_GAIN));
+        bus.write32(
+            phy.reg(phy_regs::RXTD_RXFE_NRX_GAIN),
+            (r308 & !0xffu32) | 0x0000_00c1,
+        );
         let r248 = bus.read32(phy.reg(phy_regs::RXTD_RXFE_NRX_2G_THR));
         bus.write32(
             phy.reg(phy_regs::RXTD_RXFE_NRX_2G_THR),
@@ -4320,6 +4402,13 @@ pub fn apply_phy_rxfe_per_nrx_4ch<B: RfMmio>(bus: &mut B, phy: PhyId) {
         phy.reg(phy_regs::RXTD_RXFE_NRX_CTRL_3),
         (r1a8 & !((0xffu32 << 13) | (0xffu32 << 21))) | (0x14u32 << 13) | (0x1eu32 << 21),
     );
+    if !phy.is_2g() {
+        let r1bc = bus.read32(phy.reg(phy_regs::RXTD_AGC_CCA_TIMING));
+        bus.write32(
+            phy.reg(phy_regs::RXTD_AGC_CCA_TIMING),
+            (r1bc & !0x07ff_ffffu32) | (0xe6u32 << 18) | (0x80u32 << 9) | 0x46u32,
+        );
+    }
 }
 /// RXDCO LUT SRAMs (`rfaConfig 0x4b3a3420`: `RFA_2G_COLD`, `RFA_2G_COMMON_20M`, `RFA_2G_BW_20M`).
 ///
@@ -4658,6 +4747,14 @@ pub fn hk09_phya1_rf_boot_wake_opts<B: RfMmio>(bus: &mut B, pulse_wcmn_reset: bo
 ///
 /// Strictly omits `PCSS_PDMEM`, `TXTD`, `TXFD`, `PHYRF + 0x1a0148` TPC, and `+0x1a1b4c` clear.
 pub fn apply_phya_5g_160_rx_bb_ini<B: RfMmio>(bus: &mut B, phy: PhyId) {
+    apply_phya_5g_rx_bb_ini_for_bw(bus, phy, 160);
+}
+
+/// Apply stock 5 GHz baseband RX INI (`BB_INIT_0` + bandwidth-matched `BB_MODE` `col 2/3/4/5`
+/// + `BB_POST` + `sec80` when `bw_mhz == 160` + post-INI RMWs) to `phy` (`PHYA0` or `PHYA1`).
+///
+/// Strictly omits `PCSS_PDMEM`, `TXTD`, `TXFD`, `PHYRF + 0x1a0148` TPC, and `+0x1a1b4c` clear.
+pub fn apply_phya_5g_rx_bb_ini_for_bw<B: RfMmio>(bus: &mut B, phy: PhyId, bw_mhz: u16) {
     if phy.is_2g() {
         return;
     }
@@ -4667,9 +4764,15 @@ pub fn apply_phya_5g_160_rx_bb_ini<B: RfMmio>(bus: &mut B, phy: PhyId) {
         bus.write32(phy.reg(off), val);
         i += 1;
     }
+    let bb_mode: &[(u32, u32)] = match bw_mhz {
+        20 => crate::phya_5g_160_ini::PHYA_5G_BB_MODE_20M_RX_ONLY,
+        40 => crate::phya_5g_160_ini::PHYA_5G_BB_MODE_40M_RX_ONLY,
+        80 => crate::phya_5g_160_ini::PHYA_5G_BB_MODE_80M_RX_ONLY,
+        _ => crate::phya_5g_160_ini::PHYA_5G_BB_MODE_160M_RX_ONLY,
+    };
     i = 0;
-    while i < crate::phya_5g_160_ini::PHYA_5G_BB_MODE_160M_RX_ONLY.len() {
-        let (off, val) = crate::phya_5g_160_ini::PHYA_5G_BB_MODE_160M_RX_ONLY[i];
+    while i < bb_mode.len() {
+        let (off, val) = bb_mode[i];
         bus.write32(phy.reg(off), val);
         i += 1;
     }
@@ -4680,8 +4783,8 @@ pub fn apply_phya_5g_160_rx_bb_ini<B: RfMmio>(bus: &mut B, phy: PhyId) {
         i += 1;
     }
     // Stock `6540[12]` (`0x4b4fb578`, 12 regs): secondary-80 MHz segment RXTD AGC/CCA thresholds
-    // (`+0x1295c8..+0x129610`), written exclusively to master `PHYA0` (`q6_fw.elf 0x4b3746d0..0x4b3746f4`).
-    if phy == PhyId::PhyA0_5gHi {
+    // (`+0x1295c8..+0x129610`), written exclusively to master `PHYA0` in 160 MHz mode.
+    if phy == PhyId::PhyA0_5gHi && bw_mhz == 160 {
         i = 0;
         while i < crate::phya_5g_160_ini::PHYA_5G_BB_SEC80_AGC_CCA.len() {
             let (off, val) = crate::phya_5g_160_ini::PHYA_5G_BB_SEC80_AGC_CCA[i];
@@ -4690,12 +4793,15 @@ pub fn apply_phya_5g_160_rx_bb_ini<B: RfMmio>(bus: &mut B, phy: PhyId) {
         }
     }
 
-    // Stock post-INI RX-safe RMWs (`0x4b374080`, `0x4b374740`; strictly omitting TXTD +0x088060
-    // and strictly omitting `HcaHwComponentBbQca8074_reset` +0x1a0228 / +0x130388):
+    // Stock post-INI RX-safe RMWs (`0x4b374080..0x4b374160`, `0x4b374740`; strictly omitting TXTD
+    // +0x088060 and `HcaHwComponentBbQca8074_reset` +0x1a0228 / +0x130388):
+    // On 5 GHz QCN5054, `phyRegIni` sets `RXTD_BAND_MODE_CTRL` bit[8] for 20 MHz (`0x100`, cleared
+    // for 40/80/160 MHz) and ORs `0x50` (`0x150/0x151` for 20 MHz, `0x50/0x51` for 40/80/160 MHz).
     let rxtd110 = bus.read32(phy.reg(phy_regs::RXTD_BAND_MODE_CTRL));
+    let band_bit8 = if bw_mhz == 20 { 0x0000_0100u32 } else { 0 };
     bus.write32(
         phy.reg(phy_regs::RXTD_BAND_MODE_CTRL),
-        rxtd110 & 0x0000_0101,
+        (rxtd110 & 0x0000_0001) | band_bit8 | 0x0000_0050,
     );
     let robe_b8 = bus.read32(phy.reg(0x1200b8));
     bus.write32(phy.reg(0x1200b8), (robe_b8 & 0x3f00_0101) | (1 << 17));
@@ -4750,17 +4856,27 @@ pub fn apply_hk09_coupled_rx_chain_mask<B: RfMmio>(bus: &mut B, bw_mhz: u16, pri
         (a1_7c & 0xff00_0707) | (0x0fu32 << 16),
     );
 
-    // 2. `DEMFRONT + 0x130498` & `RXTD + 0x128050` on BOTH `PHYA0` & `PHYA1`.
+    // 2. `DEMFRONT + 0x130498` & `RXTD + 0x128050`:
+    //    Stock `phySetRxChainMask` (`0x4b373c70..0x4b373d54`, `PHYA_normB[15] w1 = 0x0f`): on
+    //    `bw < 160` (`!is_160`), `w1 & 0xf0 == 0` so `PHYA1 + 0x130498[19:16]` is NOT enabled
+    //    (only `pri20` bits `[10:8]` are updated on `PHYA1` to match `phySetPri20Chan`).
     let a0_df = bus.read32(phya0.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20));
     bus.write32(
         phya0.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20),
         (a0_df & 0x0100_0007) | (df_a0 << 16) | (p20 << 8),
     );
     let a1_df = bus.read32(phya1.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20));
-    bus.write32(
-        phya1.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20),
-        (a1_df & 0x0100_0007) | (df_a1 << 16) | (p20 << 8),
-    );
+    if is_160 {
+        bus.write32(
+            phya1.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20),
+            (a1_df & 0x0100_0007) | (df_a1 << 16) | (p20 << 8),
+        );
+    } else {
+        bus.write32(
+            phya1.reg(phy_regs::DEMFRONT_RX_CHAIN_PRI20),
+            (a1_df & !0x0000_0700) | (p20 << 8),
+        );
+    }
     let a0_50 = bus.read32(phya0.reg(phy_regs::RXTD_PRI20_CHAN));
     bus.write32(
         phya0.reg(phy_regs::RXTD_PRI20_CHAN),
@@ -4772,15 +4888,18 @@ pub fn apply_hk09_coupled_rx_chain_mask<B: RfMmio>(bus: &mut B, bw_mhz: u16, pri
         (a1_50 & !0x7u32) | p20,
     );
 
-    // 3. `RXTD` active/NFCal chain masks (`+0x1282d8/+e0/+e8`) — exact stock `0x4b460810[7]`
-    //    (`PHYA_160_nonZero`, `mask=0xf0`): BOTH `PHYA0` and `PHYA1` take `d8_a0`/`e0_a0`/`e8_a0`
-    //    (`0x0c00_1023`, `0x0000_0033`, `0x0800_3003` for 160 MHz coupled segment routing!).
+    // 3. `RXTD` active/NFCal chain masks (`+0x1282d8/+e0/+e8`):
+    //    - Stock `phySetRxChainMask` (`0x4b373ca4..0x4b373ce8`): on `bw < 160` (`!is_160`), write
+    //      `+0x1282d8/+e0/+e8` ONLY to master `PHYA0` (all 4 `PHYA1` chains are Xbar-routed into
+    //      `PHYA0`). On `160 MHz` (`is_160`), keep both `PHYA0` and `PHYA1` programmed.
     bus.write32(phya0.reg(phy_regs::RXTD_ACTIVE_CHAIN_MASK), d8_a0);
     bus.write32(phya0.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_A), e0_a0);
     bus.write32(phya0.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_B), e8_a0);
-    bus.write32(phya1.reg(phy_regs::RXTD_ACTIVE_CHAIN_MASK), d8_a0);
-    bus.write32(phya1.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_A), e0_a0);
-    bus.write32(phya1.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_B), e8_a0);
+    if is_160 {
+        bus.write32(phya1.reg(phy_regs::RXTD_ACTIVE_CHAIN_MASK), d8_a0);
+        bus.write32(phya1.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_A), e0_a0);
+        bus.write32(phya1.reg(phy_regs::RXTD_NFCAL_CHAIN_MASK_B), e8_a0);
+    }
 
     // 4. `PHYRF` Xbar routing (`+0x1a0138`, `+0x1a0140`) — exact stock `phySetTxRxChainMask`
     //    (`0x4b373f04..0x4b373f50`): write `xbar_a0 = 0x0023_76ac` ONLY to master `PHYA0`!
@@ -4804,21 +4923,27 @@ pub fn apply_hk09_coupled_rx_chain_mask<B: RfMmio>(bus: &mut B, bw_mhz: u16, pri
     let a1_60_final = (a1_60_s2 & 0x0000_0303) | 0x000c_0000;
     bus.write32(phya1.reg(phy_regs::PHYRF_COUPLED_SLAVE_CTRL), a1_60_final);
 
-    // 5b. Stock `phySetClockRate` (`q6_fw.elf 0x4b3741a0`, `case 0` = normal full-rate 160 MHz;
+    // 5b. Stock `phySetClockRate` (`q6_fw.elf 0x4b3741a0`, `case 0` = normal full-rate;
     //     `0x085e`/`0x0012_0002` in `case 2` is 10 MHz half-rate which froze `PHYA0` CCA at `0x8080_8000`!):
-    //     - Clear `PCSS_GLOBAL_CONFIG_L bits[1:0]` (`&= 0x3ffc`) on BOTH `PHYA0` & `PHYA1`, preserving
-    //       full-rate `0x0bdc` (`-> 0x0fdc` with M3 `CF_ACTIVE`) and `PHYRF_MODE_CTRL = 0x0036_0006`.
+    //     - Clear `PCSS_GLOBAL_CONFIG_L bits[1:0]` (`&= 0x3ffc`) on BOTH `PHYA0` & `PHYA1` for ALL
+    //       bandwidths (`20/40/80/160 MHz`), preserving full-rate `0x0bdc` (`-> 0x0fdc` with M3
+    //       `CF_ACTIVE`) and `PHYRF_MODE_CTRL = 0x0036_0006`.
     //     - Stock `phyRegIni` (`0x4b374538..0x4b3746f4`, `rxChainMask == 0xf0` HK09 4x4):
-    //       `PHYA0 + 0x1284b8 = 0x003f_fc06`, `PHYA1 + 0x1284b8 = 0x013f_fc06`,
-    //       `PHYA0 + 0x1295c8 = 0x00ff_fc06` (secondary-80M on master `PHYA0` only).
-    if is_160 {
-        let p0 = bus.read32(phya0.reg(phy_regs::PCSS_GLOBAL_CONFIG_L));
-        bus.write32(phya0.reg(phy_regs::PCSS_GLOBAL_CONFIG_L), p0 & 0x0000_3ffc);
-        let p1 = bus.read32(phya1.reg(phy_regs::PCSS_GLOBAL_CONFIG_L));
-        bus.write32(phya1.reg(phy_regs::PCSS_GLOBAL_CONFIG_L), p1 & 0x0000_3ffc);
+    //       `PHYA0 + 0x1284b8 = 0x003f_fc06`, `PHYA1 + 0x1284b8 = 0x013f_fc06` for ALL bandwidths,
+    //       plus `PHYA0 + 0x1295c8 = 0x00ff_fc06` (secondary-80M on master `PHYA0` only) on 160 MHz.
+    let p0 = bus.read32(phya0.reg(phy_regs::PCSS_GLOBAL_CONFIG_L));
+    bus.write32(phya0.reg(phy_regs::PCSS_GLOBAL_CONFIG_L), p0 & 0x0000_3ffc);
+    let p1 = bus.read32(phya1.reg(phy_regs::PCSS_GLOBAL_CONFIG_L));
+    bus.write32(phya1.reg(phy_regs::PCSS_GLOBAL_CONFIG_L), p1 & 0x0000_3ffc);
 
-        bus.write32(phya0.reg(phy_regs::RXTD_NFCAL_SAMPLE_EN), 0x003f_fc06);
-        bus.write32(phya1.reg(phy_regs::RXTD_NFCAL_SAMPLE_EN), 0x013f_fc06);
+    bus.write32(phya0.reg(phy_regs::RXTD_NFCAL_SAMPLE_EN), 0x003f_fc06);
+    // Stock `phyRegIni` (`0x4b374568..0x4b374618`): `PHYA1 + 0x1284b8 = 0x013f_fc06` is ONLY for
+    // `bw >= 3` (160 MHz); on `bw < 3` (20/40/80 MHz), stock writes `0x003f_fc06` (`0x4b4fb4a8`).
+    bus.write32(
+        phya1.reg(phy_regs::RXTD_NFCAL_SAMPLE_EN),
+        if is_160 { 0x013f_fc06 } else { 0x003f_fc06 },
+    );
+    if is_160 {
         bus.write32(phya0.reg(phy_regs::RXTD_NFCAL_SAMPLE_EN_SEC80), 0x00ff_fc06);
     }
 
@@ -4902,28 +5027,36 @@ pub fn apply_phya1_5g_160_rx_rfa_ini<B: RfMmio>(bus: &mut B, bw_mhz: u16) {
         bank += 1;
     }
 
+    let rfa_common: &[(u32, u32)] = match bw_mhz {
+        20 => crate::phya_5g_160_ini::RFA_5G_COMMON_20M_CH,
+        40 => crate::phya_5g_160_ini::RFA_5G_COMMON_40M_CH,
+        80 => crate::phya_5g_160_ini::RFA_5G_COMMON_80M_CH,
+        _ => crate::phya_5g_160_ini::RFA_5G_COMMON_160M_CH,
+    };
     i = 0;
-    while i < crate::phya_5g_160_ini::RFA_5G_COMMON_160M_CH.len() {
-        let (off, val) = crate::phya_5g_160_ini::RFA_5G_COMMON_160M_CH[i];
+    while i < rfa_common.len() {
+        let (off, val) = rfa_common[i];
         bus.write32(phy.reg(off), val);
         i += 1;
     }
+    // Stock `rfaConfig` (`0x4b3a35c0..0x4b3a3630`) + `RFA_5G_FE` (`0x4b4ede88`, `r23 = r22 + 3`):
+    // cols 3/4/5 = `0xb040_0000` (20M), `0xc040_0000` (40M), `0xd040_0000` (80/160M).
     let fe_bw_val = match bw_mhz {
-        40 => phy_regs::IRON2G_RX_FE_BW_40M,
-        80 => phy_regs::IRON2G_RX_FE_BW_80M,
-        160 => phy_regs::IRON2G_RX_FE_BW_160M,
-        _ => phy_regs::IRON2G_RX_FE_BW_20M,
+        40 => phy_regs::IRON2G_5G_RX_FE_BW_40M,
+        80 => phy_regs::IRON2G_5G_RX_FE_BW_80M,
+        160 => phy_regs::IRON2G_5G_RX_FE_BW_160M,
+        _ => phy_regs::IRON2G_5G_RX_FE_BW_20M,
     };
     bus.write32(phy.reg(phy_regs::IRON2G_CH_RX_FE_BW), fe_bw_val);
 
-    // Broadcast 5G RX Gain LUT SRAM (`5G_4b4ec610`: col 1 = 20 MHz, col 2 = 40/80/160 MHz).
+    // Broadcast 5G RX Gain LUT SRAM (`5G_4b4ec610`: col 0 = 20 MHz, col 1/2 = 40/80/160 MHz),
+    // followed by rows 385..386 (`+0x1e0080 = 0x003f_8000`, `+0x1e0084 = 0xbff4_0000`) in exact
+    // stock order.
     let gain_lut = if bw_mhz == 20 {
         &crate::phya_5g_160_ini::RFA_5G_RXGAIN_20M_LUT_BANK128
     } else {
         &crate::phya_5g_160_ini::RFA_5G_RXGAIN_160M_LUT_BANK128
     };
-    bus.write32(phy.reg(phy_regs::IRON2G_CH_RX_GAIN_IDX), 0x003f_8000);
-    bus.write32(phy.reg(phy_regs::IRON2G_CH_RX_GAIN_CTRL), 0xbff4_0000);
     let mut gbank = 0u32;
     while gbank < 3 {
         let mut idx = 0usize;
@@ -4937,6 +5070,8 @@ pub fn apply_phya1_5g_160_rx_rfa_ini<B: RfMmio>(bus: &mut B, bw_mhz: u16) {
         }
         gbank += 1;
     }
+    bus.write32(phy.reg(phy_regs::IRON2G_CH_RX_GAIN_IDX), 0x003f_8000);
+    bus.write32(phy.reg(phy_regs::IRON2G_CH_RX_GAIN_CTRL), 0xbff4_0000);
     bus.write32(phy.reg(phy_regs::IRON2G_CH_BROADCAST_MASK), 0x0000_0000);
 
     // 4. Write per-chain `+0x1e0024..+0x1f8024 = 0xf092` (`5G_COLD` rows 128..131).
@@ -5026,9 +5161,9 @@ pub fn bring_up_hk09_5g_phya1_rx_only_on_channel<B: RfMmio>(
     ZincRfaClocks::init_wl_adc_for_phy(bus, phya0);
     ZincRfaClocks::init_wl_adc_for_phy(bus, phya1);
 
-    // Stock `ini_walker` (`0x4b3d0968`): broadcast 5 GHz 160 MHz BB INI to BOTH `PHYA0` & `PHYA1`.
-    apply_phya_5g_160_rx_bb_ini(bus, phya0);
-    apply_phya_5g_160_rx_bb_ini(bus, phya1);
+    // Stock `ini_walker` (`0x4b3d0968`): broadcast bandwidth-matched 5 GHz BB INI to BOTH `PHYA0` & `PHYA1`.
+    apply_phya_5g_rx_bb_ini_for_bw(bus, phya0, bw_mhz);
+    apply_phya_5g_rx_bb_ini_for_bw(bus, phya1, bw_mhz);
 
     // Stock `phyRfaIni` (`0x4b3edaec`): QCN5054 RFA INI goes EXCLUSIVELY to `PHYA1`.
     apply_phya1_5g_160_rx_rfa_ini(bus, bw_mhz);
@@ -5063,7 +5198,17 @@ pub fn bring_up_hk09_5g_phya1_rx_only_on_channel<B: RfMmio>(
 
     DpdController::bypass_all_chains(bus, phya0)?;
     DpdController::bypass_all_chains(bus, phya1)?;
+    // Stock `phyLoadRfaSupportIni_qca8704` (`0x4b3a2a20..0x4b3a2a84`, `0x4b4e4ca8`) applies digital
+    // RXTD EDCCA (`+0x1280e8/ec/f0`) and digital PHYRF support regs (`+0x1a1964/70/80`,
+    // `+0x1b3190..bf190`) to BOTH `PHYA0` and `PHYA1` (zero `PHYA0` RFA writes!), followed by
+    // stock `phyReset` tail EDCCA finalization (`0x4b375054..0x4b375148`):
+    // `+0x1280e8 = 0x0007_c013`, `+0x1280f0 = 0x209c_402a` on BOTH `PHYA0` and `PHYA1`.
+    apply_rfa_support_rx_ini(bus, phya0);
     apply_rfa_support_rx_ini(bus, phya1);
+    for target_phy in [phya0, phya1] {
+        bus.write32(target_phy.reg(phy_regs::RXTD_EDCCA_THR_0), 0x0007_c013);
+        bus.write32(target_phy.reg(phy_regs::RXTD_EDCCA_THR_2), 0x209c_402a);
+    }
 
     // Preserve stock 5 GHz `BB_POST` (`0x4b4fcd28`) packet-detect RSSI threshold word.
     bus.write32(phya0.reg(phy_regs::RXTD_RSSI_THR_L), 0x0c88_0a14);
@@ -5074,6 +5219,11 @@ pub fn bring_up_hk09_5g_phya1_rx_only_on_channel<B: RfMmio>(
     apply_hk09_coupled_rx_chain_mask(bus, bw_mhz, pri20_idx);
     apply_post_rfa_rx_bb_config(bus, phya0, synth_freq1, rx_chain_mask);
     apply_post_rfa_rx_bb_config(bus, phya1, synth_freq1, rx_chain_mask);
+    // Preserve stock `phyRegIni` (`0x4b374568..0x4b374618`) `PHYA1 + 0x1284b8 = 0x003f_fc06` on
+    // `bw < 160` (20/40/80 MHz); `0x013f_fc06` is exclusively 160 MHz (`bw >= 3`).
+    if bw_mhz < 160 {
+        bus.write32(phya1.reg(phy_regs::RXTD_NFCAL_SAMPLE_EN), 0x003f_fc06);
+    }
 
     // `0.4rx5b` (`#206`/`#207`): `apply_phya1_5g_160_rx_rfa_ini` already seeded all 1024 RXDCO
     // LUT entries on all 4 chains via broadcast (`+0x1d4008 = 0x0f`) to offset-binary mid-scale
@@ -5808,6 +5958,12 @@ pub fn enable_hk09_5g_1chain_tx_with_glut<B: RfMmio>(
     DpdController::bypass_all_chains(bus, phya1)?;
     apply_txfd_tx_ini(bus, phya1);
 
+    // Seed stock `BB_INIT_0 desc[0]` (`0x4b4f4228`) `TPC_GEN_CTRL` (`+0x1a0148 = 0x0543_9f00`,
+    // omitted from Zero-PA RX tables) on BOTH `PHYA0` and `PHYA1` while PA is strictly muted so
+    // `TPC_GEN_CTRL[31:1]` matches stock before `TxGlut5g::program_chains` / `configure_olpc`.
+    bus.write32(phya0.reg(phy_regs::PHYRF_TPC_GEN_CTRL_L), 0x0543_9f00);
+    bus.write32(phya1.reg(phy_regs::PHYRF_TPC_GEN_CTRL_L), 0x0543_9f00);
+
     let (clamped_gain, use_open_loop_glut) = match calibration {
         Some((glut, channel_mhz)) => {
             let gain =
@@ -5828,16 +5984,21 @@ pub fn enable_hk09_5g_1chain_tx_with_glut<B: RfMmio>(
     };
 
     // Open-loop `TxGlut5g` MUST keep `force_clpc = 0` so `TPC_GEN_CTRL.OLPC_MODE` selects our
-    // calibrated GLUT curve instead of closed-loop PDET feedback.
-    bus.write32(phya1.reg(0x1a0250), 0);
-    let glut_ctrl = bus.read32(phya1.reg(0x1a0170)) & 0x0067_ffff;
+    // calibrated GLUT curve instead of closed-loop PDET feedback. Mirror pure-digital BB PHYRF
+    // controls (`+0x1a0250`, `+0x1a0170`, `+0x1a0158`) on master `PHYA0` as well as `PHYA1`.
     let force_clpc = if use_open_loop_glut { 0 } else { 1 << 19 };
-    bus.write32(phya1.reg(0x1a0170), glut_ctrl | force_clpc);
     let bb_gain = 0x0000_0080u32 | (1 << 14);
-    let cur_158 = bus.read32(phya1.reg(0x1a0158));
-    bus.write32(phya1.reg(0x1a0158), (cur_158 & !0x0000_7fc0) | bb_gain);
+    for target_phy in [phya0, phya1] {
+        bus.write32(target_phy.reg(0x1a0250), 0);
+        let glut_ctrl = bus.read32(target_phy.reg(0x1a0170)) & 0x0067_ffff;
+        bus.write32(target_phy.reg(0x1a0170), glut_ctrl | force_clpc);
+        let cur_158 = bus.read32(target_phy.reg(0x1a0158));
+        bus.write32(target_phy.reg(0x1a0158), (cur_158 & !0x0000_7fc0) | bb_gain);
+    }
 
-    // CH0-only (`+0x1d4008 = 0x01`) 5 GHz RFA TX PA 32-step gain ramp, 8-word bias, and mixer.
+    // CH0-only (`+0x1d4008 = 0x01`) 5 GHz RFA TX PA 32-step gain ramps (bank A `+0x1e1300` &
+    // 5G-only bank B `+0x1e1480`), 8-word bias banks (`+0x1e1040` & 5G-only `+0x1e11c0`), 5G-only
+    // TX driver config (`+0x1e1180`), and mixer (`RFA_5G_COLD_v210 0x4b4e8a88`).
     bus.write32(
         phya1.reg(phy_regs::IRON2G_CH_BROADCAST_MASK),
         u32::from(SINGLE_CHAIN_0_MASK),
@@ -5848,13 +6009,25 @@ pub fn enable_hk09_5g_1chain_tx_with_glut<B: RfMmio>(
             phya1.reg(0x1e1300 + (step as u32) * 4),
             crate::phya_5g_160_ini::RFA_TX_PA_GAIN_RAMP_32[step],
         );
+        bus.write32(
+            phya1.reg(0x1e1480 + (step as u32) * 4),
+            crate::phya_5g_160_ini::RFA_5G_TX_GAIN_RAMP_B_32[step],
+        );
         step += 1;
     }
-    let mut bias_idx = 0u32;
+    let mut bias_idx = 0usize;
     while bias_idx < 8 {
         bus.write32(
-            phya1.reg(0x1e1040 + bias_idx * 4),
+            phya1.reg(0x1e1040 + (bias_idx as u32) * 4),
             crate::phya_5g_160_ini::RFA_TX_PA_BIAS_VAL,
+        );
+        bus.write32(
+            phya1.reg(0x1e1180 + (bias_idx as u32) * 4),
+            crate::phya_5g_160_ini::RFA_5G_TX_DRIVER_CFG_8[bias_idx],
+        );
+        bus.write32(
+            phya1.reg(0x1e11c0 + (bias_idx as u32) * 4),
+            crate::phya_5g_160_ini::RFA_5G_TX_BIAS_B_8[bias_idx],
         );
         bias_idx += 1;
     }
@@ -5867,7 +6040,13 @@ pub fn enable_hk09_5g_1chain_tx_with_glut<B: RfMmio>(
 
     // Skip raw `DO_CALIBRATE` on coupled `PHYA1` (RXDCO LUT is pre-seeded and raw trigger
     // without coupled `PHYA0` sync disrupts 5 GHz CCA / `RX_CLEAR`).
+    // Release `PHYA1` calibrated 1-chain <= 10 dBm PA first, then clear master `PHYA0` digital
+    // `PHYRF_PAPRD_ABORT_CTRL` (`bit[14]` = digital TX abort; `PHYA0` has NO RFIC/PA populated,
+    // `+0x1c8004 == 0xdeadc0de`, and stock `q6_fw` `0x4b2cf2c0`/`0x4b399e9c` MUST clear bit[14]
+    // on `PHYA0` so `PHYA0` digital `PHYRF` stops aborting 100% of coupled 5 GHz PPDUs on sym 0!).
     enable_txtd_and_phyrf_tx(bus, phya1, SINGLE_CHAIN_0_MASK);
+    bus.write32(phya0.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL), 0x0000_0000);
+    bus.barrier();
 
     Ok(SingleChainTxArmReport {
         tx_chain_mask: SINGLE_CHAIN_0_MASK,
