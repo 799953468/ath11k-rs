@@ -596,17 +596,20 @@ pub const NVIC_IRQ_DUALTIMER0: u32 = 214;
 /// guaranteeing the PA can never remain keyed on indefinitely.
 #[cfg(feature = "ota_tx_1chain")]
 const TX_WDOG_TICKS_PER_US: u32 = 640;
+/// Minimum TX PA-mute watchdog floor (`6 ms` @ 640 MHz PHYB, `4 ms` @ 960 MHz PHYA0 — cleanly
+/// covers full `1,500..2,304 B` `6 Mbps` OFDM frames `2.1..3.1 ms` from `PHY_DESC` start).
 #[cfg(feature = "ota_tx_1chain")]
-const TX_WDOG_MIN_US: u32 = 2_000;
-/// Maximum TX PA-mute watchdog ceiling for OFDM/HT PPDUs (6 ms).
+const TX_WDOG_MIN_US: u32 = 6_000;
+/// Maximum TX PA-mute watchdog ceiling for OFDM/HT PPDUs (`9 ms` @ 640 MHz, `6 ms` @ 960 MHz —
+/// safely covers full `5.484 ms` IEEE 802.11n/ac A-MPDUs on `PHYA0` while preserving PA safety).
 #[cfg(feature = "ota_tx_1chain")]
-const TX_WDOG_MAX_US: u32 = 6_000;
+const TX_WDOG_MAX_US: u32 = 9_000;
 /// Maximum TX PA-mute watchdog ceiling for 802.11b CCK PPDUs (20 ms: a 1500 B
 /// 1 Mbps CCK TCP frame spans 12.5 ms on air, and 2 Mbps spans 6.34 ms).
 #[cfg(feature = "ota_tx_1chain")]
 const TX_WDOG_CCK_MAX_US: u32 = 20_000;
 #[cfg(feature = "ota_tx_1chain")]
-const TX_WDOG_MARGIN_US: u32 = 1_000;
+const TX_WDOG_MARGIN_US: u32 = 2_000;
 #[cfg(feature = "ota_tx_1chain")]
 const TX_WDOG_CCK_MARGIN_US: u32 = 2_000;
 /// Consecutive TX watchdog timeouts without a clean `PHYRF_PKT_END` before
@@ -2453,14 +2456,6 @@ unsafe fn program_tx_ofdm_or_ht20(dma: *mut TxPhyDma, is_ht: bool, short_gi: boo
     // on `DMAC0 ch 5` (proven `TXTD_0828 == 0` across 229+ OFDM beacons).
     let fd = addr_of_mut!((*dma).ofdm_fd);
     if is_ht {
-        write_volatile(addr_of_mut!((*fd)[4]), 0x0604_0302);
-        write_volatile(addr_of_mut!((*fd)[5]), 0x1609_0807);
-        let ht_seq: [u32; 9] = [0x20, 0x320, 0x11, 0x348, 0x22, 0x4b0, 0x0b, 0x730, 0x3f];
-        let mut idx = 0usize;
-        while idx < ht_seq.len() {
-            write_volatile(addr_of_mut!((*fd)[8 + idx]), ht_seq[idx]);
-            idx += 1;
-        }
         write_volatile(
             addr_of_mut!((*dma).txtd_sym_p0),
             [
@@ -2533,15 +2528,18 @@ unsafe fn program_tx_ofdm_or_ht20(dma: *mut TxPhyDma, is_ht: bool, short_gi: boo
             write_volatile(addr_of_mut!((*dma).txtd_sym_chain[1].ctrl), 0x0040_0201);
         }
         write_volatile(addr_of_mut!((*dma).txtd_sym_chain[1].next_desc), 0);
-    } else {
-        write_volatile(addr_of_mut!((*fd)[4]), 0x0504_0302);
-        write_volatile(addr_of_mut!((*fd)[5]), 0x16);
-        let ofdm_seq: [u32; 9] = [0x20, 0x320, 0x11, 0x348, 0x0b, 0x370, 0x3f, 0, 0];
+        // Launch `DMAC0 ch 5` BEFORE writing `ofdm_fd` so TXTD symbol timing DMA overlaps CPU writes.
+        dmac_wait_channel_idle(PCSS_DMAC0_BASE, 5);
+        dmac_load_channel(PCSS_DMAC0_BASE, 5, addr_of_mut!((*dma).txtd_sym_chain[0]));
+        write_volatile(addr_of_mut!((*fd)[4]), 0x0604_0302);
+        write_volatile(addr_of_mut!((*fd)[5]), 0x1609_0807);
+        let ht_seq: [u32; 9] = [0x20, 0x320, 0x11, 0x348, 0x22, 0x4b0, 0x0b, 0x730, 0x3f];
         let mut idx = 0usize;
-        while idx < ofdm_seq.len() {
-            write_volatile(addr_of_mut!((*fd)[8 + idx]), ofdm_seq[idx]);
+        while idx < ht_seq.len() {
+            write_volatile(addr_of_mut!((*fd)[8 + idx]), ht_seq[idx]);
             idx += 1;
         }
+    } else {
         write_volatile(
             addr_of_mut!((*dma).txtd_sym_p0),
             [
@@ -2565,9 +2563,18 @@ unsafe fn program_tx_ofdm_or_ht20(dma: *mut TxPhyDma, is_ht: bool, short_gi: boo
         );
         write_volatile(addr_of_mut!((*dma).txtd_sym_chain[0].ctrl), 0x0040_0201);
         write_volatile(addr_of_mut!((*dma).txtd_sym_chain[0].next_desc), 0);
+        // Launch `DMAC0 ch 5` BEFORE writing `ofdm_fd` so TXTD symbol timing DMA overlaps CPU writes.
+        dmac_wait_channel_idle(PCSS_DMAC0_BASE, 5);
+        dmac_load_channel(PCSS_DMAC0_BASE, 5, addr_of_mut!((*dma).txtd_sym_chain[0]));
+        write_volatile(addr_of_mut!((*fd)[4]), 0x0504_0302);
+        write_volatile(addr_of_mut!((*fd)[5]), 0x16);
+        let ofdm_seq: [u32; 9] = [0x20, 0x320, 0x11, 0x348, 0x0b, 0x370, 0x3f, 0, 0];
+        let mut idx = 0usize;
+        while idx < ofdm_seq.len() {
+            write_volatile(addr_of_mut!((*fd)[8 + idx]), ofdm_seq[idx]);
+            idx += 1;
+        }
     }
-    dmac_wait_channel_idle(PCSS_DMAC0_BASE, 5);
-    dmac_load_channel(PCSS_DMAC0_BASE, 5, addr_of_mut!((*dma).txtd_sym_chain[0]));
     let mut ch5_polls: u32 = 0;
     while ch5_polls < DMAC1_POLL_LIMIT {
         if (read_mmio(PCSS_DMAC0_BASE + 0x0080 + 5 * 0x18) & 1) == 0 {
@@ -2693,57 +2700,69 @@ unsafe fn handle_tx_phy_desc(dma: *mut TxPhyDma, start: bool, coupled_secondary:
             // then fires `TXTD_IRQ_ACK = 1 << 4` and `TXFD_IRQ_STATUS = 1 << 4` back-to-back.
             dmac_load_channel(PCSS_DMAC0_BASE, 4, addr_of_mut!((*dma).ofdm_config));
             quiesce_interrupted_rx_after_tx_launch();
+            // Non-blocking fast path: if `DMAC4 ch 2` already captured `MACTX_L_SIG_A` (`0x31`)
+            // and/or `USER_DESC_COMMON` (`0x27`) while `program_tx_ofdm_or_ht20()` ran, commit
+            // `PHYRF + 0x5c38`, `TXTD + 0x6e4/0x6e0`, and `DMAC4 ch 6` immediately with zero
+            // NVIC exit/re-entry latency (critical on 2-symbol `24 Mbps` 5 GHz SIFS ACKs).
+            process_tx_lsig_and_common(dma, mode, short_gi);
         }
     } else {
-        // 1. Check `MACTX_L_SIG_A` (`0x31`, `m3_fw.elf 0x36500..0x3659e`): notify `PHYRF + 0x5c38`
-        //    and `PHYRF_IRQ_STATUS = 1 << 13` for both `mode == 0` (OFDM) and `mode == 2` (HT20).
-        let lsig_hdr = read_volatile(addr_of_mut!((*dma).lsig_b[0]));
-        if (lsig_hdr >> 1) & 0x1ff == 0x31 {
-            write_volatile(addr_of_mut!((*dma).lsig_b[0]), 0);
-            let lsig_cnt = read_volatile(addr_of_mut!((*tx).tx_lsig_a_seen)).wrapping_add(1);
-            write_volatile(addr_of_mut!((*tx).tx_lsig_a_seen), lsig_cnt);
-            let lsig_word = read_volatile(addr_of_mut!((*dma).lsig_b[1]));
-            let rate_idx = (lsig_word & 0xf) as usize;
-            const LSIG_A_RATE_DIV: [u32; 8] = [6, 3, 2, 1, 7, 4, 2, 1];
-            let div = if rate_idx >= 8 {
-                LSIG_A_RATE_DIV[rate_idx - 8]
-            } else {
-                1
-            };
-            let bits = (lsig_word >> 2) & 0x7ff8;
-            let dur_us = bits / div;
-            let thresh = (read_mmio(PHYRF_BASE + 0x150) >> 2) & 0x3fff;
-            let phyrf_flag = if dur_us <= thresh { 0x02u32 } else { 0x00u32 };
-            write_mmio(PHYRF_BASE + 0x5c38, phyrf_flag);
-            write_mmio(PHYRF_IRQ_STATUS, 1 << 13);
-        }
+        process_tx_lsig_and_common(dma, mode, short_gi);
+    }
+}
 
-        // 2. Check `USER_DESC_COMMON` (`0x27`, `m3_fw.elf 0x3b618` / `0x3d44c`): program `TXTD`
-        //    symbol count and capture `USER_DESC_PER_USER` on `DMAC4 ch 6`.
-        let header = read_volatile(addr_of_mut!((*dma).common[0]));
-        let users = read_volatile(addr_of_mut!((*dma).common[1])) & 0x3f;
-        if (header >> 1) & 0x1ff == 0x27 && users == 1 {
-            write_volatile(addr_of_mut!((*dma).common[0]), 0);
-            let common_cnt = read_volatile(addr_of_mut!((*tx).tx_common_seen)).wrapping_add(1);
-            write_volatile(addr_of_mut!((*tx).tx_common_seen), common_cnt);
-            if mode == 0 || mode == 2 {
-                let symbols = read_volatile(addr_of_mut!((*dma).common[7])) & 0xffff;
-                write_volatile(addr_of_mut!((*tx).last_tx_symbols), symbols);
-                if (1..=1024).contains(&symbols) {
-                    write_mmio(TXTD_BASE + 0x6e4, symbols);
-                    write_mmio(TXTD_BASE + 0x6e0, symbols);
-                    let wdog_us = if mode == 2 {
-                        tx_wdog_us_for_ht(symbols, short_gi)
-                    } else {
-                        tx_wdog_us_for_ofdm(symbols)
-                    };
-                    if wdog_us > TX_WDOG_MIN_US {
-                        arm_tx_wdog_us(wdog_us);
-                    }
+#[cfg(feature = "ota_tx_1chain")]
+#[inline]
+unsafe fn process_tx_lsig_and_common(dma: *mut TxPhyDma, mode: u32, short_gi: bool) {
+    let tx = OTA_TX_ENGINE.as_ptr();
+    // 1. Check `MACTX_L_SIG_A` (`0x31`, `m3_fw.elf 0x36500..0x3659e`): notify `PHYRF + 0x5c38`
+    //    and `PHYRF_IRQ_STATUS = 1 << 13` for both `mode == 0` (OFDM) and `mode == 2` (HT20).
+    let lsig_hdr = read_volatile(addr_of_mut!((*dma).lsig_b[0]));
+    if (lsig_hdr >> 1) & 0x1ff == 0x31 {
+        write_volatile(addr_of_mut!((*dma).lsig_b[0]), 0);
+        let lsig_cnt = read_volatile(addr_of_mut!((*tx).tx_lsig_a_seen)).wrapping_add(1);
+        write_volatile(addr_of_mut!((*tx).tx_lsig_a_seen), lsig_cnt);
+        let lsig_word = read_volatile(addr_of_mut!((*dma).lsig_b[1]));
+        let rate_idx = (lsig_word & 0xf) as usize;
+        const LSIG_A_RATE_DIV: [u32; 8] = [6, 3, 2, 1, 7, 4, 2, 1];
+        let div = if rate_idx >= 8 {
+            LSIG_A_RATE_DIV[rate_idx - 8]
+        } else {
+            1
+        };
+        let bits = (lsig_word >> 2) & 0x7ff8;
+        let dur_us = bits / div;
+        let thresh = (read_mmio(PHYRF_BASE + 0x150) >> 2) & 0x3fff;
+        let phyrf_flag = if dur_us <= thresh { 0x02u32 } else { 0x00u32 };
+        write_mmio(PHYRF_BASE + 0x5c38, phyrf_flag);
+        write_mmio(PHYRF_IRQ_STATUS, 1 << 13);
+    }
+
+    // 2. Check `USER_DESC_COMMON` (`0x27`, `m3_fw.elf 0x3b618` / `0x3d44c`): program `TXTD`
+    //    symbol count and capture `USER_DESC_PER_USER` on `DMAC4 ch 6`.
+    let header = read_volatile(addr_of_mut!((*dma).common[0]));
+    let users = read_volatile(addr_of_mut!((*dma).common[1])) & 0x3f;
+    if (header >> 1) & 0x1ff == 0x27 && users == 1 {
+        write_volatile(addr_of_mut!((*dma).common[0]), 0);
+        let common_cnt = read_volatile(addr_of_mut!((*tx).tx_common_seen)).wrapping_add(1);
+        write_volatile(addr_of_mut!((*tx).tx_common_seen), common_cnt);
+        if mode == 0 || mode == 2 {
+            let symbols = read_volatile(addr_of_mut!((*dma).common[7])) & 0xffff;
+            write_volatile(addr_of_mut!((*tx).last_tx_symbols), symbols);
+            if (1..=1600).contains(&symbols) {
+                write_mmio(TXTD_BASE + 0x6e4, symbols);
+                write_mmio(TXTD_BASE + 0x6e0, symbols);
+                let wdog_us = if mode == 2 {
+                    tx_wdog_us_for_ht(symbols, short_gi)
+                } else {
+                    tx_wdog_us_for_ofdm(symbols)
+                };
+                if wdog_us > TX_WDOG_MIN_US {
+                    arm_tx_wdog_us(wdog_us);
                 }
             }
-            dmac_load_channel(PCSS_DMAC4_BASE, 6, addr_of_mut!((*dma).user_capture));
         }
+        dmac_load_channel(PCSS_DMAC4_BASE, 6, addr_of_mut!((*dma).user_capture));
     }
 }
 
@@ -4304,6 +4323,37 @@ unsafe fn bump_ofdm_irq_and_check_storm(ofdm: *mut OfdmRxEngine) -> bool {
     false
 }
 
+/// Adjust `ROBE4 + 0x4078` BCC bit count away from the 64-bit flush-boundary stall residues
+/// (`raw_bits & 0x3F in {0, 56}`) while strictly preserving `robe4_bits + 6 <= air_bits` so
+/// Viterbi never overflows `num_syms`.
+#[cfg(feature = "cck_rx")]
+#[inline(never)]
+const fn adjust_robe4_bcc_bits(raw_bits: u32, air_bits: u32) -> u32 {
+    match raw_bits & 0x3F {
+        0 => {
+            if raw_bits.wrapping_add(14) <= air_bits {
+                raw_bits.wrapping_add(8)
+            } else if raw_bits.wrapping_add(8) <= air_bits {
+                raw_bits.wrapping_add(2)
+            } else {
+                raw_bits
+            }
+        }
+        56 => {
+            if raw_bits.wrapping_add(22) <= air_bits {
+                raw_bits.wrapping_add(16)
+            } else if raw_bits.wrapping_add(16) <= air_bits {
+                raw_bits.wrapping_add(10)
+            } else if raw_bits.wrapping_add(8) <= air_bits {
+                raw_bits.wrapping_add(2)
+            } else {
+                raw_bits
+            }
+        }
+        _ => raw_bits,
+    }
+}
+
 /// Latch the length before ROBE accepts payload bytes (0x1f1aa, 0x3e7d0).
 #[cfg(feature = "cck_rx")]
 #[inline(never)]
@@ -4613,14 +4663,8 @@ unsafe fn handle_ofdm_sig_decoded() {
         );
         let ht_raw_bits = (ht.psdu_len << 3).wrapping_add(16);
         let ht_air_bits = ht.num_syms.saturating_mul(ht.ndbps);
-        let ht_robe4_bits = if ht.ldpc == 0 && (ht_raw_bits & 0x7F) == 0 {
-            if ht_raw_bits.wrapping_add(14) <= ht_air_bits {
-                ht_raw_bits.wrapping_add(8)
-            } else if ht_raw_bits.wrapping_add(8) <= ht_air_bits {
-                ht_raw_bits.wrapping_add(2)
-            } else {
-                ht_raw_bits
-            }
+        let ht_robe4_bits = if ht.ldpc == 0 {
+            adjust_robe4_bcc_bits(ht_raw_bits, ht_air_bits)
         } else {
             ht_raw_bits
         };
@@ -4736,21 +4780,13 @@ unsafe fn handle_ofdm_sig_decoded() {
         write_volatile(addr_of_mut!((*ofdm).deferred_dur_us), dur_us);
     }
 
-    // `0.5tx197`/`0.5tx228` `ROBE4` 128-bit flush-boundary fix: whenever `(psdu_len << 3) + 16`
-    // is a multiple of 128 (`14, 30, 46, 142, ...`), add `+8` when `raw_bits + 14 <= air_bits`
-    // (`14 B @ 6M` -> `136`, `142 B @ 6M` -> `1160`), else `+2` (`30 B @ 6M` -> `258`, so
-    // `258 + 6 == 264 == 11 * 24` fits cleanly in `num_syms` without Viterbi overflow!).
+    // `0.5tx197`/`0.5tx228`/`0.5tx283` `ROBE4` 64-bit flush-boundary fix: whenever
+    // `raw_bits = (psdu_len << 3) + 16` lands on `0 mod 64` (`14, 30, 94, 102, 110, 118 [TCP SYN],
+    // 126, 134, 142, 150, 158, 166, ...`) or `56 mod 64` (`93, 101, 109, 117, 141, 165, 189, ...`),
+    // pad `robe4_bits` past the 64-bit flush stall while preserving `robe4_bits + 6 <= air_bits`.
     let raw_bits = (psdu_len << 3).wrapping_add(16);
     let air_bits = num_syms.wrapping_mul(ndbps);
-    let robe4_bits = if (raw_bits & 0x7F) == 0 {
-        if raw_bits.wrapping_add(14) <= air_bits {
-            raw_bits.wrapping_add(8)
-        } else {
-            raw_bits.wrapping_add(2)
-        }
-    } else {
-        raw_bits
-    };
+    let robe4_bits = adjust_robe4_bcc_bits(raw_bits, air_bits);
     let bits = [6u8, 4, 2, 1][lut_idx & 3] as u32;
     let code = legacy_ofdm_code_rate(lsig);
     write_volatile(
@@ -4897,8 +4933,21 @@ unsafe fn handle_ofdm_sig_decoded() {
         crate::pcss_ipc::update_cck_detail_xray_pdmem(lsig, robe_c0_hi16, psdu_len);
         publish_cck_xray(true);
     }
-    // Keep `Robe_IrqHandler` size mod-4 aligned with proven `0.5tx218` vector table.
-    core::arch::asm!("nop", options(nomem, nostack, preserves_flags));
+    // `#833` silicon mod-8 alignment invariant: keep `Robe_IrqHandler` byte length identical to
+    // proven `0.5tx282` (`3,573` 5G bcn + `3,571` 2.4G bcn, `wd=0` on both bands) so `TXFD`
+    // (`0x35a5`, mod8=5), `PHYRF` (`0x34f9`, mod8=1), and `TXTD` (`0x3fef`, mod8=7) keep their
+    // exact 64-bit TCM fetch alignment (shifting by 4 mod 8 caused `wd`/`terr` on both bands).
+    core::arch::asm!(
+        "nop",
+        "nop",
+        "nop",
+        "nop",
+        "nop",
+        "nop",
+        "nop",
+        "nop",
+        options(nomem, nostack, preserves_flags)
+    );
 }
 
 /// Instant, zero-spin check whether `ROBE` has completed CRC32 for the active MPDU(s).
@@ -4955,6 +5004,7 @@ unsafe fn finish_ofdm_ppdu(is_abort: bool, mut abort_src: u32) {
     let robe2_pre = read_mmio(ROBE2_IRQ_STATUS);
     let sig_parsed = read_volatile(addr_of_mut!((*ofdm).sig_parsed));
     let pkt_end_sent = read_volatile(addr_of_mut!((*ofdm).pkt_end_sent));
+    let was_active = read_volatile(addr_of_mut!((*ofdm).ofdm_active)) != 0;
     if sig_parsed != 0 && pkt_end_sent == 0 {
         dmac_wait_channel_idle(PCSS_DMAC3_BASE, 3);
         write_volatile(addr_of_mut!((*ofdm).pkt_end_tlv[1]), 0x0000_0008);
@@ -4973,6 +5023,10 @@ unsafe fn finish_ofdm_ppdu(is_abort: bool, mut abort_src: u32) {
         dmac_trigger_channel(PCSS_DMAC3_BASE, 4);
         dmac_wait_channel_idle(PCSS_DMAC3_BASE, 4);
         write_volatile(addr_of_mut!((*ofdm).pkt_end_sent), 1);
+        // Clear `sig_parsed` and `ofdm_active` immediately once `0x4F` completes so a `16 us`
+        // SIFS ACK preempting post-`0x4F` cleanup never sees an open PPDU or waits on `DMAC3`.
+        write_volatile(addr_of_mut!((*ofdm).sig_parsed), 0);
+        write_volatile(addr_of_mut!((*ofdm).ofdm_active), 0);
         if !is_abort {
             let pkts = read_volatile(addr_of_mut!((*ofdm).ofdm_pkts_done)).wrapping_add(1);
             write_volatile(addr_of_mut!((*ofdm).ofdm_pkts_done), pkts);
@@ -4995,7 +5049,6 @@ unsafe fn finish_ofdm_ppdu(is_abort: bool, mut abort_src: u32) {
     }
     let abort_sym = read_volatile(addr_of_mut!((*ofdm).sym_cnt));
     let had_fft = abort_sym != 0;
-    let was_active = read_volatile(addr_of_mut!((*ofdm).ofdm_active)) != 0;
     let last_len = read_volatile(addr_of_mut!((*ofdm).last_psdu_len));
     let was_post_tx = read_volatile(addr_of_mut!((*ofdm).cur_ppdu_is_post_tx)) != 0;
     if was_post_tx || sig_parsed != 0 {
@@ -6635,18 +6688,19 @@ const fn tx_wdog_us_for_ht(symbols: u32, short_gi: bool) -> u32 {
 
 #[cfg(feature = "ota_tx_1chain")]
 const _: () = {
-    assert!(tx_wdog_us_for_cck(120, 2_000) == 2_672);
-    assert!(tx_wdog_us_for_cck(384, 2_000) == 3_728);
-    assert!(tx_wdog_us_for_cck(1500, 11_000) == 3_282);
+    assert!(tx_wdog_us_for_cck(120, 2_000) == TX_WDOG_MIN_US);
+    assert!(tx_wdog_us_for_cck(384, 2_000) == TX_WDOG_MIN_US);
+    assert!(tx_wdog_us_for_cck(1500, 11_000) == TX_WDOG_MIN_US);
     assert!(tx_wdog_us_for_cck(1500, 2_000) == 8_192);
     assert!(tx_wdog_us_for_cck(1500, 1_000) == 14_192);
     assert!(tx_wdog_us_for_cck(3000, 1_000) == TX_WDOG_CCK_MAX_US);
     assert!(tx_wdog_us_for_ofdm(50) == TX_WDOG_MIN_US);
-    assert!(tx_wdog_us_for_ofdm(501) == 3_024);
+    assert!(tx_wdog_us_for_ofdm(519) == TX_WDOG_MIN_US);
+    assert!(tx_wdog_us_for_ofdm(1100) == 6_420);
     assert!(tx_wdog_us_for_ofdm(2000) == TX_WDOG_MAX_US);
     assert!(tx_wdog_us_for_ht(50, false) == TX_WDOG_MIN_US);
-    assert!(tx_wdog_us_for_ht(500, false) == 3_036);
-    assert!(tx_wdog_us_for_ht(500, true) == 2_836);
+    assert!(tx_wdog_us_for_ht(1100, false) == 6_436);
+    assert!(tx_wdog_us_for_ht(1200, true) == 6_356);
     assert!(tx_wdog_us_for_ht(2000, false) == TX_WDOG_MAX_US);
 };
 
@@ -8928,6 +8982,7 @@ pub fn handle_txfd_irq(irq_num: u32) {
                 return;
             }
             let mut trip_storm = false;
+            let mut publish_xray = true;
             unsafe {
                 let phy_desc = irq_num == NVIC_IRQ_TX_PHY_DESC;
                 let slow_start = irq_num == NVIC_IRQ_TXFD_PKT_START && status & (1 << 4) != 0;
@@ -8949,6 +9004,8 @@ pub fn handle_txfd_irq(irq_num: u32) {
                             addr_of_mut!((*st).state),
                             PhyBasebandState::TxActive as u32,
                         );
+                    } else {
+                        publish_xray = false;
                     }
                     if phy_desc && (!idle || start) {
                         handle_tx_phy_desc(addr_of_mut!((*tx).dma), start, coupled);
@@ -8961,6 +9018,7 @@ pub fn handle_txfd_irq(irq_num: u32) {
                     // so `TXFD` advances past symbol 1 instead of stalling at `TXFD_1098 = 1`.
                     write_mmio(TXFD_IRQ_STATUS, 1 << 10);
                     systick::dsb();
+                    publish_xray = false;
                 } else if irq_num == NVIC_IRQ_TXFD_MAC_ABORT && status & (1 << 8) != 0 {
                     // Only `MAC_ABORT` (`BIT(8)`, `m3_fw.elf 0x4d86e`) triggers `finish_aborted_tx`;
                     // `BIT(15)` stays masked per stock `0x39C2_D2AE`.
@@ -8977,6 +9035,7 @@ pub fn handle_txfd_irq(irq_num: u32) {
                             // and `ch 6` once `TXFD_PKT_DONE` asserts so no extra symbol DMA fires.
                             dmac_set_channel_enable(PCSS_DMAC4_BASE, 4, false);
                             dmac_set_channel_enable(PCSS_DMAC4_BASE, 6, false);
+                            publish_xray = false;
                         } else {
                             disarm_tx_wdog();
                             write_volatile(addr_of_mut!((*tx).tx_in_flight), 0);
@@ -9003,7 +9062,7 @@ pub fn handle_txfd_irq(irq_num: u32) {
             if trip_storm {
                 send_phy_state_ack(PHYTX_ABORT_REQUEST);
                 on_ring0_ota_tx_disarm(coupled);
-            } else {
+            } else if publish_xray {
                 publish_ota_tx_xray();
             }
         }
@@ -9011,6 +9070,12 @@ pub fn handle_txfd_irq(irq_num: u32) {
 
     trace_ipsr();
     set_active_irq_dbg(0x0000_FFFF);
+    // Keep `TxFd_IrqHandler` tail 8-byte aligned so `TXTD(56)` (`m8=7`) and all following
+    // vectors stay `0/256` mod-8 vs `0.5tx282` and `0/256` mod-4 vs `0.5tx218`.
+    #[cfg(feature = "ota_tx_1chain")]
+    unsafe {
+        core::arch::asm!("nop", "nop", options(nomem, nostack, preserves_flags));
+    }
 }
 
 /// Cold-path fallback if `PCSS_DMAC0 ch 0` ever stalls after `DMAC1_POLL_LIMIT`: copy TX
