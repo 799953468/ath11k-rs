@@ -1169,6 +1169,116 @@ fn wave_4a_5g_txglut5g_all_11_bdfs_and_hk09_1chain_tx() {
 }
 
 #[test]
+fn wave_4b1a_hk09_5g_2chain_and_4chain_txglut5g_safety() {
+    use ath11k_wcss_hw::bdf::BdfImage;
+    use ath11k_wcss_hw::rf_cal::{
+        enable_hk09_5g_2chain_tx_with_glut, enable_hk09_5g_4chain_tx_with_glut, BdfTpcAgcParams,
+        TxGlut5g, COUPLED_5G_2CHAIN_45_MASK, COUPLED_5G_4CHAIN_47_MASK, FOUR_CHAIN_03_MASK,
+        MAX_SAFE_2CHAIN_TX_POWER_QDBM, MAX_SAFE_4CHAIN_TX_POWER_QDBM, TWO_CHAIN_01_MASK,
+    };
+
+    assert_eq!(COUPLED_5G_2CHAIN_45_MASK, 0x30);
+    assert_eq!(COUPLED_5G_4CHAIN_47_MASK, 0xf0);
+    assert_eq!(FOUR_CHAIN_03_MASK, 0x0f);
+    assert_eq!(MAX_SAFE_4CHAIN_TX_POWER_QDBM, 70);
+
+    let bdf_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../unpacked/IPQ8074/hw2.0/board/006_bdf_bus=ahb,qmi-chip-id=0,qmi-board-id=658.bin",
+    );
+    let raw = std::fs::read(&bdf_path).expect("HK09 BDF 658");
+    let bdf = BdfImage::parse(&raw).expect("parse BDF 658");
+    let glut5g = TxGlut5g::from_bdf(&bdf).expect("HK09 BDF 658 TxGlut5g");
+    let tpc_agc = BdfTpcAgcParams::from_bdf(&bdf, PhyId::PhyA1_5gLo).expect("PHYA1 BDF TPC params");
+
+    // 1. Wave 4B-1A coupled 5 GHz 2x2 (`0x30` = PHYA1 CH0+CH1 `0x03`, <= 14.0 dBm = 56 qdBm).
+    let mut bus2 = MockRfMmio::new();
+    bus2.write32(PhyId::PhyA1_5gLo.reg(0x001a_01f0), 0x4433_2211);
+    bus2.write32(PhyId::PhyA1_5gLo.reg(0x001a_0170), 1 << 19);
+    let rep2 = enable_hk09_5g_2chain_tx_with_glut(&mut bus2, tpc_agc, 120, Some((&glut5g, 5180)))
+        .expect("HK09 5G 2-chain TxGlut5g arm");
+    assert_eq!(rep2.tx_chain_mask, TWO_CHAIN_01_MASK);
+    assert_eq!(
+        rep2.target_power_qdbm, MAX_SAFE_2CHAIN_TX_POWER_QDBM,
+        "5G 2x2 TX power must hard-clamp to 56 qdBm (14.0 dBm)"
+    );
+    assert_eq!(rep2.cal_polls, 0);
+
+    // ZERO writes to unpopulated PHYA0 RFA (`0x0c5c_0000..0x0c60_0000`).
+    assert!(
+        bus2.writes
+            .iter()
+            .all(|&(addr, _)| !(0x0c5c_0000..0x0c60_0000).contains(&addr)),
+        "PHYA0 RFA must NEVER be touched on HK09"
+    );
+
+    // PHYA1 CH0 (+0x1a0558) and CH1 (+0x1a05d8) GLUT banks programmed; CH2/CH3 untouched.
+    assert_ne!(bus2.get(PhyId::PhyA1_5gLo.reg(0x001a_0558)) & (1 << 16), 0);
+    assert_ne!(bus2.get(PhyId::PhyA1_5gLo.reg(0x001a_05d8)) & (1 << 16), 0);
+    assert_eq!(bus2.get(PhyId::PhyA1_5gLo.reg(0x001a_0658)), 0);
+    assert_eq!(bus2.get(PhyId::PhyA1_5gLo.reg(0x001a_06d8)), 0);
+    assert_eq!(bus2.get(PhyId::PhyA1_5gLo.reg(0x001a_01f0)), 0x4433_0000);
+    assert_eq!(bus2.get(PhyId::PhyA1_5gLo.reg(0x001a_0170)) & (1 << 19), 0);
+
+    // Both PHYA0 & PHYA1 TXTD chainmask = 0x03, broadcast restored to 0, DPD bypassed on all 4 chains.
+    assert_eq!(
+        bus2.get(PhyId::PhyA0_5gHi.reg(phy_regs::TXTD_CHAINMASK_CTRL)),
+        u32::from(TWO_CHAIN_01_MASK) << 16
+    );
+    assert_eq!(
+        bus2.get(PhyId::PhyA1_5gLo.reg(phy_regs::TXTD_CHAINMASK_CTRL)),
+        u32::from(TWO_CHAIN_01_MASK) << 16
+    );
+    let bcast_reg = PhyId::PhyA1_5gLo.reg(phy_regs::IRON2G_CH_BROADCAST_MASK);
+    assert!(bus2
+        .writes
+        .iter()
+        .any(|&(a, v)| a == bcast_reg && v == u32::from(TWO_CHAIN_01_MASK)));
+    assert_eq!(bus2.get(bcast_reg), 0);
+    for phy in [PhyId::PhyA0_5gHi, PhyId::PhyA1_5gLo] {
+        for ch in 0..4u8 {
+            let paprd = phy
+                .phyrf_chain_reg(phy_regs::PHYRF_CH_PAPRD_CTRL_L, ch)
+                .unwrap();
+            assert_eq!(bus2.get(paprd) & 1, 0, "DPD must stay bypassed");
+        }
+    }
+
+    // PHYA1 PA released strictly before PHYA0 digital TX abort clear, and mute_tx_pa_coupled re-mutes both.
+    let a0_abort = PhyId::PhyA0_5gHi.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL);
+    let a1_abort = PhyId::PhyA1_5gLo.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL);
+    let a1_unmute = bus2
+        .writes
+        .iter()
+        .position(|&(a, v)| a == a1_abort && v == 0)
+        .expect("PHYA1 PA unmuted");
+    let a0_unmute = bus2
+        .writes
+        .iter()
+        .position(|&(a, v)| a == a0_abort && v == 0)
+        .expect("PHYA0 digital TX abort cleared last");
+    assert!(a1_unmute < a0_unmute);
+    ath11k_wcss_hw::rf_cal::mute_tx_pa_coupled(&mut bus2, PhyId::PhyA0_5gHi, PhyId::PhyA1_5gLo);
+    assert_eq!(bus2.get(a0_abort), phy_regs::PHYRF_PA_MUTE_BIT);
+    assert_eq!(bus2.get(a1_abort), phy_regs::PHYRF_PA_MUTE_BIT);
+
+    // 2. Wave 4B-2 coupled 5 GHz 4x4 (`0xF0` = PHYA1 CH0..3 `0x0F`, <= 17.5 dBm = 70 qdBm).
+    let mut bus4 = MockRfMmio::new();
+    bus4.write32(PhyId::PhyA1_5gLo.reg(0x001a_01f0), 0x4433_2211);
+    let rep4 = enable_hk09_5g_4chain_tx_with_glut(&mut bus4, tpc_agc, 120, Some((&glut5g, 5180)))
+        .expect("HK09 5G 4-chain TxGlut5g arm");
+    assert_eq!(rep4.tx_chain_mask, FOUR_CHAIN_03_MASK);
+    assert_eq!(rep4.target_power_qdbm, MAX_SAFE_4CHAIN_TX_POWER_QDBM);
+    assert!(bus4
+        .writes
+        .iter()
+        .all(|&(addr, _)| !(0x0c5c_0000..0x0c60_0000).contains(&addr)));
+    for off in [0x001a_0558u32, 0x001a_05d8, 0x001a_0658, 0x001a_06d8] {
+        assert_ne!(bus4.get(PhyId::PhyA1_5gLo.reg(off)) & (1 << 16), 0);
+    }
+    assert_eq!(bus4.get(PhyId::PhyA1_5gLo.reg(0x001a_01f0)), 0);
+}
+
+#[test]
 fn hk09_coupled_rx_chain_mask_20mhz_sets_full_rate_and_nfcal_sample_en() {
     let mut bus = MockRfMmio::new();
     let phya0 = PhyId::PhyA0_5gHi;

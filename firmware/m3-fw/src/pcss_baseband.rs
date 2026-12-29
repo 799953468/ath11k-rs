@@ -629,9 +629,12 @@ const PHYTX_RF_ONLY_ABORT: u32 = 0x0002_000c;
 /// Hard-clamped maximum Stage C 1-chain TX power (`20` half-dBm = `10.0 dBm`).
 #[cfg(feature = "ota_tx_1chain")]
 const MAX_SAFE_1CHAIN_TX_PWR_HALF_DBM: u32 = 20;
-/// Hard-clamped maximum Wave 3B-1 2-chain (`0x03`) TX power (`28` half-dBm = `14.0 dBm`).
+/// Hard-clamped maximum 2-chain (`0x03` / `0x30`) TX power (`28` half-dBm = `14.0 dBm`).
 #[cfg(feature = "ota_tx_1chain")]
 const MAX_SAFE_2CHAIN_TX_PWR_HALF_DBM: u32 = 28;
+/// Hard-clamped maximum 4-chain (`0x0F` / `0xF0`) TX power (`35` half-dBm = `17.5 dBm`).
+#[cfg(feature = "ota_tx_1chain")]
+const MAX_SAFE_4CHAIN_TX_PWR_HALF_DBM: u32 = 35;
 
 /// `IRON2G` (2.4 GHz Radio / Baseband on PHYB) block (`0x001C_0000`).
 #[allow(dead_code)]
@@ -2105,17 +2108,10 @@ unsafe fn restore_rxtd_start_rx_regs(ofdm: *mut OfdmRxEngine) {
     write_mmio(RXTD_AGC_STATE_CLR2, 0);
 }
 
-/// Restore idle `RXTD` search/AGC registers (`rxtd_sw::startRx`), `DMAC3 ch 0/1/3`,
-/// `DEMFRONT` start latches, and `ROBE4` defaults WITHOUT pulsing `PCSS_PHY_STATE_SYNC`
-/// or `RXTD_SW_RST_CTRL`. Safe to call while `RXTD` is gated during active TX (post-launch)
-/// so `RXTD` never stays locked in mid-packet AGC state (`delta(RX_clear) == delta(Cycle)`)
-/// and is immediately spotless for the 16 us SIFS ACK window upon `ungate_rxtd_after_tx`.
-#[cfg(all(feature = "cck_rx", feature = "ota_tx_1chain"))]
-unsafe fn restore_ofdm_rx_idle_state(ofdm: *mut OfdmRxEngine, coupled: bool) {
-    write_mmio(DMAC1_DESC_BASE + 0x18, 0);
-    write_mmio(ROBE4_SIG_CTRL_4020, 0);
-    write_mmio(ROBE4_CFG_4050, 0);
-    write_mmio(ROBE4_CFG_4054, 0);
+/// Reset `ROBE4` defaults, reload `DMAC3 ch 0/1/3/4`, and clear `DEMFRONT` start latches.
+#[cfg(feature = "cck_rx")]
+#[inline(never)]
+unsafe fn reload_ofdm_dmac3_and_robe4(ofdm: *mut OfdmRxEngine, coupled: bool) {
     write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[0]), 0x0000_0030);
     write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[1]), 0x1001_010B);
     write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[2]), 0x0001_0003);
@@ -2137,6 +2133,20 @@ unsafe fn restore_ofdm_rx_idle_state(ofdm: *mut OfdmRxEngine, coupled: bool) {
         let s4b8 = read_mmio(DEMFRONT_PKT_4B8 + COUPLED_PHY_STRIDE);
         write_mmio(DEMFRONT_PKT_4B8 + COUPLED_PHY_STRIDE, s4b8 & !0xFFu32);
     }
+}
+
+/// Restore idle `RXTD` search/AGC registers (`rxtd_sw::startRx`), `DMAC3 ch 0/1/3`,
+/// `DEMFRONT` start latches, and `ROBE4` defaults WITHOUT pulsing `PCSS_PHY_STATE_SYNC`
+/// or `RXTD_SW_RST_CTRL`. Safe to call while `RXTD` is gated during active TX (post-launch)
+/// so `RXTD` never stays locked in mid-packet AGC state (`delta(RX_clear) == delta(Cycle)`)
+/// and is immediately spotless for the 16 us SIFS ACK window upon `ungate_rxtd_after_tx`.
+#[cfg(all(feature = "cck_rx", feature = "ota_tx_1chain"))]
+unsafe fn restore_ofdm_rx_idle_state(ofdm: *mut OfdmRxEngine, coupled: bool) {
+    write_mmio(DMAC1_DESC_BASE + 0x18, 0);
+    write_mmio(ROBE4_SIG_CTRL_4020, 0);
+    write_mmio(ROBE4_CFG_4050, 0);
+    write_mmio(ROBE4_CFG_4054, 0);
+    reload_ofdm_dmac3_and_robe4(ofdm, coupled);
     restore_rxtd_start_rx_regs(ofdm);
     write_mmio(RXTD_FFT_COMMIT_38, 0);
     write_mmio(RXTD_SW_RST_CTRL, 0);
@@ -2217,19 +2227,25 @@ unsafe fn ungate_rxtd_after_tx(coupled_secondary: bool) {
             let ofdm = OFDM_RX_ENGINE.as_ptr();
             let mut restored_rxtd = false;
             let mut did_preempt = false;
-            if read_volatile(addr_of_mut!((*ofdm).tx_preempted_ofdm)) != 0 {
+            let open_ampi_rx = read_volatile(addr_of_mut!((*ofdm).sig_parsed)) != 0
+                && read_volatile(addr_of_mut!((*ofdm).pkt_end_sent)) == 0;
+            if read_volatile(addr_of_mut!((*ofdm).tx_preempted_ofdm)) != 0 || open_ampi_rx {
                 did_preempt = true;
                 write_volatile(addr_of_mut!((*ofdm).tx_preempted_ofdm), 0);
                 let pc = read_volatile(addr_of_mut!((*ofdm).tx_preempt_cnt)).wrapping_add(1);
                 write_volatile(addr_of_mut!((*ofdm).tx_preempt_cnt), pc);
-                if read_volatile(addr_of_mut!((*ofdm).sig_parsed)) != 0
-                    && read_volatile(addr_of_mut!((*ofdm).pkt_end_sent)) == 0
-                {
+                if open_ampi_rx {
                     dmac_wait_channel_idle(PCSS_DMAC3_BASE, 3);
                     write_volatile(addr_of_mut!((*ofdm).pkt_end_tlv[1]), 0x0000_0008);
                     dmac_trigger_channel(PCSS_DMAC3_BASE, 4);
                     dmac_wait_channel_idle(PCSS_DMAC3_BASE, 4);
                     write_volatile(addr_of_mut!((*ofdm).pkt_end_sent), 1);
+                    write_volatile(addr_of_mut!((*ofdm).sig_parsed), 0);
+                    write_volatile(addr_of_mut!((*ofdm).ofdm_active), 0);
+                    // Let all 34 words of `0x4F PHYRX_PKT_END` drain out of `ROBE_AMPI_TLV_FIFO`
+                    // over AMPI to `WMAC` BEFORE `PCSS_PHY_STATE_SYNC = 0x60` resets `ROBE`
+                    // (`#856`/`#858` `flush=0x09` / `txfd=0x0104` fix!).
+                    busy_delay_ticks(160);
                 }
                 write_mmio(PCSS_PHY_STATE_SYNC, 0x60);
                 if is_bw160 {
@@ -4368,9 +4384,12 @@ unsafe fn latch_legacy_psdu_length(length: u32) {
 /// Hand off the decoder when both IRQs have arrived (`0x30258`, `0x481d8`, `0x41904`).
 /// Returns `true` when `DMAC3 ch 0` ran (Link 1 already W1C-cleared `ROBE2_IRQ_STATUS = 0x20`).
 #[cfg(feature = "cck_rx")]
+#[inline(never)]
 unsafe fn start_robe_payload(ofdm: *mut OfdmRxEngine) -> bool {
     if read_volatile(addr_of_mut!((*ofdm).robe_ready)) != 0
         && read_volatile(addr_of_mut!((*ofdm).payload_queued)) != 0
+        && !is_rxtd_gated_for_tx()
+        && read_volatile(addr_of_mut!((*ofdm).rx_needs_recovery)) == 0
     {
         write_volatile(addr_of_mut!((*ofdm).payload_queued), 0);
         write_volatile(addr_of_mut!((*ofdm).robe_ready), 0);
@@ -4500,7 +4519,7 @@ unsafe fn emit_legacy_ofdm_ampi_headers(
     dur_us: u32,
     psdu_len: u32,
     defer_tail: bool,
-) {
+) -> bool {
     write_volatile(
         addr_of_mut!((*ofdm).rssi_tlv[1]),
         ((ppdu_id & 0xFFFF) << 16) | 0x0000_0F02,
@@ -4510,6 +4529,17 @@ unsafe fn emit_legacy_ofdm_ampi_headers(
     write_volatile(addr_of_mut!((*ofdm).common_usr_tlv[1]), ppdu_id & 0xFFFF);
     write_volatile(addr_of_mut!((*ofdm).common_usr_tlv[2]), 0x0000_0100);
     write_volatile(addr_of_mut!((*ofdm).common_usr_tlv[3]), 0);
+    // Atomically emit `0x4C`..`0x4E` + set `sig_parsed = 1` (~0.35 us) so priority-0x00 TX
+    // (`IRQ 187`) can never tear `0x4C` mid-TLV or leave an orphaned `0x4C` without `0x4F`
+    // (`#856`/`#858` `flush=0x09` / `txfd=0x0104` fix!).
+    systick::disable_irqs();
+    if is_rxtd_gated_for_tx()
+        || read_volatile(addr_of_mut!((*ofdm).rx_needs_recovery)) != 0
+        || read_volatile(addr_of_mut!((*ofdm).ofdm_active)) == 0
+    {
+        systick::enable_irqs();
+        return false;
+    }
     write_mmio(ROBE_CMD_STROBE, 2);
     systick::dsb();
     write_mmio(ROBE_CMD_STROBE, 0);
@@ -4532,8 +4562,11 @@ unsafe fn emit_legacy_ofdm_ampi_headers(
         push_ampi_tlv_mmio(addr_of_mut!((*ofdm).pkt_end1_tlv[0]) as *const u32, 2);
         push_ampi_tlv_mmio(addr_of_mut!((*ofdm).common_usr_tlv[0]) as *const u32, 4);
     }
+    write_volatile(addr_of_mut!((*ofdm).sig_parsed), 1);
     write_volatile(addr_of_mut!((*ofdm).payload_queued), 1);
+    systick::enable_irqs();
     start_robe_payload(ofdm);
+    true
 }
 
 /// Publish the 2-word `0.5tx168` OFDM RX X-ray (`PDMEM + 0x09AC` / `+0x09B0`):
@@ -4560,21 +4593,8 @@ unsafe fn publish_ofdm_rx_xray(ofdm: *mut OfdmRxEngine) {
 
 #[cfg(feature = "cck_rx")]
 #[inline]
-unsafe fn publish_ofdm_truth_table(ofdm: *mut OfdmRxEngine) {
-    let w99c = ((read_volatile(addr_of_mut!((*ofdm).tt_post_tx_pass)) & 0xFF) << 24)
-        | ((read_volatile(addr_of_mut!((*ofdm).tt_post_tx_fail)) & 0xFF) << 16)
-        | ((read_volatile(addr_of_mut!((*ofdm).tt_idle_14b6m_pass)) & 0xFF) << 8)
-        | (read_volatile(addr_of_mut!((*ofdm).tt_idle_14b6m_fail)) & 0xFF);
-    let w9a0 = ((read_volatile(addr_of_mut!((*ofdm).tt_post_tx_non14_pass)) & 0xFF) << 24)
-        | ((read_volatile(addr_of_mut!((*ofdm).tt_post_tx_non14_fail)) & 0xFF) << 16)
-        | ((read_volatile(addr_of_mut!((*ofdm).tt_pass_robe_aux)) & 0xFF) << 8)
-        | (read_volatile(addr_of_mut!((*ofdm).tt_fail_14b6m_c0_at_sig)) & 0xFF);
-    let w9a4 = read_volatile(addr_of_mut!((*ofdm).tt_ring2));
-    let w9a8 = ((read_volatile(addr_of_mut!((*ofdm).tt_len14_6m_pass)) & 0xFF) << 24)
-        | ((read_volatile(addr_of_mut!((*ofdm).tt_len14_6m_fail)) & 0xFF) << 16)
-        | ((read_volatile(addr_of_mut!((*ofdm).tt_post_tx_14b6m_pass)) & 0xFF) << 8)
-        | (read_volatile(addr_of_mut!((*ofdm).tt_post_tx_14b6m_fail)) & 0xFF);
-    crate::pcss_ipc::update_ofdm_truth_table_pdmem(w99c, w9a0, w9a4, w9a8);
+unsafe fn publish_ofdm_truth_table(_ofdm: *mut OfdmRxEngine) {
+    crate::pcss_ipc::update_ofdm_truth_table_pdmem(0, 0, 0, 0);
 }
 
 #[cfg(feature = "cck_rx")]
@@ -4775,7 +4795,6 @@ unsafe fn handle_ofdm_sig_decoded() {
     // before `DMAC3 ch 0` with zero dropped Symbol 3 bits and zero `DMAC3 ch 3` wedge.
     let maybe_ht = false;
     write_volatile(addr_of_mut!((*ofdm).ht_stage), if maybe_ht { 1 } else { 0 });
-    write_volatile(addr_of_mut!((*ofdm).sig_parsed), 1);
     if maybe_ht {
         write_volatile(addr_of_mut!((*ofdm).deferred_dur_us), dur_us);
     }
@@ -4831,8 +4850,13 @@ unsafe fn handle_ofdm_sig_decoded() {
     if !is_5g_160 {
         // Always emit `0x4C` + `latch` + `start_robe_payload` (`DMAC3 ch 0`) at `sym == 2` so
         // `ROBE4` NEVER drops Symbol 3 on 20 MHz legacy OFDM (both 2.4 GHz and 5 GHz)!
-        emit_legacy_ofdm_ampi_headers(ofdm, ppdu_id, lsig, dur_us, psdu_len, maybe_ht);
-        if read_volatile(addr_of_mut!((*ofdm).demf_paused_at_lsig)) != 0 {
+        if !emit_legacy_ofdm_ampi_headers(ofdm, ppdu_id, lsig, dur_us, psdu_len, maybe_ht) {
+            return;
+        }
+        if read_volatile(addr_of_mut!((*ofdm).demf_paused_at_lsig)) != 0
+            && !is_rxtd_gated_for_tx()
+            && read_volatile(addr_of_mut!((*ofdm).rx_needs_recovery)) == 0
+        {
             write_volatile(addr_of_mut!((*ofdm).demf_paused_at_lsig), 0);
             write_demf_sym_cfg_mmio(ofdm, false, 3);
             write_mmio(ROBE4_CFG_4050, 1);
@@ -4840,6 +4864,7 @@ unsafe fn handle_ofdm_sig_decoded() {
             systick::dsb();
         }
     } else {
+        write_volatile(addr_of_mut!((*ofdm).sig_parsed), 1);
         write_volatile(addr_of_mut!((*ofdm).last_data_symbol), num_syms + 2);
         write_volatile(
             addr_of_mut!((*ofdm).rssi_tlv[1]),
@@ -4945,7 +4970,6 @@ unsafe fn handle_ofdm_sig_decoded() {
         "nop",
         "nop",
         "nop",
-        "nop",
         options(nomem, nostack, preserves_flags)
     );
 }
@@ -4995,16 +5019,26 @@ unsafe fn close_pending_ofdm(ofdm: *mut OfdmRxEngine) {
 /// Complete an active OFDM PPDU on `ROBE IRQ 110` (`m3_fw.elf 0x32034 -> 0x457F8 + 0x46AB0`)
 /// or cleanly recover `RXTD`/`DEMFRONT`/`ROBE` on `RXTD IRQ 25` abort.
 #[cfg(feature = "cck_rx")]
+#[inline(never)]
 unsafe fn finish_ofdm_ppdu(is_abort: bool, mut abort_src: u32) {
     let ofdm = OFDM_RX_ENGINE.as_ptr();
-    if read_volatile(addr_of_mut!((*ofdm).armed)) == 0 || is_rxtd_gated_for_tx() {
+    let is_5g = read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0;
+    // Atomically check & emit `0x4F PHYRX_PKT_END` via `DMAC3 ch 4` (~0.4 us) so priority-0x00
+    // TX (`IRQ 187`) can never preempt mid-`0x4F` DMA or race `ungate_rxtd_after_tx()` into a
+    // duplicate/clipped `0x4F` (`#856`/`#858` `flush=0x09` / `txfd=0x0104` fix!).
+    systick::disable_irqs();
+    if read_volatile(addr_of_mut!((*ofdm).armed)) == 0
+        || is_rxtd_gated_for_tx()
+        || read_volatile(addr_of_mut!((*ofdm).rx_needs_recovery)) != 0
+    {
+        systick::enable_irqs();
         return;
     }
-    let is_5g = read_volatile(addr_of_mut!((*ofdm).is_5g)) != 0;
     let robe2_pre = read_mmio(ROBE2_IRQ_STATUS);
     let sig_parsed = read_volatile(addr_of_mut!((*ofdm).sig_parsed));
     let pkt_end_sent = read_volatile(addr_of_mut!((*ofdm).pkt_end_sent));
     let was_active = read_volatile(addr_of_mut!((*ofdm).ofdm_active)) != 0;
+    let mut emitted_pkt_end = false;
     if sig_parsed != 0 && pkt_end_sent == 0 {
         dmac_wait_channel_idle(PCSS_DMAC3_BASE, 3);
         write_volatile(addr_of_mut!((*ofdm).pkt_end_tlv[1]), 0x0000_0008);
@@ -5023,10 +5057,12 @@ unsafe fn finish_ofdm_ppdu(is_abort: bool, mut abort_src: u32) {
         dmac_trigger_channel(PCSS_DMAC3_BASE, 4);
         dmac_wait_channel_idle(PCSS_DMAC3_BASE, 4);
         write_volatile(addr_of_mut!((*ofdm).pkt_end_sent), 1);
-        // Clear `sig_parsed` and `ofdm_active` immediately once `0x4F` completes so a `16 us`
-        // SIFS ACK preempting post-`0x4F` cleanup never sees an open PPDU or waits on `DMAC3`.
         write_volatile(addr_of_mut!((*ofdm).sig_parsed), 0);
         write_volatile(addr_of_mut!((*ofdm).ofdm_active), 0);
+        emitted_pkt_end = true;
+    }
+    systick::enable_irqs();
+    if emitted_pkt_end {
         if !is_abort {
             let pkts = read_volatile(addr_of_mut!((*ofdm).ofdm_pkts_done)).wrapping_add(1);
             write_volatile(addr_of_mut!((*ofdm).ofdm_pkts_done), pkts);
@@ -5163,26 +5199,7 @@ unsafe fn finish_ofdm_ppdu(is_abort: bool, mut abort_src: u32) {
             }
             write_mmio(ROBE2_IRQ_STATUS, u32::MAX);
         }
-        write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[0]), 0x0000_0030);
-        write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[1]), 0x1001_010B);
-        write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[2]), 0x0001_0003);
-        write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[3]), 0);
-        write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[4]), 0);
-        write_volatile(addr_of_mut!((*ofdm).robe4_cfg_words[5]), 0x0018_0000);
-        dmac_load_channel(PCSS_DMAC3_BASE, 0, addr_of_mut!((*ofdm).d3_desc_ch0[0]));
-        dmac_load_channel(PCSS_DMAC3_BASE, 1, addr_of_mut!((*ofdm).d3_desc_ch1[0]));
-        dmac_load_channel(PCSS_DMAC3_BASE, 3, addr_of_mut!((*ofdm).d3_desc_ch3[0]));
-        dmac_load_channel(PCSS_DMAC3_BASE, 4, addr_of_mut!((*ofdm).d3_desc_ch4));
-        let d388 = read_mmio(DEMFRONT_PKT_START_388);
-        write_mmio(DEMFRONT_PKT_START_388, d388 & !0xFFu32);
-        let d4b8 = read_mmio(DEMFRONT_PKT_4B8);
-        write_mmio(DEMFRONT_PKT_4B8, d4b8 & !0xFFu32);
-        if coupled {
-            let s388 = read_mmio(DEMFRONT_PKT_START_388 + COUPLED_PHY_STRIDE);
-            write_mmio(DEMFRONT_PKT_START_388 + COUPLED_PHY_STRIDE, s388 & !0xFFu32);
-            let s4b8 = read_mmio(DEMFRONT_PKT_4B8 + COUPLED_PHY_STRIDE);
-            write_mmio(DEMFRONT_PKT_4B8 + COUPLED_PHY_STRIDE, s4b8 & !0xFFu32);
-        }
+        reload_ofdm_dmac3_and_robe4(ofdm, coupled);
         write_mmio(ROBE4_SIG_CTRL_4020, 0);
         write_mmio(ROBE4_CFG_4050, 0);
         write_mmio(ROBE4_CFG_4054, 0);
@@ -6808,17 +6825,14 @@ pub fn on_ring0_ota_tx_arm(
         return;
     }
 
-    let effective_mask = if tx_chain_mask == 0x03 && !coupled_secondary {
-        0x03
-    } else if tx_chain_mask == 0x10 && coupled_secondary {
-        0x10
-    } else {
-        0x01
-    };
-    let max_pwr = if effective_mask == 0x03 {
-        MAX_SAFE_2CHAIN_TX_PWR_HALF_DBM
-    } else {
-        MAX_SAFE_1CHAIN_TX_PWR_HALF_DBM
+    let (effective_mask, max_pwr) = match (tx_chain_mask, coupled_secondary) {
+        (0x03, false) => (0x03, MAX_SAFE_2CHAIN_TX_PWR_HALF_DBM),
+        (0x0F, false) => (0x0F, MAX_SAFE_4CHAIN_TX_PWR_HALF_DBM),
+        (0x10, true) => (0x10, MAX_SAFE_1CHAIN_TX_PWR_HALF_DBM),
+        (0x30, true) => (0x30, MAX_SAFE_2CHAIN_TX_PWR_HALF_DBM),
+        (0xF0, true) => (0xF0, MAX_SAFE_4CHAIN_TX_PWR_HALF_DBM),
+        (_, true) => (0x10, MAX_SAFE_1CHAIN_TX_PWR_HALF_DBM),
+        (_, false) => (0x01, MAX_SAFE_1CHAIN_TX_PWR_HALF_DBM),
     };
     let clamped_pwr = tx_pwr_half_dbm.clamp(2, max_pwr);
     let phyrf_stride = if coupled_secondary {

@@ -2609,8 +2609,21 @@ fn wave_4a_5g_responses_and_whal_timing() {
     assert_eq!(io.read32(wmac0 + 0x0000c), 0x0000_0009);
     assert_eq!(io.read32(wmac0 + 0x0001c), 0x0000_156c);
 
-    // HK09 coupled 5 GHz chain 4 (0x10) response mask.
-    txpcu.configure_5g_responses_with_chain_mask(&mut io, 0x10, 20);
+    // HK09 coupled 5 GHz chain 4 (0x10) response mask (clamped to <= 20 half-dBm).
+    txpcu.configure_5g_responses_with_chain_mask(&mut io, 0x10, 30);
+    assert_eq!(io.read32(slot7), 20 << 24);
     assert_eq!(io.read32(slot7 + 4), (3 << 24) | (0x10 << 16) | (20 << 5));
     assert_eq!(io.read32(slot9 + 4), (1 << 24) | (0x10 << 16) | (20 << 5));
+
+    // HK09 coupled 5 GHz 2x2 (0x30) response mask (clamped to <= 28 half-dBm = 14.0 dBm).
+    txpcu.configure_5g_responses_with_chain_mask(&mut io, 0x30, 40);
+    assert_eq!(io.read32(slot7), 28 << 24);
+    assert_eq!(io.read32(slot7 + 4), (3 << 24) | (0x30 << 16) | (28 << 5));
+    assert_eq!(io.read32(slot9 + 4), (1 << 24) | (0x30 << 16) | (28 << 5));
+
+    // HK09 coupled 5 GHz 4x4 (0xf0) response mask (clamped to <= 35 half-dBm = 17.5 dBm).
+    txpcu.configure_5g_responses_with_chain_mask(&mut io, 0xf0, 50);
+    assert_eq!(io.read32(slot7), 35 << 24);
+    assert_eq!(io.read32(slot7 + 4), (3 << 24) | (0xf0 << 16) | (35 << 5));
+    assert_eq!(io.read32(slot9 + 4), (1 << 24) | (0xf0 << 16) | (35 << 5));
 }

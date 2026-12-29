@@ -96,14 +96,18 @@ pub struct ApBss {
     pub privacy: bool,
 }
 
-/// Enforce strict hardware RF TX safety envelopes:
-/// - 1-chain (`0x01` standalone `PHYB` ch 0, or `0x10` HK09 coupled 5 GHz `PHYA1` ch 4):
+/// Enforce strict band-aware hardware RF TX safety envelopes:
+/// - 1-chain (`0x01` on `mac_id` 0/1, or `0x10` HK09 coupled 5 GHz `mac_id == 0` ch 4):
 ///   `2..=20` half-dBm (`1.0..=10.0 dBm`), `nss <= 1`.
-/// - Wave 3B-1 2-chain (`0x03`): `2..=28` half-dBm (`1.0..=14.0 dBm`), `nss <= 2`.
-const fn valid_tx_rf_schedule(chain_mask: u8, power_half_dbm: u8, nss: u8) -> bool {
-    match chain_mask {
-        0x01 | 0x10 => power_half_dbm >= 2 && power_half_dbm <= 20 && nss <= 1,
-        0x03 => power_half_dbm >= 2 && power_half_dbm <= 28 && nss <= 2,
+/// - 2-chain (`0x03` on `mac_id` 0/1, or `0x30` HK09 coupled 5 GHz `mac_id == 0` ch 4+5):
+///   `2..=28` half-dBm (`1.0..=14.0 dBm`), `nss <= 2`.
+/// - 4-chain (`0x0F` / `0xF0` strictly on 5 GHz `mac_id == 0`; 2.4 GHz `PHYB` is 2x2-only):
+///   `2..=35` half-dBm (`1.0..=17.5 dBm`), `nss <= 4`.
+const fn valid_tx_rf_schedule(mac_id: u8, chain_mask: u8, power_half_dbm: u8, nss: u8) -> bool {
+    match (mac_id, chain_mask) {
+        (0 | 1, 0x01) | (0, 0x10) => power_half_dbm >= 2 && power_half_dbm <= 20 && nss <= 1,
+        (0 | 1, 0x03) | (0, 0x30) => power_half_dbm >= 2 && power_half_dbm <= 28 && nss <= 2,
+        (0, 0x0f | 0xf0) => power_half_dbm >= 2 && power_half_dbm <= 35 && nss <= 4,
         _ => false,
     }
 }
@@ -364,6 +368,7 @@ impl<'a> ApTxPacket<'a> {
         }
         if schedule.mac_id > 1
             || !valid_tx_rf_schedule(
+                schedule.mac_id,
                 schedule.chain_mask,
                 schedule.power_half_dbm,
                 spec.rate.nss(),
@@ -552,7 +557,12 @@ impl<'a> ApTxPacket<'a> {
     ) -> Result<(HwschSchedulerCmd, usize)> {
         let nss = rate_override.map_or(1, |spec| spec.rate.nss());
         if schedule.mac_id > 1
-            || !valid_tx_rf_schedule(schedule.chain_mask, schedule.power_half_dbm, nss)
+            || !valid_tx_rf_schedule(
+                schedule.mac_id,
+                schedule.chain_mask,
+                schedule.power_half_dbm,
+                nss,
+            )
         {
             return Err(HwError::InvalidTxProtection);
         }

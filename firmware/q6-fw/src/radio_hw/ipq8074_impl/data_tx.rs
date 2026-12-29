@@ -22,7 +22,9 @@ use ath11k_wcss_hw::ap_tx::{
     ApBss, ApTxPacket, ApTxRings, ApTxSchedule, TclExit, DATA_FRAME_BASE, DATA_TLV_BASE,
     FRAME_CAPACITY, TCL_EXIT_BASE,
 };
-use ath11k_wcss_hw::rf_cal::{COUPLED_5G_CHAIN_4_MASK, SINGLE_CHAIN_0_MASK, TWO_CHAIN_01_MASK};
+use ath11k_wcss_hw::rf_cal::{
+    COUPLED_5G_2CHAIN_45_MASK, COUPLED_5G_CHAIN_4_MASK, SINGLE_CHAIN_0_MASK, TWO_CHAIN_01_MASK,
+};
 use ath11k_wcss_hw::umac_lmac_hw::{
     HtTxRate, HwschTxEvent, LegacyTxRate, PendingHwschTx, TxRate, TxRateSpec,
     HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS,
@@ -107,6 +109,7 @@ pub(super) struct DataTxOutcome {
     pub is_ampdu: bool,
     pub preamble: u8,
     pub mcs_or_rate_code: u8,
+    pub nss: u8,
     pub rate_kbps: u32,
     pub bw_mhz: u16,
     pub gi: u8,
@@ -156,6 +159,7 @@ enum Transfer {
         frame_len: u16,
         preamble: u8,
         mcs_or_rate_code: u8,
+        nss: u8,
         rate_kbps: u32,
         bw_mhz: u16,
         gi: u8,
@@ -175,8 +179,10 @@ enum Transfer {
         count: u8,
         seqs: [u16; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS],
         mpdu_lens: [u16; HWSCH_CMD_TYPE2_MAX_AMPDU_MPDUS],
+        staged_bytes: u16,
         preamble: u8,
         mcs_or_rate_code: u8,
+        nss: u8,
         rate_kbps: u32,
         bw_mhz: u16,
         gi: u8,
@@ -546,8 +552,10 @@ impl State {
             count,
             seqs,
             mpdu_lens,
+            staged_bytes,
             preamble,
             mcs_or_rate_code,
+            nss,
             rate_kbps,
             bw_mhz,
             gi,
@@ -560,7 +568,7 @@ impl State {
             }
             let sched_cmdid = (tx.schedule_id & 0xffff) as u16;
             let status = tx.observe(event)?;
-            clear_ampdu_staging();
+            clear_ampdu_staging(usize::from(*staged_bytes));
 
             let pid = *peer_id;
             let vid = *vdev_id;
@@ -570,6 +578,7 @@ impl State {
             let len_copy = *mpdu_lens;
             let pre = *preamble;
             let mcs = *mcs_or_rate_code;
+            let nss_val = *nss;
             let kbps = *rate_kbps;
             let bw = *bw_mhz;
             let gi_val = *gi;
@@ -632,6 +641,7 @@ impl State {
                 is_ampdu: true,
                 preamble: pre,
                 mcs_or_rate_code: mcs,
+                nss: nss_val,
                 rate_kbps: kbps,
                 bw_mhz: bw,
                 gi: gi_val,
@@ -656,6 +666,7 @@ impl State {
             frame_len,
             preamble,
             mcs_or_rate_code,
+            nss,
             rate_kbps,
             bw_mhz,
             gi,
@@ -674,7 +685,7 @@ impl State {
         }
         let sched_cmdid = (tx.schedule_id & 0xffff) as u16;
         let status = tx.observe(event)?;
-        clear_staging();
+        clear_staging(usize::from(*frame_len));
         // A QCU filter result precedes PHY transmission. Retain only the
         // host mapping and revalidate the controlled port on each retry.
         const QCU_FILTERED: u8 = 5;
@@ -714,6 +725,7 @@ impl State {
             is_ampdu: false,
             preamble: *preamble,
             mcs_or_rate_code: *mcs_or_rate_code,
+            nss: *nss,
             rate_kbps: *rate_kbps,
             bw_mhz: *bw_mhz,
             gi: *gi,
@@ -813,10 +825,11 @@ impl State {
             Transfer::Scheduled {
                 mac_idx,
                 peer_id,
+                frame_len,
                 from_cabq,
                 ..
             } if index == mac_idx => {
-                clear_staging();
+                clear_staging(usize::from(frame_len));
                 self.transfer = if from_cabq {
                     Transfer::Idle
                 } else {
@@ -830,9 +843,10 @@ impl State {
                 mac_idx,
                 peer_id,
                 count,
+                staged_bytes,
                 ..
             } if index == mac_idx => {
-                clear_ampdu_staging();
+                clear_ampdu_staging(usize::from(staged_bytes));
                 self.transfer = Transfer::ReleasingBatch {
                     peer_id,
                     count,
@@ -863,7 +877,7 @@ impl State {
         };
         *ticks = ticks.saturating_add(1);
         let clock = HwschController::new(mac_idx_to_wmac(mac_idx)).read_tsf1_lo(io);
-        if clock.wrapping_sub(started) >= 100_000 || *ticks >= MGMT_TX_TIMEOUT_TICKS {
+        if clock.wrapping_sub(started) >= 500_000 || *ticks >= MGMT_TX_TIMEOUT_TICKS {
             if tx.command_seen() {
                 // A missing SU response cannot pin the host cookie after TXDMA retired.
                 self.cancel(mac_idx);
@@ -1095,12 +1109,15 @@ impl State {
         let ppdu_id = mac.ppdu_seq.max(1);
         let chain_mask = if index == 1 && mac.active_tx_chain_mask == TWO_CHAIN_01_MASK {
             TWO_CHAIN_01_MASK
+        } else if index == 0 && mac.active_tx_chain_mask == COUPLED_5G_2CHAIN_45_MASK {
+            COUPLED_5G_2CHAIN_45_MASK
         } else if index == 0 && mac.active_tx_chain_mask == COUPLED_5G_CHAIN_4_MASK {
             COUPLED_5G_CHAIN_4_MASK
         } else {
             SINGLE_CHAIN_0_MASK
         };
-        let max_pwr = if chain_mask == TWO_CHAIN_01_MASK {
+        let max_pwr = if chain_mask == TWO_CHAIN_01_MASK || chain_mask == COUPLED_5G_2CHAIN_45_MASK
+        {
             28
         } else {
             20
@@ -1116,7 +1133,9 @@ impl State {
             chain_mask,
             power_half_dbm: mac.tx_power_half_dbm.min(max_pwr),
         };
-        let spec = TxRateSpec::new(rate_2g_to_hw_tx_rate(choice, max_nss), DATA_UNICAST_RETRIES);
+        let hw_tx = rate_2g_to_hw_tx_rate(choice, max_nss);
+        let tx_nss = hw_tx.nss();
+        let spec = TxRateSpec::new(hw_tx, DATA_UNICAST_RETRIES);
         // SAFETY: Single-threaded Q6 T0 owns `PEER_KEYS[slot]`, `AMPDU_FRAME_BASE`, and `DATA_TLV_BASE`.
         let built = unsafe {
             let peer = &mut PEER_KEYS[slot];
@@ -1127,9 +1146,20 @@ impl State {
             ApTxPacket::build_ampdu_batch(packets, schedule, spec, Some(peer), stage_buf, tlv_buf)
         };
         let Ok(batch) = built else {
-            clear_ampdu_staging();
+            clear_ampdu_staging(AMPDU_FRAME_CAPACITY);
             return None;
         };
+
+        let mut staged_end = AMPDU_FRAME_BASE;
+        for &(addr, len) in &batch.mpdu_addrs[..batch.count] {
+            let end = addr.saturating_add(u32::from(len));
+            if end > staged_end {
+                staged_end = end;
+            }
+        }
+        let staged_bytes = staged_end
+            .saturating_sub(AMPDU_FRAME_BASE)
+            .min(AMPDU_FRAME_CAPACITY as u32) as u16;
 
         let started = HwschController::new(mac_idx_to_wmac(index)).read_tsf1_lo(io);
         self.last_ba_status[index] = None;
@@ -1144,7 +1174,7 @@ impl State {
         )
         .is_none()
         {
-            clear_ampdu_staging();
+            clear_ampdu_staging(usize::from(staged_bytes));
             return None;
         }
 
@@ -1168,8 +1198,10 @@ impl State {
             count: batch.count as u8,
             seqs,
             mpdu_lens,
+            staged_bytes,
             preamble: choice.preamble(),
             mcs_or_rate_code: choice.mcs_or_rate_code(),
+            nss: tx_nss,
             rate_kbps: choice.rate_kbps(),
             bw_mhz: mac.chan_bw_mhz.max(20),
             gi: u8::from(choice.short_gi()),
@@ -1261,12 +1293,15 @@ impl State {
         let ppdu_id = mac.ppdu_seq.max(1);
         let chain_mask = if index == 1 && mac.active_tx_chain_mask == TWO_CHAIN_01_MASK {
             TWO_CHAIN_01_MASK
+        } else if index == 0 && mac.active_tx_chain_mask == COUPLED_5G_2CHAIN_45_MASK {
+            COUPLED_5G_2CHAIN_45_MASK
         } else if index == 0 && mac.active_tx_chain_mask == COUPLED_5G_CHAIN_4_MASK {
             COUPLED_5G_CHAIN_4_MASK
         } else {
             SINGLE_CHAIN_0_MASK
         };
-        let max_pwr = if chain_mask == TWO_CHAIN_01_MASK {
+        let max_pwr = if chain_mask == TWO_CHAIN_01_MASK || chain_mask == COUPLED_5G_2CHAIN_45_MASK
+        {
             28
         } else {
             20
@@ -1287,7 +1322,7 @@ impl State {
         // - 2.4 GHz (`index == 1`): 11n HT20 (1SS/2SS) -> 11g OFDM -> 11b CCK
         let is_eapol = !is_group && !packet.can_buffer();
         let ofdm_only = index == 0 || bcn.ofdm_only;
-        let (rate_spec, preamble, mcs_or_rate_code, rate_kbps, gi) = {
+        let (rate_spec, preamble, mcs_or_rate_code, nss, rate_kbps, gi) = {
             let choice = if is_group {
                 if ofdm_only {
                     Rate2gChoice::Legacy(ath11k_ipq_fw::wmi::LEGACY_2G_RATES[4])
@@ -1305,10 +1340,12 @@ impl State {
             };
             let retries = if is_group { 0 } else { DATA_UNICAST_RETRIES };
             let hw_tx = rate_2g_to_hw_tx_rate(choice, max_nss);
+            let tx_nss = hw_tx.nss();
             (
                 Some(TxRateSpec::new(hw_tx, retries)),
                 choice.preamble(),
                 choice.mcs_or_rate_code(),
+                tx_nss,
                 choice.rate_kbps(),
                 u8::from(choice.short_gi()),
             )
@@ -1326,7 +1363,7 @@ impl State {
             }
         };
         let Ok((command, frame_bytes)) = built else {
-            clear_staging();
+            clear_staging(FRAME_CAPACITY);
             return None;
         };
         if from_cabq && more_cabq {
@@ -1351,7 +1388,7 @@ impl State {
         )
         .is_none()
         {
-            clear_staging();
+            clear_staging(frame_bytes);
             return None;
         }
         mac.ppdu_seq = ppdu_id.wrapping_add(1).max(1);
@@ -1371,6 +1408,7 @@ impl State {
             frame_len: frame_bytes.min(usize::from(u16::MAX)) as u16,
             preamble,
             mcs_or_rate_code,
+            nss,
             rate_kbps,
             bw_mhz: mac.chan_bw_mhz.max(20),
             gi,
@@ -1384,12 +1422,14 @@ impl State {
     }
 }
 
-fn clear_staging() {
+fn clear_staging(frame_bytes: usize) {
+    let clear_len = frame_bytes.saturating_add(7).min(FRAME_CAPACITY);
     zero_ddr(DATA_TLV_BASE, HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
-    zero_ddr(DATA_FRAME_BASE, FRAME_CAPACITY);
+    zero_ddr(DATA_FRAME_BASE, clear_len);
 }
 
-fn clear_ampdu_staging() {
+fn clear_ampdu_staging(staged_bytes: usize) {
+    let clear_len = staged_bytes.saturating_add(7).min(AMPDU_FRAME_CAPACITY);
     zero_ddr(DATA_TLV_BASE, HWSCH_CMD_TYPE2_TLV_BUF_SIZE);
-    zero_ddr(AMPDU_FRAME_BASE, AMPDU_FRAME_CAPACITY);
+    zero_ddr(AMPDU_FRAME_BASE, clear_len);
 }

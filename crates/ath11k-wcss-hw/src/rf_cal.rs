@@ -70,17 +70,29 @@ pub const CALDB_CHECKSUM_OFFSET: usize = 0x08;
 /// Maximum safe single-chain (`chain 0`) TX power ceiling in quarter-dBm (`40` = `10.0 dBm`).
 pub const MAX_SAFE_1CHAIN_TX_POWER_QDBM: u8 = 40;
 
-/// Maximum safe 2-chain (`chains 0 & 1`, `0x03`) TX power ceiling in quarter-dBm (`56` = `14.0 dBm`).
+/// Maximum safe 2-chain (`chains 0 & 1`, `0x03` / `0x30`) TX power ceiling in quarter-dBm (`56` = `14.0 dBm`).
 pub const MAX_SAFE_2CHAIN_TX_POWER_QDBM: u8 = 56;
+
+/// Maximum safe 4-chain (`chains 0..3`, `0x0F` / `0xF0`) TX power ceiling in quarter-dBm (`70` = `17.5 dBm`).
+pub const MAX_SAFE_4CHAIN_TX_POWER_QDBM: u8 = 70;
 
 /// Single-chain (`chain 0` only) RF chain mask for low-power calibrated TX bring-up.
 pub const SINGLE_CHAIN_0_MASK: u8 = 0x01;
 
-/// 2-chain (`chains 0 & 1`) RF chain mask for Wave 3B-1 2.4 GHz `2x2` calibrated TX.
+/// 2-chain (`chains 0 & 1`) RF chain mask for 2.4 GHz `2x2` or local `PHYA1` `2x2` calibrated TX.
 pub const TWO_CHAIN_01_MASK: u8 = 0x03;
+
+/// 4-chain (`chains 0..3`) local RF chain mask for standalone or local `PHYA1` `4x4` calibrated TX.
+pub const FOUR_CHAIN_03_MASK: u8 = 0x0f;
 
 /// Wave 4A HK09 coupled 5 GHz 1-chain TX mask (`chain 4` = local chain 0 on `PHYA1` QCN5054).
 pub const COUPLED_5G_CHAIN_4_MASK: u8 = 0x10;
+
+/// Wave 4B-1A HK09 coupled 5 GHz 2-chain TX mask (`chains 4 & 5` = local chains 0 & 1 on `PHYA1`).
+pub const COUPLED_5G_2CHAIN_45_MASK: u8 = 0x30;
+
+/// Wave 4B-2 HK09 coupled 5 GHz 4-chain TX mask (`chains 4..7` = local chains 0..3 on `PHYA1`).
+pub const COUPLED_5G_4CHAIN_47_MASK: u8 = 0xf0;
 
 /// `ZINC_RFA_CMN`, `WCMN` & `PMM` / `CC` physical MMIO register addresses.
 pub mod rfa_clk_regs {
@@ -5929,26 +5941,29 @@ pub fn enable_2g_2chain_calibrated_tx_with_glut<B: RfMmio>(
 ///   (`force_clpc = 0`) or conservative OLPC fallback + CH0 RFA 5G PA ramp/bias/mixer, skips raw
 ///   `DO_CALIBRATE` (protecting 5 GHz `RX_CLEAR`), enables `TXTD` 1-chain, and unmutes
 ///   `PHYA1 + 0x1A1B4C = 0` strictly last.
-pub fn enable_hk09_5g_1chain_tx_with_glut<B: RfMmio>(
+fn enable_hk09_5g_tx_with_glut_inner<B: RfMmio>(
     bus: &mut B,
     tpc_agc: BdfTpcAgcParams,
     max_power_qdbm: u8,
     calibration: Option<(&TxGlut5g, u16)>,
+    local_chain_mask: u8,
+    max_safe_qdbm: u8,
 ) -> RfCalResult<SingleChainTxArmReport> {
     let phya0 = PhyId::PhyA0_5gHi;
     let phya1 = PhyId::PhyA1_5gLo;
 
-    // Master `PHYA0`: digital baseband TXFD + TXTD 1-chain ONLY (PA mute bit stays asserted!).
+    // Master `PHYA0`: digital baseband TXFD + TXTD ONLY (PA mute bit stays asserted during setup,
+    // and NEVER touch `PHYA0` unpopulated RFA `0x0c5c_0000..0x0c60_0000`!).
     bus.write32(
         phya0.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL),
         phy_regs::PHYRF_PA_MUTE_BIT,
     );
     DpdController::bypass_all_chains(bus, phya0)?;
     apply_txfd_tx_ini(bus, phya0);
-    enable_txtd_only(bus, phya0, SINGLE_CHAIN_0_MASK);
+    enable_txtd_only(bus, phya0, local_chain_mask);
 
-    // Slave `PHYA1`: full 1-chain BDF-clamped <= 10 dBm open-loop TxGlut5g or OLPC + RFA CH0 PA ramp.
-    let power_cap = max_power_qdbm.clamp(4, MAX_SAFE_1CHAIN_TX_POWER_QDBM);
+    // Slave `PHYA1`: BDF-clamped open-loop `TxGlut5g` or OLPC + RFA 5G PA ramp on `local_chain_mask`.
+    let power_cap = max_power_qdbm.clamp(4, max_safe_qdbm);
     let clamped_qdbm = tpc_agc.effective_power_qdbm.min(power_cap).max(4);
 
     bus.write32(
@@ -5967,17 +5982,17 @@ pub fn enable_hk09_5g_1chain_tx_with_glut<B: RfMmio>(
     let (clamped_gain, use_open_loop_glut) = match calibration {
         Some((glut, channel_mhz)) => {
             let gain =
-                glut.program_chains(bus, phya1, channel_mhz, clamped_qdbm, SINGLE_CHAIN_0_MASK)?;
+                glut.program_chains(bus, phya1, channel_mhz, clamped_qdbm, local_chain_mask)?;
             (gain, true)
         }
         None => {
-            let clamped_gain = (clamped_qdbm / 2).clamp(1, 20);
+            let clamped_gain = (clamped_qdbm / 2).clamp(1, max_safe_qdbm / 2);
             TpcOlpcController::configure_olpc(
                 bus,
                 phya1,
                 clamped_qdbm,
                 clamped_gain,
-                SINGLE_CHAIN_0_MASK,
+                local_chain_mask,
             )?;
             (clamped_gain, false)
         }
@@ -5996,12 +6011,12 @@ pub fn enable_hk09_5g_1chain_tx_with_glut<B: RfMmio>(
         bus.write32(target_phy.reg(0x1a0158), (cur_158 & !0x0000_7fc0) | bb_gain);
     }
 
-    // CH0-only (`+0x1d4008 = 0x01`) 5 GHz RFA TX PA 32-step gain ramps (bank A `+0x1e1300` &
-    // 5G-only bank B `+0x1e1480`), 8-word bias banks (`+0x1e1040` & 5G-only `+0x1e11c0`), 5G-only
-    // TX driver config (`+0x1e1180`), and mixer (`RFA_5G_COLD_v210 0x4b4e8a88`).
+    // Selected-chains-only (`+0x1d4008 = local_chain_mask`) 5 GHz RFA TX PA 32-step gain ramps
+    // (bank A `+0x1e1300` & 5G-only bank B `+0x1e1480`), 8-word bias banks (`+0x1e1040` & 5G-only
+    // `+0x1e11c0`), 5G-only TX driver config (`+0x1e1180`), and mixer (`RFA_5G_COLD_v210 0x4b4e8a88`).
     bus.write32(
         phya1.reg(phy_regs::IRON2G_CH_BROADCAST_MASK),
-        u32::from(SINGLE_CHAIN_0_MASK),
+        u32::from(local_chain_mask),
     );
     let mut step = 0usize;
     while step < crate::phya_5g_160_ini::RFA_TX_PA_GAIN_RAMP_32.len() {
@@ -6040,20 +6055,77 @@ pub fn enable_hk09_5g_1chain_tx_with_glut<B: RfMmio>(
 
     // Skip raw `DO_CALIBRATE` on coupled `PHYA1` (RXDCO LUT is pre-seeded and raw trigger
     // without coupled `PHYA0` sync disrupts 5 GHz CCA / `RX_CLEAR`).
-    // Release `PHYA1` calibrated 1-chain <= 10 dBm PA first, then clear master `PHYA0` digital
+    // Release `PHYA1` calibrated PA first, then clear master `PHYA0` digital
     // `PHYRF_PAPRD_ABORT_CTRL` (`bit[14]` = digital TX abort; `PHYA0` has NO RFIC/PA populated,
     // `+0x1c8004 == 0xdeadc0de`, and stock `q6_fw` `0x4b2cf2c0`/`0x4b399e9c` MUST clear bit[14]
     // on `PHYA0` so `PHYA0` digital `PHYRF` stops aborting 100% of coupled 5 GHz PPDUs on sym 0!).
-    enable_txtd_and_phyrf_tx(bus, phya1, SINGLE_CHAIN_0_MASK);
+    enable_txtd_and_phyrf_tx(bus, phya1, local_chain_mask);
     bus.write32(phya0.reg(phy_regs::PHYRF_PAPRD_ABORT_CTRL), 0x0000_0000);
     bus.barrier();
 
     Ok(SingleChainTxArmReport {
-        tx_chain_mask: SINGLE_CHAIN_0_MASK,
+        tx_chain_mask: local_chain_mask,
         target_power_qdbm: clamped_qdbm,
         olpc_init_gain_idx: clamped_gain,
         cal_polls: 0,
     })
+}
+
+pub fn enable_hk09_5g_1chain_tx_with_glut<B: RfMmio>(
+    bus: &mut B,
+    tpc_agc: BdfTpcAgcParams,
+    max_power_qdbm: u8,
+    calibration: Option<(&TxGlut5g, u16)>,
+) -> RfCalResult<SingleChainTxArmReport> {
+    enable_hk09_5g_tx_with_glut_inner(
+        bus,
+        tpc_agc,
+        max_power_qdbm,
+        calibration,
+        SINGLE_CHAIN_0_MASK,
+        MAX_SAFE_1CHAIN_TX_POWER_QDBM,
+    )
+}
+
+/// Wave 4B-1A HK09 (`BDF 658`, QNAP 301w) coupled 5 GHz `2x2` (`PHYA1` chains 0 & 1 = coupled
+/// mask `0x30`, `<= 14.0 dBm` / `56 qdBm`) calibrated TX bring-up with optional channel-specific
+/// Section 8 [`TxGlut5g`] calibration curves.
+///
+/// Preserves all RF safety invariants: DPD bypassed on all 4 chains of both `PHYA0` and `PHYA1`,
+/// zero `PHYA0` RFA writes, `PHYA1` PA released strictly before `PHYA0` digital TX abort clear.
+pub fn enable_hk09_5g_2chain_tx_with_glut<B: RfMmio>(
+    bus: &mut B,
+    tpc_agc: BdfTpcAgcParams,
+    max_power_qdbm: u8,
+    calibration: Option<(&TxGlut5g, u16)>,
+) -> RfCalResult<SingleChainTxArmReport> {
+    enable_hk09_5g_tx_with_glut_inner(
+        bus,
+        tpc_agc,
+        max_power_qdbm,
+        calibration,
+        TWO_CHAIN_01_MASK,
+        MAX_SAFE_2CHAIN_TX_POWER_QDBM,
+    )
+}
+
+/// Wave 4B-2 HK09 (`BDF 658`, QNAP 301w) coupled 5 GHz `4x4` (`PHYA1` chains 0..3 = coupled
+/// mask `0xF0`, `<= 17.5 dBm` / `70 qdBm`) calibrated TX bring-up with optional channel-specific
+/// Section 8 [`TxGlut5g`] calibration curves.
+pub fn enable_hk09_5g_4chain_tx_with_glut<B: RfMmio>(
+    bus: &mut B,
+    tpc_agc: BdfTpcAgcParams,
+    max_power_qdbm: u8,
+    calibration: Option<(&TxGlut5g, u16)>,
+) -> RfCalResult<SingleChainTxArmReport> {
+    enable_hk09_5g_tx_with_glut_inner(
+        bus,
+        tpc_agc,
+        max_power_qdbm,
+        calibration,
+        FOUR_CHAIN_03_MASK,
+        MAX_SAFE_4CHAIN_TX_POWER_QDBM,
+    )
 }
 
 /// Stage C HK09 (`BDF 658`, QNAP 301w) coupled 5 GHz 1-chain (`<= 10 dBm`) calibrated TX bring-up

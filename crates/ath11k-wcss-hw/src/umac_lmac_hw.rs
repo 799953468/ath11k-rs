@@ -6291,10 +6291,10 @@ impl TxPcuController {
         self.configure_5g_responses_with_chain_mask(io, 0x01, power_half_dbm);
     }
 
-    /// Same as [`Self::configure_5g_responses`], allowing an explicit 8-bit `chain_mask`
-    /// (`0x10` for HK09 coupled 5 GHz `PHYA1` chain 4; `0x01` for standalone `PHYA0` chain 0).
-    ///
-    /// Strictly clamps self-generated 1-chain response power to `<= 20` half-dBm (`10.0 dBm`).
+    /// Same as [`Self::configure_5g_responses`], allowing an explicit 8-bit `chain_mask`:
+    /// - 1-chain (`0x01` standalone, `0x10` HK09 coupled `PHYA1` ch 4): clamped to `<= 20` half-dBm (`10.0 dBm`).
+    /// - 2-chain (`0x03` standalone, `0x30` HK09 coupled `PHYA1` ch 4+5): clamped to `<= 28` half-dBm (`14.0 dBm`).
+    /// - 4-chain (`0x0F` standalone, `0xF0` HK09 coupled `PHYA1` ch 4..7): clamped to `<= 35` half-dBm (`17.5 dBm`).
     pub fn configure_5g_responses_with_chain_mask<IO: RegIo>(
         &self,
         io: &mut IO,
@@ -6308,8 +6308,14 @@ impl TxPcuController {
             (8, 2, 64, 76), // 12 Mbps OFDM (`0x004c_0040`)
             (9, 1, 60, 64), // 24 Mbps OFDM (`0x0040_003c`)
         ];
-        let power = u32::from(power_half_dbm.clamp(2, 20));
-        let cm = u32::from(if chain_mask == 0 { 0x01 } else { chain_mask });
+        let (cm, max_power) = match chain_mask {
+            0x01 | 0x10 => (u32::from(chain_mask), 20u8),
+            0x03 | 0x30 => (u32::from(chain_mask), 28u8),
+            0x0f | 0xf0 => (u32::from(chain_mask), 35u8),
+            0 => (0x01u32, 20u8),
+            other => (u32::from(other), 20u8),
+        };
+        let power = u32::from(power_half_dbm.clamp(2, max_power));
         for (slot, rate, ack_us, ba_us) in OFDM_RESPONSES {
             let entry = self.reg(0x02b0 + 20 * slot);
             io.write32(entry, power << 24);

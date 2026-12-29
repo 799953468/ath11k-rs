@@ -933,8 +933,68 @@ fn wave_3b1_2chain_14dbm_and_2ss_ampdu_enforcement() {
             &mut tlvs
         )
         .is_err());
-    // Reject unsupported chain masks (0x02, 0x07, 0x0f).
-    for bad_mask in [0x00, 0x02, 0x07, 0x0f] {
+    // Accept HK09 coupled 5 GHz 2-chain mask (0x30) <= 14.0 dBm (28 half-dBm), 1SS & 2SS; reject 29.
+    let coupled_5g_2x2 = ApTxSchedule {
+        mac_id: 0,
+        chain_mask: 0x30,
+        power_half_dbm: 28,
+        ..base_sched
+    };
+    assert!(pkt_check
+        .build_with_tx_rate(
+            coupled_5g_2x2,
+            spec_2ss,
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs
+        )
+        .is_ok());
+    let w_e4_2x2 = u32::from_le_bytes(tlvs[0x0e4..0x0e8].try_into().unwrap());
+    assert_eq!((w_e4_2x2 >> 1) & 0xff, 0x30);
+    assert!(pkt_check
+        .build_with_tx_rate(
+            ApTxSchedule {
+                power_half_dbm: 29,
+                ..coupled_5g_2x2
+            },
+            spec_2ss,
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs
+        )
+        .is_err());
+    // Accept 4-chain masks (0x0f / 0xf0) <= 17.5 dBm (35 half-dBm); reject 36.
+    let coupled_5g_4x4 = ApTxSchedule {
+        mac_id: 0,
+        chain_mask: 0xf0,
+        power_half_dbm: 35,
+        ..base_sched
+    };
+    assert!(pkt_check
+        .build_with_tx_rate(
+            coupled_5g_4x4,
+            spec_2ss,
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs
+        )
+        .is_ok());
+    let w_e4_4x4 = u32::from_le_bytes(tlvs[0x0e4..0x0e8].try_into().unwrap());
+    assert_eq!((w_e4_4x4 >> 1) & 0xff, 0xf0);
+    assert!(pkt_check
+        .build_with_tx_rate(
+            ApTxSchedule {
+                power_half_dbm: 36,
+                ..coupled_5g_4x4
+            },
+            spec_2ss,
+            Some(&mut peer),
+            &mut frame,
+            &mut tlvs
+        )
+        .is_err());
+    // Reject unsupported or 5G-only chain masks on 2.4 GHz (mac_id=1): 0x00, 0x02, 0x07, 0x0f, 0x10, 0x30, 0xf0.
+    for bad_mask in [0x00, 0x02, 0x07, 0x0f, 0x10, 0x30, 0xf0] {
         let bad_sched = ApTxSchedule {
             chain_mask: bad_mask,
             power_half_dbm: 20,

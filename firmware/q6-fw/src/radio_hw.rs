@@ -1095,11 +1095,14 @@ mod ipq8074_impl {
         tx_wdog_cooldown_until_tsf: Option<u32>,
         #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
         tx_wdog_recoveries: u16,
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        data_tx_expire_streak: u8,
+        #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+        flush09_streak: u8,
     }
 
     impl MacSafeState {
         const fn new(wmac: WmacId, default_freq: u16, default_mac: [u8; 6]) -> Self {
-            let is_2g = matches!(wmac, WmacId::Wmac2);
             Self {
                 vdev_up: false,
                 rx_armed: false,
@@ -1117,12 +1120,8 @@ mod ipq8074_impl {
                 short_slot: false,
                 short_preamble: false,
                 erp_protection: 0,
-                tx_power_limit_half_dbm: if is_2g { 28 } else { 20 },
-                tx_chain_mask: if is_2g {
-                    rf_cal::TWO_CHAIN_01_MASK
-                } else {
-                    rf_cal::SINGLE_CHAIN_0_MASK
-                },
+                tx_power_limit_half_dbm: 28,
+                tx_chain_mask: rf_cal::TWO_CHAIN_01_MASK,
                 rx_chain_mask: 0x0f,
                 wmm_ac: [LinuxWmmAcParams {
                     cwmin: 15,
@@ -1176,7 +1175,7 @@ mod ipq8074_impl {
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 active_tx_chain_mask: rf_cal::SINGLE_CHAIN_0_MASK,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
-                tx_power_half_dbm: if is_2g { 28 } else { 20 },
+                tx_power_half_dbm: 28,
                 #[cfg(feature = "experimental_ota_tx_1chain")]
                 bcn_slots: [VdevBeaconSlot::empty(); MAX_AP_VDEV_BCNS],
                 #[cfg(feature = "experimental_ota_tx_1chain")]
@@ -1279,6 +1278,10 @@ mod ipq8074_impl {
                 tx_wdog_cooldown_until_tsf: None,
                 #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
                 tx_wdog_recoveries: 0,
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                data_tx_expire_streak: 0,
+                #[cfg(all(feature = "hk09_5g_phya1", feature = "experimental_ota_tx_1chain"))]
+                flush09_streak: 0,
             }
         }
 
@@ -1591,10 +1594,28 @@ mod ipq8074_impl {
             return;
         }
         let mut i = 0usize;
-        while i < src.len() {
-            // SAFETY: Bounds strictly verified inside `0x4b94_8000..=0x4b97_ffff`.
+        let len = src.len();
+        let base = dst_paddr as usize;
+        // Align destination to 4 bytes, then burst 32-bit word writes to minimize uncached AXI beats.
+        while i < len && ((base + i) & 3) != 0 {
+            // SAFETY: Bounds strictly verified inside `0x4b94_2000..=0x4b97_ffff`.
             unsafe {
-                ptr::write_volatile((dst_paddr as usize + i) as *mut u8, src[i]);
+                ptr::write_volatile((base + i) as *mut u8, src[i]);
+            }
+            i += 1;
+        }
+        while i + 4 <= len {
+            let word = u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
+            // SAFETY: `(base + i)` is 4-byte aligned and verified inside `STOCK_POOL_MIN..=STOCK_POOL_MAX`.
+            unsafe {
+                ptr::write_volatile((base + i) as *mut u32, word);
+            }
+            i += 4;
+        }
+        while i < len {
+            // SAFETY: Bounds strictly verified inside `0x4b94_2000..=0x4b97_ffff`.
+            unsafe {
+                ptr::write_volatile((base + i) as *mut u8, src[i]);
             }
             i += 1;
         }
@@ -1610,10 +1631,33 @@ mod ipq8074_impl {
             return;
         }
         let mut i = 0usize;
+        let base = dst_paddr as usize;
+        // Align destination to 8 bytes, then burst 64-bit word zeroes to cut uncached DDR beats 8x.
+        while i < len && ((base + i) & 7) != 0 {
+            // SAFETY: Bounds strictly verified inside `0x4b94_2000..=0x4b97_ffff`.
+            unsafe {
+                ptr::write_volatile((base + i) as *mut u8, 0);
+            }
+            i += 1;
+        }
+        while i + 8 <= len {
+            // SAFETY: `(base + i)` is 8-byte aligned and verified inside `STOCK_POOL_MIN..=STOCK_POOL_MAX`.
+            unsafe {
+                ptr::write_volatile((base + i) as *mut u64, 0u64);
+            }
+            i += 8;
+        }
+        while i + 4 <= len {
+            // SAFETY: `(base + i)` is 4-byte aligned and verified inside `STOCK_POOL_MIN..=STOCK_POOL_MAX`.
+            unsafe {
+                ptr::write_volatile((base + i) as *mut u32, 0u32);
+            }
+            i += 4;
+        }
         while i < len {
             // SAFETY: Bounds strictly verified inside `0x4b94_2000..=0x4b97_ffff`.
             unsafe {
-                ptr::write_volatile((dst_paddr as usize + i) as *mut u8, 0);
+                ptr::write_volatile((base + i) as *mut u8, 0);
             }
             i += 1;
         }
@@ -2225,7 +2269,7 @@ mod ipq8074_impl {
                         tid: if outcome.tid < 16 { outcome.tid } else { 0 },
                         preamble: outcome.preamble,
                         mcs_or_rate_code: outcome.mcs_or_rate_code,
-                        nss: 1,
+                        nss: outcome.nss.clamp(1, 4),
                         bw_mhz: outcome.bw_mhz,
                         gi: outcome.gi,
                         status: HTT_PPDU_STATS_USER_STATUS_OK,
@@ -2248,6 +2292,11 @@ mod ipq8074_impl {
             st.hwsch_last_cmd_status = status;
             if status == 0 {
                 st.tx_ok = st.tx_ok.saturating_add(1);
+                #[cfg(feature = "hk09_5g_phya1")]
+                {
+                    st.data_tx_expire_streak = 0;
+                    st.flush09_streak = 0;
+                }
             } else {
                 st.tx_err = st.tx_err.saturating_add(1);
             }
@@ -2306,12 +2355,16 @@ mod ipq8074_impl {
             st.ppdu_seq = if next_pid == 0 { 1 } else { next_pid };
             let chain_mask = if !is_5ghz && st.active_tx_chain_mask == rf_cal::TWO_CHAIN_01_MASK {
                 rf_cal::TWO_CHAIN_01_MASK
+            } else if is_5ghz && st.active_tx_chain_mask == rf_cal::COUPLED_5G_2CHAIN_45_MASK {
+                rf_cal::COUPLED_5G_2CHAIN_45_MASK
             } else if is_5ghz && st.active_tx_chain_mask == rf_cal::COUPLED_5G_CHAIN_4_MASK {
                 rf_cal::COUPLED_5G_CHAIN_4_MASK
             } else {
                 rf_cal::SINGLE_CHAIN_0_MASK
             };
-            let max_pwr = if chain_mask == rf_cal::TWO_CHAIN_01_MASK {
+            let max_pwr = if chain_mask == rf_cal::TWO_CHAIN_01_MASK
+                || chain_mask == rf_cal::COUPLED_5G_2CHAIN_45_MASK
+            {
                 28
             } else {
                 20
@@ -2522,12 +2575,24 @@ mod ipq8074_impl {
             // SAFETY: Mission init finishes before WMI can arm a vdev.
             let state = unsafe { &*RADIO_STATE.0.get() };
             let calibration_5g = state.tx_glut_5g.as_ref().map(|curve| (curve, chan_freq));
-            match rf_cal::enable_hk09_5g_1chain_tx_with_glut(
-                &mut rf_bus,
-                cached_params,
-                rf_cal::MAX_SAFE_1CHAIN_TX_POWER_QDBM,
-                calibration_5g,
-            ) {
+            let use_2chain_5g = (state.macs[mac_idx].tx_chain_mask & rf_cal::TWO_CHAIN_01_MASK)
+                == rf_cal::TWO_CHAIN_01_MASK;
+            let res = if use_2chain_5g {
+                rf_cal::enable_hk09_5g_2chain_tx_with_glut(
+                    &mut rf_bus,
+                    cached_params,
+                    rf_cal::MAX_SAFE_2CHAIN_TX_POWER_QDBM,
+                    calibration_5g,
+                )
+            } else {
+                rf_cal::enable_hk09_5g_1chain_tx_with_glut(
+                    &mut rf_bus,
+                    cached_params,
+                    rf_cal::MAX_SAFE_1CHAIN_TX_POWER_QDBM,
+                    calibration_5g,
+                )
+            };
+            match res {
                 Ok(r) => r,
                 Err(_) => {
                     rf_cal::mute_tx_pa_coupled(&mut rf_bus, master_phy, rf_phy);
@@ -2579,21 +2644,30 @@ mod ipq8074_impl {
         };
 
         let eff_chain_mask = if is_5ghz && master_phy != rf_phy {
-            // HK09 coupled 5 GHz: physical RF chain 0 on slave `PHYA1` is MAC/AMPI chain 4 (`0x10`).
-            rf_cal::COUPLED_5G_CHAIN_4_MASK
+            // HK09 coupled 5 GHz: physical RF chains 0 / 0+1 on slave `PHYA1` map to MAC/AMPI
+            // chains 4 (`0x10`) / 4+5 (`0x30`).
+            if arm_rep.tx_chain_mask == rf_cal::TWO_CHAIN_01_MASK {
+                rf_cal::COUPLED_5G_2CHAIN_45_MASK
+            } else {
+                rf_cal::COUPLED_5G_CHAIN_4_MASK
+            }
         } else if !is_5ghz && arm_rep.tx_chain_mask == rf_cal::TWO_CHAIN_01_MASK {
             rf_cal::TWO_CHAIN_01_MASK
         } else {
             rf_cal::SINGLE_CHAIN_0_MASK
         };
-        // Local PHY TXTD chain mask on `PHYA0`/`PHYA1` is still local chain 0 (`0x01`).
-        let local_phy_mask = if is_5ghz && master_phy != rf_phy {
-            rf_cal::SINGLE_CHAIN_0_MASK
+        // Local PHY TXTD chain mask on `PHYA0`/`PHYA1` is `0x03` for 2x2 or `0x01` for 1x1.
+        let local_phy_mask = if eff_chain_mask == rf_cal::COUPLED_5G_2CHAIN_45_MASK
+            || eff_chain_mask == rf_cal::TWO_CHAIN_01_MASK
+        {
+            rf_cal::TWO_CHAIN_01_MASK
         } else {
-            eff_chain_mask
+            rf_cal::SINGLE_CHAIN_0_MASK
         };
-        let max_safe_half_dbm = if eff_chain_mask == rf_cal::TWO_CHAIN_01_MASK {
-            28u8 // Wave 3B-1 hard cap <= 14.0 dBm on 2x2 (0x03)
+        let max_safe_half_dbm = if eff_chain_mask == rf_cal::TWO_CHAIN_01_MASK
+            || eff_chain_mask == rf_cal::COUPLED_5G_2CHAIN_45_MASK
+        {
+            28u8 // Wave 3B-1 / Wave 4B-1A hard cap <= 14.0 dBm on 2x2 (0x03 / coupled 0x30)
         } else {
             20u8 // Stage C / Wave 4A hard cap <= 10.0 dBm on 1x1 (0x01 / coupled 0x10)
         };
@@ -2831,6 +2905,11 @@ mod ipq8074_impl {
             st.tx_power_half_dbm = clamped_half_dbm;
             st.tx_m3_arm_status = (m3_tx_st & 0x7) as u8;
             st.tx_disarm_reason = 0;
+            #[cfg(feature = "hk09_5g_phya1")]
+            {
+                st.data_tx_expire_streak = 0;
+                st.flush09_streak = 0;
+            }
             st.hwsch_bcn_hp = bcn_hp;
             st.hwsch_mgmt_hp = mgmt_hp;
             st.hwsch_status_tp = st_hp;
@@ -3020,6 +3099,8 @@ mod ipq8074_impl {
             st.cca_wdog_cooldown_until_tsf = Some(after_tsf.wrapping_add(COOLDOWN_US));
             st.tx_wdog_last_tx_cnt = st.ring9_fes_end_count.wrapping_add(st.bcn_tx_ok);
             st.tx_wdog_stuck_since_tsf = None;
+            st.data_tx_expire_streak = 0;
+            st.flush09_streak = 0;
             if is_tx_fault {
                 st.tx_wdog_cooldown_until_tsf = Some(after_tsf.wrapping_add(COOLDOWN_US));
                 st.tx_wdog_recoveries = st.tx_wdog_recoveries.saturating_add(1);
@@ -3067,7 +3148,7 @@ mod ipq8074_impl {
     fn poll_cca_and_tx_watchdog(io: &mut PhysMmio, mac_idx: usize) {
         const CCA_STUCK_TIMEOUT_2G_US: u32 = 1_500_000;
         const TX_STUCK_INFLIGHT_TIMEOUT_US: u32 = 500_000;
-        const TX_STUCK_BCN_TIMEOUT_US: u32 = 1_500_000;
+        const TX_STUCK_BCN_TIMEOUT_US: u32 = 1_000_000;
         let mac = mac_idx_to_wmac(mac_idx);
         let (master_phy, _) = mac_idx_to_master_and_rf_phy(mac_idx);
         let hwsch = HwschController::new(mac);
@@ -3088,10 +3169,12 @@ mod ipq8074_impl {
             if !st.vdev_up || !st.rx_armed || !st.tx_armed {
                 (false, false)
             } else {
-                // 1. Check real TX-stall progress while honoring `tx_wdog_cooldown_until_tsf`.
-                //    Note: `WMAC + 0x11014` (`TXPCU_R1+0x14`) increments with RX/selfgen traffic
-                //    and stays permanently non-zero once RX arrives, so never gate on `!= 0`.
+                // 1. Check real non-aborted TX progress while honoring `tx_wdog_cooldown_until_tsf`.
+                //    NEVER count `WMAC+0x2c528` (`tx_mib_cnt`), `ring9_cmd_count` (flushed cmds),
+                //    or raw M3 `tx_done`: during a `flush=0x09` / `txfd=0x0104` abort storm those
+                //    keep advancing while `bcn_tx_ok` and `ring9_fes_end_count` freeze completely.
                 let tx_progress = st.ring9_fes_end_count.wrapping_add(st.bcn_tx_ok);
+                let flush09_latched = st.flush09_streak >= 3;
                 let tx_inflight = st.pending_bcn.is_some()
                     || st.pending_mgmt.is_some()
                     || data_scheduled
@@ -3114,6 +3197,8 @@ mod ipq8074_impl {
                         st.tx_wdog_stuck_since_tsf = None;
                         false
                     }
+                } else if flush09_latched {
+                    true
                 } else if !tx_expected || tx_progress != st.tx_wdog_last_tx_cnt {
                     st.tx_wdog_last_tx_cnt = tx_progress;
                     st.tx_wdog_stuck_since_tsf = if tx_expected { Some(now_tsf) } else { None };
@@ -3239,7 +3324,7 @@ mod ipq8074_impl {
 
         let mut bid = BuildIdBuf::new();
         #[cfg(feature = "experimental_ota_tx_1chain")]
-        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx285 m3=a0:");
+        bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.5tx287 m3=a0:");
         #[cfg(all(feature = "hk09_5g_phya1", not(feature = "experimental_ota_tx_1chain")))]
         bid.push_bytes(b"WLAN.HK.RUST.Q6.IPQ8074-0.4rx124 m3=a0:");
         #[cfg(all(
@@ -3957,7 +4042,7 @@ mod ipq8074_impl {
                     g.data_tx.set_vdev_ldpc(vdev_id, param_value != 0);
                 }
                 linux_vdev_param::TXPOWER_SCALE_DECR_DB => {
-                    let base_cap = if mac_idx == 1 { 28u8 } else { 20u8 };
+                    let base_cap = 28u8;
                     let decr_half = (param_value.min(u32::from(base_cap)) * 2) as u8;
                     st.tx_power_limit_half_dbm = base_cap.saturating_sub(decr_half).max(2);
                 }
@@ -3991,14 +4076,15 @@ mod ipq8074_impl {
                     }
                 }
                 linux_pdev_param::TXPOWER_LIMIT5G if mac_idx == 0 => {
-                    st.tx_power_limit_half_dbm = param_value.clamp(2, 20) as u8;
+                    // Wave 4B-1A hard cap <= 28 (14.0 dBm) on 5G 2x2 (0x30); 1x1 still clamped <= 20.
+                    st.tx_power_limit_half_dbm = param_value.clamp(2, 28) as u8;
                     #[cfg(feature = "experimental_ota_tx_1chain")]
                     {
                         st.tx_power_half_dbm = st.tx_power_half_dbm.min(st.tx_power_limit_half_dbm);
                     }
                 }
                 linux_pdev_param::TXPOWER_DECR_DB => {
-                    let base_cap = if mac_idx == 1 { 28u8 } else { 20u8 };
+                    let base_cap = 28u8;
                     let decr_half = (param_value.min(u32::from(base_cap)) * 2) as u8;
                     st.tx_power_limit_half_dbm = base_cap.saturating_sub(decr_half).max(2);
                 }
@@ -4030,9 +4116,8 @@ mod ipq8074_impl {
             // SAFETY: Single-threaded bare-metal Q6 T0 execution.
             unsafe {
                 let g = &mut *RADIO_STATE.0.get();
-                let max_tx_nss = if mac_idx == 1
-                    && (g.macs[1].tx_chain_mask & rf_cal::TWO_CHAIN_01_MASK)
-                        == rf_cal::TWO_CHAIN_01_MASK
+                let max_tx_nss = if (g.macs[mac_idx].tx_chain_mask & rf_cal::TWO_CHAIN_01_MASK)
+                    == rf_cal::TWO_CHAIN_01_MASK
                 {
                     2
                 } else {
@@ -4833,6 +4918,31 @@ mod ipq8074_impl {
                 let m3_ok = m3_tx_ready(&io, mac_idx);
                 if armed && (expired == Some(mac_idx) || !m3_ok) {
                     #[cfg(feature = "hk09_5g_phya1")]
+                    if m3_ok && expired == Some(mac_idx) {
+                        // M3 is armed and healthy (`wd == 0`, PA unmuted). On the first single
+                        // Ring 9 expiration (e.g. heavy UL medium contention or transient ring
+                        // pause), cancel & resume HWSCH rings cleanly WITHOUT tearing down the PHY!
+                        // Escalate to full `try_recover_tx_fault()` only on 2 consecutive stalls.
+                        // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                        let soft_cancel = unsafe {
+                            let st = &mut (*RADIO_STATE.0.get()).macs[mac_idx];
+                            if st.data_tx_expire_streak == 0 && st.flush09_streak == 0 {
+                                st.data_tx_expire_streak = 1;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if soft_cancel {
+                            // SAFETY: Single-threaded bare-metal Q6 T0 execution.
+                            unsafe { (*RADIO_STATE.0.get()).data_tx.cancel(mac_idx) };
+                            let hwsch = HwschController::new(mac_idx_to_wmac(mac_idx));
+                            let _ = hwsch.resume_all_rings(&mut io, 64);
+                            mac_idx += 1;
+                            continue;
+                        }
+                    }
+                    #[cfg(feature = "hk09_5g_phya1")]
                     if try_recover_tx_fault(&mut io, mac_idx) {
                         mac_idx += 1;
                         continue;
@@ -4963,16 +5073,20 @@ mod ipq8074_impl {
                                     {
                                         status_unpause_mask |= 1u16 << ring_id;
                                     }
+                                    let w3 = word(3);
+                                    let exec_status = ((w2 >> 27) & 0x0f) as u8;
+                                    let cmd_status = if exec_status == 0 && (w2 & (1 << 31)) != 0 {
+                                        0x10u8
+                                    } else {
+                                        exec_status
+                                    };
+                                    let flush_reason = (w3 >> 18) & 0xff;
+                                    #[cfg(feature = "hk09_5g_phya1")]
+                                    if cmd_status == 7 && flush_reason == 0x09 {
+                                        let st = &mut g.macs[mac_idx];
+                                        st.flush09_streak = st.flush09_streak.saturating_add(1);
+                                    }
                                     if ring_id == HWSCH_RING_MGMT {
-                                        let w3 = word(3);
-                                        let exec_status = ((w2 >> 27) & 0x0f) as u8;
-                                        let cmd_status =
-                                            if exec_status == 0 && (w2 & (1 << 31)) != 0 {
-                                                0x10u8
-                                            } else {
-                                                exec_status
-                                            };
-                                        let flush_reason = (w3 >> 18) & 0xff;
                                         let st = &mut g.macs[mac_idx];
                                         st.ring9_cmd_count = st.ring9_cmd_count.saturating_add(1);
                                         st.last_ring9_cmd_diag = (u32::from(cmd_status) << 24)
@@ -5041,6 +5155,11 @@ mod ipq8074_impl {
                                         st.aux_entry0_seen = true;
                                     }
                                     if entry.is_cmd_status() {
+                                        #[cfg(feature = "hk09_5g_phya1")]
+                                        if entry.command_status() == 7 && entry.flush_reason == 0x09
+                                        {
+                                            st.flush09_streak = st.flush09_streak.saturating_add(1);
+                                        }
                                         if entry.ring_id == HWSCH_RING_MGMT {
                                             st.ring9_cmd_count =
                                                 st.ring9_cmd_count.saturating_add(1);
